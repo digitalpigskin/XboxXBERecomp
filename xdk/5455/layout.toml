@@ -1,0 +1,69 @@
+# XDK 5455 data layout for NCAA Football 2004 (USA), default.xbe
+# sha1 479dac8b5430c74438aa0a2a3dbb4fc006ff0ccb, title 0x45410035.
+#
+# This set started from the XDK 5558 layout and was re-proven against this image's own
+# disassembly. The static device is D3D_Device 0x31A60 (D3D_pDevice 0x31A58), its size is
+# 0x2080, and its miniport is embedded at +0x1808. Values that still agree with 5558 are the
+# ones proven identical by the 5455 code itself: Push/PushThreshold/BaseVertex/Flags/Time,
+# DirtyFlags_Texture, TextureState_Stage, the stream record, PixelShader_Definition, the
+# DSOUND vtables and the XPP record offsets. The per-key proving addresses are in
+# docs/symbols-d3d-5455.md and docs/status.md.
+#
+# The 5455 CDevice offsets differ from 5558: Textures 0xB68, Palettes 0xB78, Transforms 0x840,
+# Viewport 0xAC0, RenderTarget 0x15E4, Depth 0x15E8, BackBuffer 0x15F4, FrontBuffer 0x15F8,
+# SwapCount 0x2058, ZScale 0x530, SuperSample 0x544/0x548, ScreenSpaceOffset 0xAD8,
+# AutoDepth 0x1600, VBlankCallback 0x1998, VBlankEvent 0x199C, DisplayFlags 0x19BC,
+# VBlankCount 0x19C8, Field 0x19D8, GammaRamps 0x19E4, GammaPending 0x1FEC.
+
+[layout]
+# D3D8 CDevice, the static device D3D__pDevice points at
+CDevice_Push = 0x0
+CDevice_PushThreshold = 0x4
+CDevice_BaseVertex = 0x1C
+CDevice_IndexBuffer = 0x388
+CDevice_ZScale = 0x530
+CDevice_SuperSampleX = 0x544
+CDevice_SuperSampleY = 0x548
+CDevice_Transforms = 0x840
+CDevice_Textures = 0xB68
+CDevice_Palettes = 0xB78
+CDevice_RenderTarget = 0x15E4
+CDevice_Depth = 0x15E8
+CDevice_BackBuffer = 0x15F4
+CDevice_FrontBuffer = 0x15F8
+CDevice_SwapCount = 0x2058
+CDevice_Size = 0x2080
+CDevice_Flags = 0x8
+CDevice_Time = 0x2C
+CDevice_PixelShader = 0x36C
+CDevice_VertexShader = 0x37C
+CDevice_BackBufferScale = 0x554
+CDevice_Viewport = 0xAC0
+CDevice_ScreenSpaceOffset = 0xAD8
+CDevice_AutoDepth = 0x1600
+CDevice_VBlankCallback = 0x1998
+CDevice_VBlankEvent = 0x199C
+CDevice_DisplayFlags = 0x19BC
+CDevice_VBlankCount = 0x19C8
+CDevice_Field = 0x19D8
+CDevice_GammaRamps = 0x19E4
+CDevice_GammaPending = 0x1FEC
+# D3D8 globals
+DirtyFlags_Texture = 0x4800
+TextureState_Stage = 32
+Stream_Size = 12
+Stream_Stride = 0x0
+Stream_Buffer = 0x8
+PixelShader_Definition = 0x8
+# DSOUND
+CDirectSoundStream_Vtable  = 0x0  # CDirectSoundStream constructor 0x29048D stores the first vtable at [stream + 0]
+CDirectSoundStream_Vtable2 = 0x4  # CDirectSoundStream constructor 0x29048D stores the second vtable at [stream + 4]
+EffectsImage_Skip0    = 0x804   # the effects-image walker 0x294000 reads the dword count image[513] ([image + 0x804], 0x294013)
+EffectsImage_Skip1    = 0x80C   # the effects-image walker 0x294000 reads the dword count image[515] ([image + 0x80C], 0x294019)
+EffectsImage_Desc     = 0x818   # 0x294000: descriptor at image + 0x818 + (Skip0 + Skip1) * 4 (0x294022)
+# XAPI XPP device type record
+XPP_Current = 0x0
+XPP_Changed = 0x4
+XPP_Previous = 0x8
+
+# XPP device type record
