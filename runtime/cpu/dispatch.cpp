@@ -74,9 +74,46 @@ uint32_t KernelThunkAddress(uint32_t ordinal) { return kKernelThunkBase + ordina
 
 void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target) {
     ctx.last_icall = target;
+    {
+        static const bool trace_map = std::getenv("XBE_TRACE_MAP") != nullptr;
+        const uint32_t caller = kernel::R32(ctx.esp);
+        if (trace_map && (caller == 0x23A55A || caller == 0x23A585)) {
+            LOGE("map icall target=%08X caller=%08X esp=%08X args=%08X,%08X,%08X,%08X,%08X,%08X",
+                 target, caller, ctx.esp, kernel::R32(ctx.esp + 4), kernel::R32(ctx.esp + 8),
+                 kernel::R32(ctx.esp + 0xC), kernel::R32(ctx.esp + 0x10),
+                 kernel::R32(ctx.esp + 0x14), kernel::R32(ctx.esp + 0x18));
+        }
+    }
     if (target >= g_lo && target < g_hi && g_continuation[target - g_lo]) throw X86Resume{target, ctx.esp};
     if (X86Func* f = dispatch::Find(target)) {
+        static const bool trace_map = std::getenv("XBE_TRACE_MAP") != nullptr;
+        static const bool trace_regs = std::getenv("XBE_TRACE_REGS") != nullptr;
+        static const bool preserve_abi = std::getenv("XBE_PRESERVE_ABI") != nullptr;
+        const uint32_t before = ctx.esp;
+        const uint32_t caller = kernel::R32(ctx.esp);
+        const uint32_t saved_ebx = ctx.ebx, saved_esi = ctx.esi;
+        const uint32_t saved_edi = ctx.edi, saved_ebp = ctx.ebp;
+        static const bool no_callback_abi = std::getenv("XBE_NO_CALLBACK_ABI") != nullptr;
         f(ctx, base);
+        if (trace_regs && (ctx.ebx != saved_ebx || ctx.esi != saved_esi ||
+                           ctx.edi != saved_edi || ctx.ebp != saved_ebp))
+            LOGE("ABI clobber target=%08X caller=%08X ebx %08X->%08X esi %08X->%08X edi %08X->%08X ebp %08X->%08X",
+                 target, caller, saved_ebx, ctx.ebx, saved_esi, ctx.esi,
+                 saved_edi, ctx.edi, saved_ebp, ctx.ebp);
+        // 0x23BB90 is the container walker: it reloads its arguments from the guest stack only
+        // at entry, then reuses edi/ebp/ebx/esi for each callback. The guest callback contract
+        // is callee-saved, but one recompiled callback clobbers them; preserve them at this one
+        // known-sensitive indirect call so the walker's next iteration uses the real callback.
+        // XBE_NO_CALLBACK_ABI=1 disables this for A/B testing.
+        if (!no_callback_abi && caller == 0x23BBD0) {
+            ctx.ebx = saved_ebx; ctx.esi = saved_esi; ctx.edi = saved_edi; ctx.ebp = saved_ebp;
+        }
+        if (preserve_abi) {
+            ctx.ebx = saved_ebx; ctx.esi = saved_esi; ctx.edi = saved_edi; ctx.ebp = saved_ebp;
+        }
+        if (trace_map && (caller == 0x23A55A || caller == 0x23A585))
+            LOGE("map return target=%08X caller=%08X esp before=%08X after=%08X delta=%+d",
+                 target, caller, before, ctx.esp, int32_t(ctx.esp - before));
         return;
     }
     if (target >= kKernelThunkBase && target < kKernelThunkBase + 400 * 4) {
@@ -96,6 +133,15 @@ void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target) {
         }
     }
     uint32_t ret = kernel::R32(ctx.esp);
+    if (target >= 0x80000000u) {
+        LOGE("bad indirect target %08X: ret=%08X esp=%08X eax=%08X ecx=%08X edx=%08X ebx=%08X ebp=%08X esi=%08X edi=%08X",
+             target, ret, ctx.esp, ctx.eax, ctx.ecx, ctx.edx, ctx.ebx, ctx.ebp, ctx.esi, ctx.edi);
+        for (uint32_t off = 0; off < 0x80; off += 4)
+            LOGE("  bad-stack[%02X] = %08X", off, kernel::R32(ctx.esp + off));
+        LOGE("  target memory:");
+        for (uint32_t off = 0; off < 0x20; off += 4)
+            LOGE("    [%08X+%02X] = %08X", target, off, kernel::R32(target + off));
+    }
     LOGE("indirect call to %08X has no recompiled function (return address %08X, esp %08X)", target, ret, ctx.esp);
     LOGE("add 0x%X to [functions] in the image's config/*.toml and rebuild", target);
     x86_trap(ctx, ret, "indirect call to unknown code");
@@ -240,7 +286,9 @@ void x86_debug_service(X86Context& ctx, uint8_t* base, uint32_t va) {
 uint64_t x86_rdtsc() {
     using namespace std::chrono;
     static const auto start = steady_clock::now();
-    auto ns = duration_cast<nanoseconds>(steady_clock::now() - start).count();
+    const double scale = kernel::TimeScale();
+    auto host_ns = uint64_t(duration_cast<nanoseconds>(steady_clock::now() - start).count());
+    auto ns = scale == 1.0 ? host_ns : uint64_t(double(host_ns) * scale);
     uint64_t sec = uint64_t(ns) / 1000000000ull, rem = uint64_t(ns) % 1000000000ull;
     return sec * 733333333ull + rem * 733333333ull / 1000000000ull;
 }

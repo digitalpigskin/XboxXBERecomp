@@ -423,6 +423,8 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
     W32(handle_out, NewHandle(f));
     IoStatus(iosb, kSuccess, info);
     LOG_FIRST(400, "open %s", name.c_str());
+    if (std::getenv("XBE_TRACE_FILEIO"))
+        LOGE("FILEIO open %s handle=%08X", name.c_str(), R32(handle_out));
     return kSuccess;
 }
 
@@ -479,6 +481,13 @@ static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
     if (!f || (!f->fp && !f->entry)) return kInvalidHandle;
     if (write && f->entry) return kAccessDenied;
     ResetEvent(*f);
+    if (std::getenv("XBE_TRACE_FILEIO")) {
+        static uint32_t ioN = 0;
+        if (ioN < 200 || ioN % 500 == 0)
+            LOGE("FILEIO %s h=%08X file=%s off=%llu len=%u", write ? "write" : "read", h,
+                 f->xbox.c_str(), (unsigned long long)Offset(*f, off), len);
+        ++ioN;
+    }
     std::lock_guard<std::mutex> lock(f->io);
     uint64_t pos = Offset(*f, off);
     if (f->fp) Seek(f->fp, pos);

@@ -72,7 +72,9 @@ void PutSystemTime(uint32_t va, uint64_t t) {
 uint64_t InterruptTime() {
     using namespace std::chrono;
     static const auto start = steady_clock::now();
-    return uint64_t(duration_cast<nanoseconds>(steady_clock::now() - start).count() / 100);
+    const auto ns = duration_cast<nanoseconds>(steady_clock::now() - start).count();
+    if (TimeScale() == 1.0) return uint64_t(ns / 100);
+    return uint64_t(double(ns) * TimeScale() / 100.0);
 }
 
 }  // namespace
@@ -298,8 +300,13 @@ constexpr uint64_t kPerfFrequency = 3375000;
 KERNEL_EXPORT(126, KeQueryPerformanceCounter, 0) {
     using namespace std::chrono;
     static const auto start = steady_clock::now();
-    uint64_t ns = uint64_t(duration_cast<nanoseconds>(steady_clock::now() - start).count());
-    uint64_t v = ns / 1000000000ull * kPerfFrequency + ns % 1000000000ull * kPerfFrequency / 1000000000ull;
+    uint64_t host_ns = uint64_t(duration_cast<nanoseconds>(steady_clock::now() - start).count());
+    uint64_t v;
+    if (TimeScale() == 1.0) {
+        v = host_ns / 1000000000ull * kPerfFrequency + host_ns % 1000000000ull * kPerfFrequency / 1000000000ull;
+    } else {
+        v = uint64_t(double(host_ns) * TimeScale() / 1e9 * kPerfFrequency);
+    }
     ctx.edx = uint32_t(v >> 32);
     return uint32_t(v);
 }
@@ -310,7 +317,8 @@ KERNEL_EXPORT(127, KeQueryPerformanceFrequency, 0) {
 }
 
 KERNEL_EXPORT(151, KeStallExecutionProcessor, 1) {
-    auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(a[0]);
+    auto span = TimeScale() == 1.0 ? a[0] : uint32_t(double(a[0]) / TimeScale());
+    auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(span);
     while (std::chrono::steady_clock::now() < until) std::this_thread::yield();
     return 0;
 }

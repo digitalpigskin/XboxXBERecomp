@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
@@ -249,11 +250,39 @@ static void Consume(Object& o, uint32_t me) {
     }
 }
 
+namespace {
+double g_time_scale = [] {
+    const char* v = std::getenv("XBE_TIME_SCALE");
+    double d = v ? std::atof(v) : 1.0;
+    if (!(d > 0.0)) d = 1.0;
+    if (d > 16.0) d = 16.0;
+    return d;
+}();
+std::atomic<double> g_time_scale_ctl{g_time_scale};
+}
+
+double TimeScale() { return g_time_scale_ctl.load(std::memory_order_relaxed); }
+
+void SetTimeScale(double scale) {
+    if (!(scale > 0.0)) scale = 1.0;
+    if (scale > 16.0) scale = 16.0;
+    g_time_scale_ctl.store(scale, std::memory_order_relaxed);
+}
+
 int64_t Now100ns() {
     using namespace std::chrono;
-    // 1601 to 1970 in 100 ns units
-    auto t = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
-    return t / 100 + 116444736000000000ll;
+    const double scale = TimeScale();
+    if (scale == 1.0) {
+        auto t = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+        return t / 100 + 116444736000000000ll;
+    }
+    // 1601 to 1970 in 100 ns units, advanced at the virtual clock speed so
+    // timers, delays and the vblank thread stay consistent in game time.
+    static const auto boot_sys = system_clock::now().time_since_epoch();
+    static const auto boot_mono = steady_clock::now();
+    const int64_t base = duration_cast<nanoseconds>(boot_sys).count() / 100 + 116444736000000000ll;
+    const auto elapsed = duration_cast<nanoseconds>(steady_clock::now() - boot_mono).count();
+    return base + int64_t(double(elapsed) * scale / 100.0);
 }
 
 // D13: a span multiplied unchecked wraps a far-future wait (due == INT64_MIN, or anything beyond ~292
@@ -267,9 +296,19 @@ static int64_t AddSpan100(int64_t now, int64_t span_100ns) {
 int64_t ToDeadline(int64_t due) {
     using namespace std::chrono;
     int64_t now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
-    // negative due is relative, positive is absolute system time
-    if (due < 0) return AddSpan100(now, due == INT64_MIN ? INT64_MAX : -due);
-    return AddSpan100(now, due - Now100ns());
+    const double scale = TimeScale();
+    if (scale == 1.0) {
+        // negative due is relative, positive is absolute system time
+        if (due < 0) return AddSpan100(now, due == INT64_MIN ? INT64_MAX : -due);
+        return AddSpan100(now, due - Now100ns());
+    }
+    // virtual clock: the host waits the span divided by the clock speed
+    if (due < 0) {
+        double span = double(due == INT64_MIN ? INT64_MAX : -due) / scale;
+        return AddSpan100(now, int64_t(span));
+    }
+    double rem = double(due - Now100ns()) / scale;
+    return AddSpan100(now, int64_t(rem));
 }
 
 // Registers a waiter on the global list and on every object it is waiting for, and takes it off

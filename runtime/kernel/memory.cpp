@@ -1,6 +1,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -20,6 +21,28 @@ namespace mem {
 
 static uint8_t* g_base = nullptr;
 static std::recursive_mutex g_lock;
+
+struct MemEvent {
+    char op;
+    uint32_t size;
+    uint32_t addr;
+    uint32_t caller;
+};
+static MemEvent g_mem_events[64];
+static unsigned g_mem_event_next = 0;
+static unsigned g_mem_event_count = 0;
+
+static bool MemTrace() {
+    static const bool enabled = std::getenv("XBE_TRACE_MEM") != nullptr;
+    return enabled;
+}
+
+static void MemRecord(char op, uint32_t size, uint32_t addr, uint32_t caller) {
+    if (!MemTrace()) return;
+    g_mem_events[g_mem_event_next] = {op, size, addr, caller};
+    g_mem_event_next = (g_mem_event_next + 1) % 64;
+    if (g_mem_event_count < 64) ++g_mem_event_count;
+}
 
 uint8_t* Base() { return g_base; }
 
@@ -96,17 +119,12 @@ bool Commit(uint32_t va, uint32_t size) {
 }
 
 void Decommit(uint32_t va, uint32_t size) {
-    if (InPhysical(va)) return;
-    uint32_t first = va & ~(kPage - 1);
-    uint64_t end = (uint64_t(va) + size + kPage - 1) & ~uint64_t(kPage - 1);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
-#ifdef _WIN32
-    VirtualFree(g_base + first, size_t(end - first), MEM_DECOMMIT);
-#else
-    madvise(g_base + first, size_t(end - first), MADV_DONTNEED);
-    mprotect(g_base + first, size_t(end - first), PROT_NONE);
-#endif
-    for (uint64_t p = first; p < end; p += kPage) g_committed[size_t(p >> 12)] = 0;
+    // The console has no page protection: a title may still read or write a block it freed, and
+    // several do during menu/audio setup. Decommitting here turns that tolerated touch into a host
+    // SIGSEGV (NCAA Football 2004 writes 0xB2800000 after freeing it). Keep the pages mapped; the
+    // allocator still hands the range out again, and the 4 GB guest reservation is not scarce.
+    (void)va;
+    (void)size;
 }
 
 bool IsCommitted(uint32_t va) { return InPhysical(va) || g_committed[va >> 12] != 0; }
@@ -200,6 +218,19 @@ public:
         return n;
     }
 
+    void DebugStats(uint32_t& largest_free, uint32_t& largest_free_at, uint32_t& free_blocks) const {
+        largest_free = 0;
+        largest_free_at = 0;
+        free_blocks = 0;
+        for (auto& f : free_) {
+            if (f.second > largest_free) {
+                largest_free = f.second;
+                largest_free_at = f.first;
+            }
+            ++free_blocks;
+        }
+    }
+
 private:
     void Take(uint32_t a, uint32_t size) {
         Remove(a, size);
@@ -226,9 +257,17 @@ static void EnsureRanges() {
     g_ranges_ready = true;
     g_contig.Init(kContiguousBase + kKernelDataSize, kPhysicalSize - kKernelDataSize);
     g_system.Init(kSystemBase, kSystemSize);
+    // The pool is the title's general system memory. Commit the whole window once: guest code can
+    // hand a pointer from one allocation path to another and write it without a matching Commit,
+    // and the console has no protection to catch that. 256 MiB is cheap on the host.
+    Commit(kSystemBase, kSystemSize);
     g_stacks.Init(kStackBase, kStackSize);
     g_user.Init(kUserLow, kUserHigh - kUserLow);
     Commit(kKernelDataBase, kKernelDataSize);
+    // The console's 64 MiB RAM window is 0..0x04000000. Commit it whole: the title places speech
+    // and sound headers at fixed low addresses (speech headers at 0x1700000) and expects the
+    // memory to exist, while the image loader only commits the XBE's own pages.
+    Commit(0, 0x04000000);
 }
 
 void ReserveImage(uint32_t base, uint32_t size) {
@@ -349,12 +388,34 @@ uint32_t AllocContiguous(uint32_t size, uint32_t lowest, uint32_t highest, uint3
     align = std::max<uint32_t>(align, kPage);
     uint32_t lo = kContiguousBase | (lowest & (kPhysicalSize - 1));
     uint32_t hi = highest >= kPhysicalSize - 1 ? kContiguousBase + kPhysicalSize - 1 : kContiguousBase | highest;
-    uint32_t a = g_contig.Alloc(size, align, lo, hi, false);
+    bool top_down = lowest == 0 && highest >= kPhysicalSize - 1;
+    uint32_t a = g_contig.Alloc(size, align, lo, hi, top_down);
+    static const bool allow_high = std::getenv("XBE_ALLOW_HIGH_CONTIG") != nullptr;
+    if (!a && allow_high) {
+        a = g_contig.Alloc(size, align, kContiguousBase, kContiguousBase + kPhysicalSize - 1, false);
+        if (a) LOGE("memory: contiguous fallback high %X -> %08X (requested %X..%X)", size, a, lowest, highest);
+    }
+    uint32_t caller = (uint32_t)(uintptr_t)__builtin_return_address(0);
     if (!a) {
-        LOGE("memory: contiguous allocation of %X bytes failed (%X..%X align %X), %llu KB in use", size, lowest, highest, align,
-             (unsigned long long)(g_contig.Used() >> 10));
+        uint32_t largest_free = 0, largest_free_at = 0, free_blocks = 0;
+        g_contig.DebugStats(largest_free, largest_free_at, free_blocks);
+        LOGE("memory: contiguous allocation of %X bytes failed (%X..%X align %X), %llu KB in use; "
+             "largest_free=%X@%08X free_blocks=%u lo=%08X hi=%08X", size, lowest, highest, align,
+             (unsigned long long)(g_contig.Used() >> 10), largest_free, largest_free_at, free_blocks,
+             lo, hi);
+        MemRecord('!', size, 0, caller);
+        if (MemTrace()) {
+            unsigned start = (g_mem_event_next + 64 - g_mem_event_count) % 64;
+            for (unsigned i = 0; i < g_mem_event_count; ++i) {
+                const MemEvent& e = g_mem_events[(start + i) % 64];
+                LOGE("memory: trace %c size=%X addr=%08X caller=%08X", e.op, e.size, e.addr, e.caller);
+            }
+        }
         return 0;
     }
+    MemRecord('a', size, a, caller);
+    if (MemTrace() && a < kContiguousBase + 0x01000000u)
+        LOGE("memory: low alloc size=%X addr=%08X caller=%08X", size, a, caller);
     Commit(a, size);
     std::memset(g_base + a, 0, size);
     return a;
@@ -362,8 +423,18 @@ uint32_t AllocContiguous(uint32_t size, uint32_t lowest, uint32_t highest, uint3
 
 void FreeContiguous(uint32_t va) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-    uint32_t size;
-    if (g_contig.Free(va, &size)) Decommit(va, size);
+    uint32_t size = 0;
+    bool freed = g_contig.Free(va, &size);
+    MemRecord(freed ? 'f' : 'F', size, va, (uint32_t)(uintptr_t)__builtin_return_address(0));
+    if (freed) {
+        if (MemTrace() && va < kContiguousBase + 0x01000000u)
+            LOGE("memory: low free size=%X addr=%08X caller=%08X", size, va,
+                 (uint32_t)(uintptr_t)__builtin_return_address(0));
+        Decommit(va, size);
+    } else if (MemTrace()) {
+        LOGE("memory: FreeContiguous unknown address %08X caller=%08X", va,
+             (uint32_t)(uintptr_t)__builtin_return_address(0));
+    }
 }
 
 uint32_t AllocSystem(uint32_t size, uint32_t align) {
