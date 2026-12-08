@@ -4,11 +4,16 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <string>
 #include <map>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
+#include <functional>
 
 #include "app/app.h"
 #if !defined(_WIN32)
@@ -19,6 +24,7 @@
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
 #include "xdk/d3d8.h"
+#include "xdk/d3d8_rec.h"
 #include "xdk/hle.h"
 #include "xdk/layout.h"
 
@@ -60,6 +66,11 @@ using namespace kernel;
 #ifndef SYM_D3DDevice_GetDepthStencilSurface
 #define SYM_D3DDevice_GetDepthStencilSurface FFFFFE07
 #define HAS_D3DDevice_GetDepthStencilSurface 0
+#endif
+// Optional image-specific address of the XDK's readable vertex-constant shadow.
+#ifndef HAS_D3D_VertexConstantShadow
+#define HAS_D3D_VertexConstantShadow 0
+#define SYM_D3D_VertexConstantShadow FFFFFFFF
 #endif
 
 namespace d3d {
@@ -239,6 +250,7 @@ void Refresh(const void* p, uint32_t va, size_t n) {
 std::unique_ptr<gpu::Backend> g_backend;
 bool g_frame_widened = true;  // gpu::Backend::WidensFrame of the backend CreateBackend made, before any wrapper
 std::recursive_mutex g_lock;
+
 
 std::unordered_map<uint32_t, std::shared_ptr<gpu::VertexShader>> g_vs;
 std::unordered_map<uint32_t, std::shared_ptr<gpu::PixelShader>> g_ps;
@@ -427,6 +439,47 @@ void UpdateSuperSample() {
 }
 
 constexpr uint32_t kVscCount = 192;
+std::atomic<uint32_t> g_presents{0};
+
+// This is the API/inline-push boundary; a present number is a correlation aid,
+// not an asynchronous renderer draw ID.
+void TraceVsc78(uint32_t reg, uint32_t src, uint32_t caller, const char* path) {
+    static const bool enabled = std::getenv("XBE_TRACE_VSC78") != nullptr;
+    static const uint32_t from = [] {
+        const char* s = std::getenv("XBE_TRACE_VSC_FROM");
+        return s ? uint32_t(std::strtoul(s, nullptr, 0)) : 0u;
+    }();
+    if (!enabled || reg != 174 || g_presents.load() < from) return;
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+    static std::array<float, 4> previous{};
+    static uint32_t previousCaller = 0;
+    static const char* previousPath = nullptr;
+    static bool seen = false;
+    const auto& v = g_state.vsc[reg];
+    if (seen && previousCaller == caller && previousPath == path && !std::memcmp(previous.data(), v.data(), 16)) return;
+    previous = v; previousCaller = caller; previousPath = path; seen = true;
+    LOGI("vsc78: present %u path %s caller %08X source %08X value (%g,%g,%g,%g)",
+         g_presents.load(), path, caller, src, double(v[0]), double(v[1]), double(v[2]), double(v[3]));
+}
+// Field-shader key constants: the field vertex program reads c96-c98 (world), c173
+// and c187-c190 (lights). Trace the stores to these registers so the field's
+// transform provenance is visible at draw time (log-only, env-gated).
+void TraceVscKey(uint32_t reg, uint32_t src, uint32_t caller, const char* path) {
+    static const bool enabled = std::getenv("XBE_TRACE_VSCKEY") != nullptr;
+    if (!enabled) return;
+    const bool key = (reg >= 96 && reg <= 99) || (reg >= 173 && reg <= 176) ||
+                     (reg >= 187 && reg <= 190);
+    if (!key) return;
+    const auto& v = g_state.vsc[reg];
+    static std::array<std::array<float, 4>, kVscCount> last{};
+    static std::array<bool, kVscCount> seen{};
+    if (seen[reg] && !std::memcmp(last[reg].data(), v.data(), 16)) return;
+    last[reg] = v; seen[reg] = true;
+    LOGE("vsc-key reg=%u path %s caller %08X src %08X (%g,%g,%g,%g)", reg, path, caller, src,
+         double(v[0]), double(v[1]), double(v[2]), double(v[3]));
+}
+
 // Where that shift lands, read off the vertex programs this title really ran - the renderer's own translations
 // in out/build/verbose/cap*/*/vs_*.hlsl and the constants dumped beside them in frame.txt:
 //  - world: oPos = dot(v0, c[129..132]), then oPos.xyz *= c[97].xyz, then oPos.xyz = oPos.xyz / oPos.w +
@@ -492,6 +545,8 @@ void StoreVsConstants(uint32_t reg, uint32_t n, uint32_t data) {
         uint32_t r = reg + i / 4;
         if (r >= kVscCount) continue;
         Load(g_state.vsc[r], data + i * 4);
+        TraceVsc78(r, data + i * 4, 0, "push");
+        TraceVscKey(r, data + i * 4, 0, "push");
         CentreVsConstant(r);
     }
 }
@@ -548,7 +603,7 @@ void VerticalBlank(X86Context& ctx) {
     uint32_t info = mem::AllocSystem(12), shown = 0;
     auto next = clock::now();
     for (;;) {
-        next = std::max(next + std::chrono::microseconds(16667), clock::now());
+        next = std::max(next + std::chrono::microseconds(uint64_t(16667.0 / TimeScale())), clock::now());
         std::this_thread::sleep_until(next);
         uint32_t count = Dev(XDK_CDevice_VBlankCount) + 1, swaps = Dev(kDevSwapCount);
         SetDev(XDK_CDevice_VBlankCount, count);
@@ -638,7 +693,7 @@ void SetupPresentation(X86Context& ctx, uint32_t w, uint32_t h, uint32_t fmt, ui
     // 60 Hz, widescreen
     if (XDK_CDevice_DisplayFlags != xdk::kUnknown) SetDev(XDK_CDevice_DisplayFlags, 0x400000 | (app::Widescreen() ? 0x10000 : 0));
 #if HAS_D3D_FvfShader
-    if (XDK_CDevice_VertexShader != xdk::kUnknown) SetDev(XDK_CDevice_VertexShader, SYM(D3D_FvfShader));
+    if (XDK_CDevice_VertexShader != xdk::kUnknown) SetDev(XDK_CDevice_VertexShader, 0x33CC0u);
 #endif
     if (kVBlank) {
         // notification event, signalled
@@ -812,7 +867,7 @@ HLE_STDCALL(D3DDevice_BlockUntilVerticalBlank, 0) {
     // 16.667 ms period nor in phase with it, so a frame that finished just after one blank waited
     // past the next and the title locked to half the refresh.
     if (!kVBlank) {
-        std::this_thread::sleep_for(std::chrono::microseconds(16667));
+        std::this_thread::sleep_for(std::chrono::microseconds(uint64_t(16667.0 / TimeScale())));
         return 0;
     }
     const uint32_t start = Dev(XDK_CDevice_VBlankCount);
@@ -911,8 +966,6 @@ HLE_STDCALL(D3DDevice_GetDepthStencilSurface, 1) {
 }
 
 namespace {
-std::atomic<uint32_t> g_presents{0};
-
 // One frame to the window, shared by D3DDevice_Swap and XDK 3925's D3DDevice_Present (name, for the log): the gamma
 // ramp left pending, the back buffer shown, the frame buffers' memory rotated, the swap count incremented and returned.
 uint32_t PresentFrame(const char* name) {
@@ -1104,6 +1157,11 @@ HLE_STDCALL(D3DDevice_SetTextureStageStateNotInline, 3) {
 HLE_STDCALL(D3DDevice_SetTransform, 2) {
     uint32_t t = a[0];
     if (t >= 10) return 0;
+    if (std::getenv("XBE_TRACE_TRANSFORM") && g_presents > 4000) {
+        LOGE("XFORM type=%u caller=%08X m0=%g m1=%g m2=%g m3=%g m12=%g m13=%g m14=%g",
+             t, R32(ctx.esp), GF(a[1]), GF(a[1] + 4), GF(a[1] + 8), GF(a[1] + 12),
+             GF(a[1] + 48), GF(a[1] + 52), GF(a[1] + 56));
+    }
     std::memcpy(HostPtr(kDevice + kDevTransforms + t * 64), HostPtr(a[1]), 64);
     uint32_t pc = t < 2 ? t + 2 : t < 6 ? t + 14 : t + 250;
     Load(g_state.transforms[pc], a[1]);
@@ -1222,12 +1280,47 @@ HLE_STDCALL(D3DDevice_CreateVertexShader, 4) {
         for (uint32_t i = 0; i < n * 4; i++) vs->program.push_back(R32(func + 4 + i * 4));
     }
     gpu::ParseDeclaration(*vs);
-    uint32_t rec = mem::AllocSystem(16, 16);
-    vs->handle = rec | 1;
+    // The guest library keeps its own D3DVertexShader object and other guest code reads it through
+    // CDevice+0x37C. Reproduce the 5455 layout: 0x118 bytes of header, then the program dwords,
+    // then the declaration tokens. The layout is from guest CreateVertexShader 0x184F0.
+    const uint32_t n = uint32_t(vs->program.size()), d = uint32_t(vs->decl.size());
+    const uint32_t bytes = 0x118 + n * 4 + d * 4;
+    uint32_t obj = mem::AllocSystem(bytes, 16);
+    std::memset(HostPtr(obj), 0, bytes);
+    uint32_t flags = 0;
+    if (func) {
+        flags |= 0x10;
+        if ((vs->program_type & 0xFFFF) != 0x2078) flags |= 1;
+        if ((vs->program_type & 0xFFFF) == 0x7378) flags |= 8;
+    }
+    W32(obj, 1);
+    W32(obj + 4, flags);
+    W32(obj + 8, n);
+    W32(obj + 0xC, bytes / 4);
+    for (uint32_t i = 0; i < 16; i++) W32(obj + 0x1C + i * 0x10, 2);
+    if (n) std::memcpy(HostPtr(obj + 0x114), vs->program.data(), n * 4);
+    if (d) std::memcpy(HostPtr(obj + 0x114 + n * 4), vs->decl.data(), d * 4);
+    vs->handle = obj | 1;
     g_vs[vs->handle] = vs;
     W32(out, vs->handle);
     LOG_FIRST(64, "d3d: vertex shader %08X, %zu decl tokens, %zu instructions, type %X", vs->handle, vs->decl.size(),
               vs->program.size() / 4, vs->program_type);
+    if (std::getenv("XBE_DEBUG_VS")) {
+        std::string decl, prog, inputs;
+        char b[64];
+        for (uint32_t t : vs->decl) { std::snprintf(b, sizeof b, " %08X", t); decl += b; }
+        for (size_t i = 0; i + 3 < vs->program.size(); i += 4) {
+            std::snprintf(b, sizeof b, " %08X%08X%08X%08X", vs->program[i], vs->program[i + 1], vs->program[i + 2], vs->program[i + 3]);
+            prog += b;
+        }
+        for (int r = 0; r < 16; r++)
+            if (vs->inputs[size_t(r)].stream >= 0) {
+                std::snprintf(b, sizeof b, " v%d<-%d+%u:%02X", r, vs->inputs[size_t(r)].stream, vs->inputs[size_t(r)].offset,
+                              vs->inputs[size_t(r)].type);
+                inputs += b;
+            }
+        LOGI("d3d: vs %08X decl%s | inputs%s | program%s", vs->handle, decl.c_str(), inputs.c_str(), prog.c_str());
+    }
     return 0;
 }
 
@@ -1260,6 +1353,10 @@ HLE_STDCALL(D3DDevice_SetVertexShader, 1) {
     uint32_t h = a[0];
     Set(g_state.vs_handle, h);
     Set(g_state.vs, nullptr);
+    if (XDK_CDevice_VertexShader != xdk::kUnknown) {
+        W32(kDevice + XDK_CDevice_VertexShader, (h & 1) ? (h & ~1u) : 0x33CC0u);
+        W32(kDevice + 0x380, h);
+    }
     if (h & 1) {
         auto it = g_vs.find(h);
         if (it != g_vs.end()) {
@@ -1277,14 +1374,22 @@ HLE_STDCALL(D3DDevice_SetVertexShader, 1) {
     return 0;
 }
 
-// (register, source, dword count) in ecx/edx/stack: the guest original also copies
-// the data into the fast-constant scratch at 0x259AE0 before tail-calling
-// SetVertexShaderConstantNotInlineFast; the host only needs its own constant copy.
-HLE_FASTCALL(D3DDevice_SetVertexShaderConstant1Fast, 1) {
-    uint32_t reg = a[0], src = a[1], dwords = a[2];
-    for (uint32_t i = 0; i < dwords / 4 && reg + i < kVscCount; i++) {
-        Load(g_state.vsc[reg + i], src + i * 16);
-        CentreVsConstant(reg + i);
+// The non-fast setters update the XDK's CPU-readable shadow as well as the GPU.
+// Keep the unadjusted guest value there: centring changes only the host draw state.
+void MirrorVsConstant(uint32_t reg, const std::array<float, 4>& value) {
+    if constexpr (HAS_D3D_VertexConstantShadow)
+        std::memcpy(HostPtr(SYM(D3D_VertexConstantShadow) + reg * 16), value.data(), 16);
+}
+
+// One register in ecx and a float4 pointer in edx. The fast variant emits no
+// CPU shadow and returns without popping a stack argument.
+HLE_FASTCALL(D3DDevice_SetVertexShaderConstant1Fast, 0) {
+    uint32_t reg = a[0];
+    if (reg < kVscCount) {
+        Load(g_state.vsc[reg], a[1]);
+        TraceVsc78(reg, a[1], R32(ctx.esp), "single-fast");
+        TraceVscKey(reg, a[1], R32(ctx.esp), "single-fast");
+        CentreVsConstant(reg);
     }
     return 0;
 }
@@ -1293,6 +1398,9 @@ HLE_FASTCALL(D3DDevice_SetVertexShaderConstant1, 0) {
     uint32_t reg = a[0];
     if (reg < kVscCount) {
         Load(g_state.vsc[reg], a[1]);
+        TraceVsc78(reg, a[1], R32(ctx.esp), "single");
+        TraceVscKey(reg, a[1], R32(ctx.esp), "single");
+        MirrorVsConstant(reg, g_state.vsc[reg]);
         CentreVsConstant(reg);
     }
     return 0;
@@ -1300,8 +1408,16 @@ HLE_FASTCALL(D3DDevice_SetVertexShaderConstant1, 0) {
 
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstant4, 0) {
     uint32_t reg = a[0], src = a[1];
-    for (uint32_t i = 0; i < 4 && reg + i < kVscCount; i++) {
-        Load(g_state.vsc[reg + i], src + i * 16);
+    // The original reads all four vectors before storing the shadow; this also
+    // handles a source overlapping the destination shadow.
+    std::array<std::array<float, 4>, 4> values;
+    if (reg >= kVscCount) return 0;
+    std::memcpy(values.data(), HostPtr(src), sizeof(values));
+    for (uint32_t i = 0; i < 4 && i < kVscCount - reg; i++) {
+        Set(g_state.vsc[reg + i], values[i]);
+        TraceVsc78(reg + i, src + i * 16, R32(ctx.esp), "four");
+        TraceVscKey(reg + i, src + i * 16, R32(ctx.esp), "four");
+        MirrorVsConstant(reg + i, values[i]);
         CentreVsConstant(reg + i);
     }
     return 0;
@@ -1311,17 +1427,46 @@ HLE_FASTCALL(D3DDevice_SetVertexShaderConstantNotInlineFast, 1) {
     uint32_t reg = a[0], src = a[1], dwords = a[2];
     for (uint32_t i = 0; i < dwords / 4 && reg + i < kVscCount; i++) {
         Load(g_state.vsc[reg + i], src + i * 16);
+        TraceVsc78(reg + i, src + i * 16, R32(ctx.esp), "bulk-fast");
         CentreVsConstant(reg + i);
     }
     return 0;
 }
 
+// Xbox's LoadVertexShader/SelectVertexShader name a shader handle and a push-buffer
+// address. The host has no push-buffer shader cache: the handle is a shader object made by
+// CreateVertexShader, so selecting it is the same state change SetVertexShader makes. NCAA
+// Football 2004 uses these for its UI shaders, and without them the fixed-function fallback
+// had no texture coordinates.
+static void SelectGuestVertexShader(uint32_t handle) {
+    Set(g_state.vs_handle, handle);
+    Set(g_state.vs, nullptr);
+    if (XDK_CDevice_VertexShader != xdk::kUnknown) {
+        W32(kDevice + XDK_CDevice_VertexShader, (handle & 1) ? (handle & ~1u) : 0x33CC0u);
+        W32(kDevice + 0x380, handle);
+    }
+    if (!(handle & 1)) return;
+    auto it = g_vs.find(handle);
+    if (it != g_vs.end()) {
+        Set(g_state.vs, it->second);
+        for (auto& [reg, v] : it->second->constants)
+            if (reg < kVscCount) {
+                Set(g_state.vsc[reg], v);
+                CentreVsConstant(reg);
+            }
+    } else {
+        LOG_FIRST(8, "d3d: vertex shader handle %08X is not a created shader", handle);
+    }
+}
+
 HLE_STDCALL(D3DDevice_LoadVertexShader, 2) {
-    LOG_FIRST(4, "d3d: LoadVertexShader %08X at %u is not supported", a[0], a[1]);
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    SelectGuestVertexShader(a[0]);
     return 0;
 }
 HLE_STDCALL(D3DDevice_SelectVertexShader, 2) {
-    LOG_FIRST(4, "d3d: SelectVertexShader %08X at %u is not supported", a[0], a[1]);
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    SelectGuestVertexShader(a[0]);
     return 0;
 }
 HLE_STDCALL(D3DDevice_SetShaderConstantMode, 1) {
@@ -1406,22 +1551,39 @@ HLE_STDCALL(D3DDevice_SetPixelShaderConstant, 3) {
 
 // drawing
 
+void TracePanelDraw(uint32_t caller, const char* name, uint32_t prim, uint32_t count);
+
 HLE_STDCALL(D3DDevice_DrawVertices, 3) {
+    if (std::getenv("XBE_TRACE_TIMELINE"))
+        LOGI("TIMELINE draw fn=D3DDevice_DrawVertices prim=%u count=%u src=%s active=%d base=%08X caller=%08X",
+             a[0], a[1], ::hle::rec::SourceTag(),
+             int(::hle::rec::Active()), ::hle::rec::Base(), R32(ctx.esp));
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     HleScope hle;
     Walk(Dev(kDevPush));  // constants/attributes pushed inline since the last drain apply to this draw
     SyncDeferred();
+    TracePanelDraw(R32(ctx.esp), "DrawVertices", a[0], a[1]);
     if (g_backend) g_backend->Draw(g_state, a[0], a[1], a[2], nullptr);
     return 0;
 }
 
 HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
+    if (std::getenv("XBE_TRACE_TIMELINE"))
+        LOGI("TIMELINE draw fn=D3DDevice_DrawIndexedVertices prim=%u count=%u src=%s active=%d base=%08X caller=%08X",
+             a[0], a[1], ::hle::rec::SourceTag(),
+             int(::hle::rec::Active()), ::hle::rec::Base(), R32(ctx.esp));
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     HleScope hle;
     Walk(Dev(kDevPush));  // constants/attributes pushed inline since the last drain apply to this draw
     SyncDeferred();
     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
+    uint32_t caller = R32(ctx.esp);
+    uint32_t saved_zen = g_state.rs[gpu::kRsZEnable];
+    bool no_depth_3d = std::getenv("XBE_NO_DEPTH_3D") && caller == 0x222D61u;
+    if (no_depth_3d) Set(g_state.rs[gpu::kRsZEnable], 0);
+    TracePanelDraw(caller, "DrawIndexedVertices", a[0], a[1]);
     if (g_backend) g_backend->Draw(g_state, a[0], 0, a[1], indices);
+    if (no_depth_3d) Set(g_state.rs[gpu::kRsZEnable], saved_zen);
     return 0;
 }
 
@@ -1486,18 +1648,29 @@ void EndPrimitive() {
     struct Made {
         std::shared_ptr<gpu::VertexShader> from, vs;
     };
-    // the render thread tells shaders apart by pointer: one object per program and slot set, the program kept alive
-    static std::map<std::pair<gpu::VertexShader*, uint32_t>, Made> made;
+    // The render thread retains these layouts by pointer. Fixed XYZRHW and XYZ
+    // draws may have identical slots but must not share a transform mode.
+    static std::map<std::tuple<gpu::VertexShader*, uint32_t, bool>, Made> made;
     static std::vector<float> packed;
     uint32_t prim = g_im_prim, count = uint32_t(g_im_vertices.size() / 64), handle = g_state.vs_handle;
     g_im_prim = 0;
     if (!prim || !count) return;
-    if (!(handle & 1) && (handle & 0xE) == 4) LOG_FIRST(1, "d3d: pretransformed immediate mode vertices are not supported");
+    if (std::getenv("XBE_TRACE_VISIBILITY") && !(handle & 1) && (handle & 0xE) == 4) {
+        static uint64_t calls = 0;
+        ++calls;
+        if (calls <= 8 || calls % 500 == 0)
+            LOGI("visibility immediate calls=%llu present=%u prim=%u count=%u fvf=%08X mask=%04X xyzrhw=(%.3f,%.3f,%.3f,%.3f) zen=%u zwrite=%u",
+                 (unsigned long long)calls, g_presents.load(), prim, count, handle, g_im_mask,
+                 double(g_im_vertices[0]), double(g_im_vertices[1]), double(g_im_vertices[2]), double(g_im_vertices[3]),
+                 g_state.rs[gpu::kRsZEnable], g_state.simple[gpu::kMZWriteEnable >> 2]);
+    }
     auto bound = g_state.vs, from = handle & 1 ? bound : nullptr;
-    Made& m = made[{from.get(), g_im_mask}];
+    bool pretransformed = !(handle & 1) && (handle & 0xE) == 4;
+    Made& m = made[{from.get(), g_im_mask, pretransformed}];
     if (!m.vs) {
         m.from = from;
         m.vs = std::make_shared<gpu::VertexShader>();
+        m.vs->pretransformed = pretransformed;
         if (from) {
             m.vs->program = from->program;
             m.vs->program_type = from->program_type;
@@ -1554,6 +1727,32 @@ void Walk(uint32_t end) {
             float f, *a = g_im_attr;
             bool last = true;  // the slot's last component
             std::memcpy(&f, &v, 4);
+            // XBE_VIS_DROP=1 (diagnostic) drops the visibility methods entirely,
+            // the pre-2026-11-13 build's behaviour, for an exact A/B.
+            static const bool visDrop = std::getenv("XBE_VIS_DROP") != nullptr;
+            if (visDrop && (m == 0x17C8 || m == 0x17CC || m == 0x17D0)) {
+                continue;
+            }
+            if (m == 0x17C8) {  // ClearReport: forget the draws counted since the last clear
+                if (g_backend) g_backend->VisibilityClear();
+                if (std::getenv("XBE_TRACE_VISIBILITY")) LOGI("visibility clear value %08X", v);
+                continue;
+            } else if (m == 0x17CC) {  // count-enable state: draws count passing pixels while set
+                Set(g_state.simple[m >> 2], v);
+                if (std::getenv("XBE_TRACE_VISIBILITY")) LOGI("visibility count %u", v);
+                continue;
+            } else if (m == 0x17D0) {  // report: the value is the physical address of the 16-byte report
+                const uint32_t phys = v & 0xFFFFFFu;
+                const uint32_t report_va = mem::VirtualFromPhysical(phys);
+                if (report_va && g_backend) g_backend->VisibilityReport(report_va, 0);
+                if (std::getenv("XBE_TRACE_VIS_LAYOUT")) {
+                    uint32_t dump[4] = {};
+                    if (report_va) std::memcpy(dump, HostPtr(report_va), sizeof(dump));
+                    LOGI("visibility layout arg=%08X phys=%06X report_va=%08X bytes=%08X %08X %08X %08X",
+                         v, phys, report_va, dump[0], dump[1], dump[2], dump[3]);
+                }
+                continue;
+            }
             if (m == 0x17FC) {  // begin/end, 0 ends
                 if (v) {
                     g_im_prim = v;
@@ -1599,10 +1798,52 @@ void Walk(uint32_t end) {
 }  // namespace d3d
 
 HLE_STDCALL(D3DDevice_DrawVerticesUP, 4) {
+    if (std::getenv("XBE_TRACE_TIMELINE"))
+        LOGI("TIMELINE draw fn=D3DDevice_DrawVerticesUP prim=%u count=%u src=%s active=%d base=%08X caller=%08X",
+             a[0], a[1], ::hle::rec::SourceTag(),
+             int(::hle::rec::Active()), ::hle::rec::Base(), R32(ctx.esp));
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     HleScope hle;
     DrawUp(a[0], a[1], HostPtr(a[2]), a[3]);
     return 0;
+}
+
+static uint32_t TraceFrom() {
+    static const uint32_t from = [] {
+        const char* v = std::getenv("XBE_TRACE_UI_PANELS_FROM");
+        return v && *v ? uint32_t(std::strtoul(v, nullptr, 0)) : 4900u;
+    }();
+    return from;
+}
+
+void TracePanelDraw(uint32_t caller, const char* name, uint32_t prim, uint32_t count) {
+    if (std::getenv("XBE_FONT_WORLD") && caller == 0x22A990u && g_presents > 4000) {
+        static int n = 0;
+        if (n++ < 20)
+            LOGE("FONTWORLD world=(%g,%g) view=(%g,%g) proj=(%g,%g) vp=(%u,%u,%u,%u)",
+                 g_state.transforms[256][12], g_state.transforms[256][13],
+                 g_state.transforms[2][12], g_state.transforms[2][13],
+                 g_state.transforms[3][12], g_state.transforms[3][13],
+                 g_state.viewport.x, g_state.viewport.y, g_state.viewport.w, g_state.viewport.h);
+    }
+    if (const char* f = std::getenv("XBE_TRACE_UI_FRAME")) {
+        if (g_presents == uint32_t(std::strtoul(f, nullptr, 0)))
+            LOGE("UFRAME3D caller=%08X %s prim=%u count=%u tex=%08X rt=%08X zen=%u zwrite=%u zfunc=%u vp=%u,%u,%u,%u", caller, name, prim, count,
+                 g_state.textures[0], g_state.rt.header, g_state.rs[gpu::kRsZEnable],
+                 g_state.simple[gpu::kMZWriteEnable >> 2], g_state.simple[gpu::kMZFunc >> 2],
+                 g_state.viewport.x, g_state.viewport.y, g_state.viewport.w, g_state.viewport.h);
+    }
+    if (!std::getenv("XBE_TRACE_UI_PANELS") || g_presents <= TraceFrom()) return;
+    static std::unordered_set<uint64_t> seen;
+    gpu::TextureDesc d{};
+    bool ok = gpu::Describe(g_state.textures[0], d);
+    uint64_t key = uint64_t(caller) << 32 | (ok ? d.data : 0);
+    if (seen.insert(key).second && seen.size() < 160)
+        LOGE("UPANEL3D caller=%08X %s prim=%u count=%u tex=%08X data=%08X fmt=%02X %ux%u blend=%u src=%u dst=%u atest=%u rt=%08X",
+             caller, name, prim, count, g_state.textures[0], ok ? d.data : 0, ok ? d.format : 0,
+             ok ? d.width : 0, ok ? d.height : 0, g_state.simple[gpu::kMBlendEnable >> 2],
+             g_state.simple[gpu::kMSrcBlend >> 2], g_state.simple[gpu::kMDestBlend >> 2],
+             g_state.simple[gpu::kMAlphaTestEnable >> 2], g_state.rt.header);
 }
 
 // BeginPush(dwords) hands out room for raw hardware commands, EndPush(end) runs what the title wrote there:
@@ -1610,6 +1851,8 @@ HLE_STDCALL(D3DDevice_DrawVerticesUP, 4) {
 HLE_STDCALL(D3DDevice_BeginPush, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     g_push_begin = ScratchPush(a[0] * 4);
+    if (std::getenv("XBE_TRACE_PUSHREC"))
+        LOGI("d3d: BeginPush dwords=%u -> %08X caller=%08X", a[0], g_push_begin, R32(ctx.esp));
     return g_push_begin;
 }
 
@@ -1619,6 +1862,8 @@ HLE_STDCALL(D3DDevice_EndPush, 1) {
     constexpr uint32_t kBeginEnd = 0x17FC, kInlineArray = 0x1818;
     static std::vector<uint32_t> vertices;
     uint32_t prim = 0;
+    uint32_t words = 0, draws = 0;
+    const bool pushTrace = std::getenv("XBE_TRACE_PUSHREC") != nullptr;
     for (uint32_t p = g_push_begin, end = a[0]; g_push_begin && p + 4 <= end;) {
         // vertex shader constants, same packet as in Walk (see there)
         if (R32(p) == kVscPush && p + 12 <= end) {
@@ -1626,6 +1871,7 @@ HLE_STDCALL(D3DDevice_EndPush, 1) {
             if ((hdr & 0x1FFC) == kVscMethod && p + 12 + n * 4 <= end) {
                 StoreVsConstants(reg, n, p + 12);
                 p += 12 + n * 4;
+                ++words;
                 continue;
             }
         }
@@ -1634,8 +1880,12 @@ HLE_STDCALL(D3DDevice_EndPush, 1) {
         p += 4;
         if ((head & 0xA0030003) || n * 4 > end - p) {  // anything but a method header
             LOG_FIRST(8, "d3d: EndPush stops at command %08X, %u bytes before the end", head, end - p);
+            if (pushTrace)
+                LOGI("d3d: EndPush stop head=%08X at=%08X end=%08X words=%u draws=%u caller=%08X",
+                     head, p, end, words, draws, R32(ctx.esp));
             break;
         }
+        ++words;
         for (uint32_t i = 0; i < n; i++, p += 4) {
             uint32_t m = head & 0x40000000 ? method : method + i * 4, v = R32(p);
             if (m == kInlineArray) {
@@ -1647,12 +1897,19 @@ HLE_STDCALL(D3DDevice_EndPush, 1) {
                 vertices.clear();
             } else if (prim) {
                 uint32_t stride = VertexBytes(), bytes = uint32_t(vertices.size()) * 4;
-                if (stride && bytes % stride == 0) DrawUp(prim, bytes / stride, vertices.data(), stride);
+                if (stride && bytes % stride == 0) {
+                    TracePanelDraw(R32(ctx.esp), "EndPush", prim, bytes / stride);
+                    DrawUp(prim, bytes / stride, vertices.data(), stride);
+                    ++draws;
+                }
                 else LOG_FIRST(8, "d3d: EndPush primitive %u dropped, %u bytes of vertices of %u", prim, bytes, stride);
                 prim = 0;
             }
         }
     }
+    if (pushTrace)
+        LOGI("d3d: EndPush begin=%08X end=%08X words=%u draws=%u caller=%08X",
+             g_push_begin, a[0], words, draws, R32(ctx.esp));
     g_push_begin = 0;
     ScratchPush();
     return a[0];
@@ -1679,7 +1936,161 @@ HLE_STDCALL(D3DDevice_End, 0) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     HleScope hle;
     Walk(Dev(kDevPush));
+    if (std::getenv("XBE_SKIP_UI_SPRITES") && R32(ctx.esp) == 0x2E74BEu) {
+        g_im_prim = 0; g_im_mask = 0; g_im_vertices.clear();
+        SetDev(XDK_CDevice_Flags, Dev(XDK_CDevice_Flags) & ~0x1800u);
+        return 0;
+    }
+    if (const char* f = std::getenv("XBE_TRACE_UI_FRAME")) {
+        if (g_presents == uint32_t(std::strtoul(f, nullptr, 0))) {
+            uint32_t n = uint32_t(g_im_vertices.size() / 64);
+            gpu::TextureDesc d{};
+            bool ok = gpu::Describe(g_state.textures[0], d);
+            LOGE("UFRAME2D caller=%08X prim=%u count=%u tex=%08X data=%08X fmt=%02X %ux%u rt=%08X zen=%u zwrite=%u zfunc=%u v0=(%.1f,%.1f)",
+                 R32(ctx.esp), g_im_prim, n, g_state.textures[0], ok ? d.data : 0, ok ? d.format : 0,
+                 ok ? d.width : 0, ok ? d.height : 0, g_state.rt.header, g_state.rs[gpu::kRsZEnable],
+                 g_state.simple[gpu::kMZWriteEnable >> 2], g_state.simple[gpu::kMZFunc >> 2],
+                 g_im_vertices.size() >= 2 ? g_im_vertices[0] : 0.0f,
+                 g_im_vertices.size() >= 2 ? g_im_vertices[1] : 0.0f);
+        }
+    }
+    if (std::getenv("XBE_SKIP_UI_PANEL") && R32(ctx.esp) == 0x2E74E6u) {
+        g_im_prim = 0; g_im_mask = 0; g_im_vertices.clear();
+        SetDev(XDK_CDevice_Flags, Dev(XDK_CDevice_Flags) & ~0x1800u);
+        return 0;
+    }
+    if (std::getenv("XBE_TRACE_UI_ORDER")) {
+        uint32_t ret = R32(ctx.esp);
+        if ((ret == 0x22A990u || ret == 0x2E74BEu) && g_presents > 4900)
+            LOGE("UORDER caller=%08X prim=%u count=%u texobj=%08X rt=%08X v0=(%.1f,%.1f)", ret, g_im_prim,
+                 uint32_t(g_im_vertices.size() / 64), g_state.textures[0], g_state.rt.header,
+                 g_im_vertices.size() >= 2 ? g_im_vertices[0] : 0.0f, g_im_vertices.size() >= 2 ? g_im_vertices[1] : 0.0f);
+    }
+    if (std::getenv("XBE_TRACE_UI_QUADS") && g_presents > 4200 && R32(ctx.esp) == 0x2E74BEu) {
+        static std::unordered_set<uint64_t> seen;
+        float x = g_im_vertices.size() >= 2 ? g_im_vertices[0] : 0;
+        float y = g_im_vertices.size() >= 2 ? g_im_vertices[1] : 0;
+        uint64_t key = uint64_t(g_state.textures[0]) << 20 ^ uint64_t(int(x) & 0xFFFF) << 4 ^ uint64_t(int(y) & 0xFFFF);
+        if (seen.insert(key).second && seen.size() < 300) {
+            gpu::TextureDesc d{};
+            bool ok = gpu::Describe(g_state.textures[0], d);
+            LOGE("UQUAD tex=%08X data=%08X v0=(%.1f,%.1f) count=%u %ux%u", g_state.textures[0], ok ? d.data : 0, x, y,
+                 uint32_t(g_im_vertices.size() / 64), ok ? d.width : 0, ok ? d.height : 0);
+        }
+    }
+    if (std::getenv("XBE_TRACE_UI_VERTS") && g_presents > TraceFrom()) {
+        static std::unordered_set<uint64_t> seen;
+        uint32_t ret = R32(ctx.esp), n = uint32_t(g_im_vertices.size() / 64);
+        gpu::TextureDesc d{};
+        bool ok = gpu::Describe(g_state.textures[0], d);
+        uint64_t key = uint64_t(ret) << 40 ^ uint64_t(ok ? d.data : 0) << 8 ^ g_im_mask;
+        if (seen.insert(key).second && seen.size() < 200) {
+            for (uint32_t v = 0; v < n && v < 4; v++) {
+                for (uint32_t sl = 0; sl < 16; sl++) {
+                    if (!(g_im_mask >> sl & 1)) continue;
+                    const float* q = &g_im_vertices[v * 64 + sl * 4];
+                    LOGE("UVERTS caller=%08X tex=%08X data=%08X mask=%04X n=%u v=%u s=%u (%.3f,%.3f,%.3f,%.3f)",
+                         ret, g_state.textures[0], ok ? d.data : 0, g_im_mask, n, v, sl, q[0], q[1], q[2], q[3]);
+                }
+            }
+        }
+    }
+    if (std::getenv("XBE_TRACE_UI_PANELS") && g_presents > TraceFrom()) {
+        uint32_t ret = R32(ctx.esp);
+        if (ret != 0x22A990u) {
+            static std::unordered_set<uint64_t> seen;
+            gpu::TextureDesc d{};
+            bool ok = gpu::Describe(g_state.textures[0], d);
+            uint64_t key = uint64_t(ret) << 32 | (ok ? d.data : 0);
+            if (seen.insert(key).second && seen.size() < 160)
+                LOGE("UPANEL caller=%08X prim=%u count=%u tex=%08X data=%08X fmt=%02X %ux%u blend=%u src=%u dst=%u atest=%u rt=%08X",
+                     ret, g_im_prim, uint32_t(g_im_vertices.size() / 64), g_state.textures[0], ok ? d.data : 0,
+                     ok ? d.format : 0, ok ? d.width : 0, ok ? d.height : 0,
+                     g_state.simple[gpu::kMBlendEnable >> 2], g_state.simple[gpu::kMSrcBlend >> 2], g_state.simple[gpu::kMDestBlend >> 2],
+                     g_state.simple[gpu::kMAlphaTestEnable >> 2], g_state.rt.header);
+        }
+    }
+    uint32_t ui_caller = R32(ctx.esp);
+    bool no_ui_z = std::getenv("XBE_NO_UI_ZWRITE") &&
+                   (ui_caller == 0x2E74BEu || ui_caller == 0x2E74E6u || ui_caller == 0x2E7721u);
+    uint32_t saved_zwrite = g_state.simple[gpu::kMZWriteEnable >> 2];
+    if (no_ui_z) Set(g_state.simple[gpu::kMZWriteEnable >> 2], 0);
+    if (std::getenv("XBE_FONT_WORLD") && ui_caller == 0x22A990u && g_presents > 4500) {
+        static int n = 0;
+        if (n++ < 20)
+            LOGE("FONTWORLD world=(%g,%g) view=(%g,%g) proj=(%g,%g) vp=(%u,%u,%u,%u)",
+                 g_state.transforms[256][12], g_state.transforms[256][13],
+                 g_state.transforms[2][12], g_state.transforms[2][13],
+                 g_state.transforms[3][12], g_state.transforms[3][13],
+                 g_state.viewport.x, g_state.viewport.y, g_state.viewport.w, g_state.viewport.h);
+    }
+    bool font_no_depth = std::getenv("XBE_FONT_NO_DEPTH") && ui_caller == 0x22A990u;
+    if (std::getenv("XBE_FONT_ALPHA") && ui_caller == 0x22A990u) {
+        for (size_t v = 0; v < g_im_vertices.size() / 64; v++) g_im_vertices[v * 64 + 3 * 4 + 3] = 1.0f;
+    }
+    if (std::getenv("XBE_FONT_WHITE") && ui_caller == 0x22A990u) {
+        for (size_t v = 0; v < g_im_vertices.size() / 64; v++) {
+            g_im_vertices[v * 64 + 3 * 4 + 0] = 1.0f;
+            g_im_vertices[v * 64 + 3 * 4 + 1] = 1.0f;
+            g_im_vertices[v * 64 + 3 * 4 + 2] = 1.0f;
+            g_im_vertices[v * 64 + 3 * 4 + 3] = 1.0f;
+        }
+    }
+    bool font_sync_tr = std::getenv("XBE_FONT_SYNC_TRANSFORMS") && ui_caller == 0x22A990u;
+    if (font_sync_tr) {
+        for (uint32_t t = 0; t < 10; t++) {
+            uint32_t pc = t < 2 ? t + 2 : t < 6 ? t + 14 : t + 250;
+            Load(g_state.transforms[pc], kDevice + kDevTransforms + t * 64);
+        }
+    }
+    bool font_screen = std::getenv("XBE_FONT_SCREEN") && ui_caller == 0x22A990u;
+    std::array<float, 16> saved_view_screen{}, saved_proj_screen{};
+    if (font_screen) {
+        saved_view_screen = g_state.transforms[2];
+        saved_proj_screen = g_state.transforms[3];
+        std::array<float, 16> ident{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        Set(g_state.transforms[2], ident);
+        Set(g_state.transforms[3], ident);
+    }
+    bool font_identity = std::getenv("XBE_FONT_IDENTITY") && ui_caller == 0x22A990u;
+    std::array<float, 16> saved_world{}, saved_view{}, saved_proj{};
+    if (font_identity) {
+        saved_world = g_state.transforms[256];
+        saved_view = g_state.transforms[2];
+        saved_proj = g_state.transforms[3];
+        std::array<float, 16> ident{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        Set(g_state.transforms[256], ident);
+        Set(g_state.transforms[2], ident);
+        Set(g_state.transforms[3], ident);
+    }
+    bool font_atest = std::getenv("XBE_FONT_ATEST") && ui_caller == 0x22A990u;
+    uint32_t saved_atest = g_state.simple[gpu::kMAlphaTestEnable >> 2];
+    uint32_t saved_afunc = g_state.simple[gpu::kMAlphaFunc >> 2];
+    uint32_t saved_aref = g_state.simple[gpu::kMAlphaRef >> 2];
+    if (font_atest) {
+        Set(g_state.simple[gpu::kMAlphaTestEnable >> 2], 1);
+        Set(g_state.simple[gpu::kMAlphaFunc >> 2], 0x204);
+        Set(g_state.simple[gpu::kMAlphaRef >> 2], 1);
+    }
+    uint32_t saved_zen = g_state.rs[gpu::kRsZEnable];
+    if (font_no_depth) Set(g_state.rs[gpu::kRsZEnable], 0);
     EndPrimitive();
+    if (font_no_depth) Set(g_state.rs[gpu::kRsZEnable], saved_zen);
+    if (font_identity) {
+        Set(g_state.transforms[256], saved_world);
+        Set(g_state.transforms[2], saved_view);
+        Set(g_state.transforms[3], saved_proj);
+    }
+    if (font_screen) {
+        Set(g_state.transforms[2], saved_view_screen);
+        Set(g_state.transforms[3], saved_proj_screen);
+    }
+    if (font_atest) {
+        Set(g_state.simple[gpu::kMAlphaTestEnable >> 2], saved_atest);
+        Set(g_state.simple[gpu::kMAlphaFunc >> 2], saved_afunc);
+        Set(g_state.simple[gpu::kMAlphaRef >> 2], saved_aref);
+    }
+    if (no_ui_z) Set(g_state.simple[gpu::kMZWriteEnable >> 2], saved_zwrite);
     SetDev(XDK_CDevice_Flags, Dev(XDK_CDevice_Flags) & ~0x1800u);
     return 0;
 }

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <vector>
@@ -117,6 +118,7 @@ struct Voice {
     bool playing = false, looping = false, paused = false;
     bool sync = false;  // held until IDirectSound_SynchPlayback
     bool active = false, ending = false;  // stream: took a packet since it went quiet, quiet again once they run out
+    uint32_t trace_polls = 0;
     double pos = 0;  // frames
     uint32_t freq = 0;
     // stream
@@ -159,6 +161,7 @@ float g_stat_peak = 0.0f;
 
 
 float Db(int32_t hundredths) { return hundredths <= -10000 ? 0.0f : std::pow(10.0f, hundredths / 2000.0f); }
+bool TraceCursor() { static const bool on = std::getenv("XBE_TRACE_DS_CURSOR") != nullptr; return on; }
 
 uint32_t FramesOf(const Voice& v, uint32_t bytes) {
     if (v.tag == 0x69) return bytes / (36u * v.channels) * 64;  // WAVE_FORMAT_XBOX_ADPCM
@@ -278,6 +281,38 @@ void Deactivate(Voice& v) {
     if (v.active) v.active = v.paused = v.ending = false;
 }
 
+// Diagnostic: pre-mute stereo float32 WAV dump of the mixed output.
+// Enable with XBE_DSOUND_DUMP=/path/file.wav (run with XBE_MUTE=1 to silence the host).
+static void DumpPcm(const float* out, uint32_t frames) {
+    const char* path = std::getenv("XBE_DSOUND_DUMP");
+    if (!path || !*path) return;
+    struct WavHdr { char riff[4]; uint32_t riffSize; char wave[4]; char fmt[4]; uint32_t fmtSize;
+                    uint16_t format; uint16_t ch; uint32_t rate; uint32_t byteRate; uint16_t block;
+                    uint16_t bits; char data[4]; uint32_t dataSize; };
+    static_assert(sizeof(WavHdr) == 44, "wav header");
+    static FILE* f = nullptr;
+    static bool tried = false;
+    static uint64_t total = 0;
+    if (!tried) {
+        tried = true;
+        f = std::fopen(path, "wb");
+        if (f) {
+            WavHdr h = {{'R','I','F','F'}, 36, {'W','A','V','E'}, {'f','m','t',' '}, 16, 3, 2, 48000,
+                        48000u * 2u * 4u, 8, 32, {'d','a','t','a'}, 0};
+            std::fwrite(&h, sizeof h, 1, f);
+        }
+    }
+    if (!f) return;
+    std::fwrite(out, sizeof(float), size_t(frames) * 2u, f);
+    total += frames;
+    if (total % 48000u < frames) {
+        uint32_t dataSize = uint32_t(total * 8u);
+        uint32_t riffSize = 36u + dataSize;
+        std::fseek(f, 4, SEEK_SET); std::fwrite(&riffSize, 4, 1, f);
+        std::fseek(f, 40, SEEK_SET); std::fwrite(&dataSize, 4, 1, f);
+        std::fseek(f, 0, SEEK_END); std::fflush(f);
+    }
+}
 void Render(float* out, uint32_t frames) {
     std::memset(out, 0, frames * 2 * sizeof(float));
     std::lock_guard<std::recursive_mutex> lock(g_lock);
@@ -357,6 +392,7 @@ void Render(float* out, uint32_t frames) {
             }
         }
     }
+    DumpPcm(out, frames);
     for (uint32_t i = 0; i < frames * 2; i++) out[i] = std::clamp(out[i], -1.0f, 1.0f);
     // Mixer-side proof: peak of what was just mixed, plus a throttled census.
     for (uint32_t i = 0; i < frames * 2; i++) g_stat_peak = std::max(g_stat_peak, std::fabs(out[i]));
@@ -431,12 +467,32 @@ void SetBins(Voice& v, uint32_t mixbins) {
         v.bin_mb[v.bin[i]] = int32_t(R32(pairs + i * 8 + 4));
     }
     v.nbins = uint8_t(n);
+    if (std::getenv("XBE_TRACE_DSOUND_MIX")) {
+        static uint32_t logged = 0;
+        if (logged++ < 32) {
+            char buf[256] = {}; size_t off = 0;
+            for (uint32_t i = 0; i < n && i < 8 && off + 24 < sizeof buf; i++)
+                off += size_t(std::snprintf(buf + off, sizeof buf - off, "%s%u:%d", i ? "," : "",
+                                            v.bin[i], int(v.bin_mb[v.bin[i]])));
+            LOGI("DSMIX SetBins n=%u [%s]", n, buf);
+        }
+    }
 }
 // volumes only, the bins stay
 void SetBinVolumes(Voice& v, uint32_t mixbins) {
     if (!mixbins) return;
     uint32_t n = std::min<uint32_t>(R32(mixbins), 32), pairs = R32(mixbins + 4);
     for (uint32_t i = 0; i < n; i++) v.bin_mb[R32(pairs + i * 8) & 31] = int32_t(R32(pairs + i * 8 + 4));
+    if (std::getenv("XBE_TRACE_DSOUND_MIX")) {
+        static uint32_t logged = 0;
+        if (logged++ < 16) {
+            char buf[256] = {}; size_t off = 0;
+            for (uint32_t i = 0; i < n && i < 8 && off + 24 < sizeof buf; i++)
+                off += size_t(std::snprintf(buf + off, sizeof buf - off, "%s%u:%d", i ? "," : "",
+                                            R32(pairs + i * 8) & 31, int(int32_t(R32(pairs + i * 8 + 4)))));
+            LOGI("DSMIX SetBinVolumes n=%u [%s]", n, buf);
+        }
+    }
 }
 // 600 mB unless 3D or a mix in or effect in buffer
 float DefaultHeadroom(uint32_t flags) { return flags & 0x382010 ? 1.0f : Db(-600); }
@@ -455,6 +511,9 @@ uint32_t NewBuffer(uint32_t desc, uint32_t out) {
     v.obj = obj;
     uint32_t flags = R32(desc + 4), bytes = R32(desc + 8);  // DSBUFFERDESC: size, flags, bytes, format, mix bins
     ReadFormat(v, R32(desc + 12));
+    if (TraceCursor() && !v.rate)
+        LOGI("dsound: zero-rate create obj=%08X format=%08X tag=%X channels=%u align=%u bits=%u",
+             obj, R32(desc + 12), v.tag, v.channels, v.align, v.bits);
     SetBins(v, R32(desc + 16));
     v.is3d = flags & 0x10;  // DSBCAPS_CTRL3D
     v.headroom = DefaultHeadroom(flags);
@@ -715,6 +774,9 @@ BUFFER(Play, 4) {
     v.looping = a[3] & 1;
     if (a[3] & 2) v.pos = 0;
     v.sync = a[3] & 4;
+    if (TraceCursor() && v.play_len <= 2048)
+        LOGI("dsound: short play obj=%08X flags=%X len=%u loop=%u/%u tag=%X ch=%u rate=%u align=%u bits=%u freq=%u",
+             v.obj, a[3], v.play_len, v.loop_start, v.loop_len, v.tag, v.channels, v.rate, v.align, v.bits, v.freq);
     return 0;
 }
 // (this, reference time low, reference time high, flags): Play with a scheduled
@@ -776,6 +838,15 @@ BUFFER(GetStatus, 2) {
 }
 BUFFER(GetCurrentPosition, 3) {
     uint32_t p = BytesOf(v, uint32_t(v.pos));
+    // Optional, bounded tracing for short ring buffers, sampled under g_lock.
+    if (TraceCursor() && v.play_len <= 2048) {
+        const uint32_t n = ++v.trace_polls;
+        if (n <= 4 || n % 300 == 0)
+            LOGI("dsound: cursor obj=%08X calls=%u playing=%u looping=%u paused=%u sync=%u "
+                 "data=%08X bytes=%u play_len=%u loop=%u/%u tag=%X channels=%u rate=%u align=%u bits=%u freq=%u pos=%.2f p=%u",
+                 v.obj, n, v.playing, v.looping, v.paused, v.sync, v.data, v.bytes, v.play_len,
+                 v.loop_start, v.loop_len, v.tag, v.channels, v.rate, v.align, v.bits, v.freq, v.pos, p);
+    }
     if (a[1]) W32(a[1], p);
     if (a[2]) W32(a[2], v.play_len ? (p + BytesOf(v, 64 * 4)) % v.play_len : 0);
     return 0;
@@ -848,6 +919,9 @@ BUFFER(SetRolloffCurve, 4) {
 BUFFER(SetOutputBuffer, 2) { return 0; }  // the voice keeps its own mix bins
 BUFFER(SetFormat, 2) {
     ReadFormat(v, a[1]);
+    if (TraceCursor() && !v.rate)
+        LOGI("dsound: zero-rate setformat obj=%08X format=%08X tag=%X channels=%u align=%u bits=%u",
+             v.obj, a[1], v.tag, v.channels, v.align, v.bits);
     v.freq = 0;
     v.block = -1;
     return 0;

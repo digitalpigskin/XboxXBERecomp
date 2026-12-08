@@ -1,9 +1,14 @@
 #pragma once
+#include <cstdio>
+#include <functional>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
+#include <vector>
 
 #include "image_symbols.h"
 #include "kernel/kernel.h"
+#include "kernel/memory.h"
 
 // Symbols are named in config/<image>.toml; the recompiler writes their addresses to image_symbols.h
 #define X86_CAT_(a, b) a##b
@@ -87,6 +92,94 @@ inline uint32_t Call(X86Context& ctx, uint32_t fn, const Map& m, std::initialize
 }
 }  // namespace hle
 
+// Host-side record/replay of the title's push-buffer batches. While the guest
+// records a batch (its push context is redirected into one of its own buffers)
+// every state or draw call is appended to a host list keyed by that buffer's
+// base address instead of being executed; the batch's replay call then runs the
+// list in order. Arguments are kept as guest addresses, so vertex, index and
+// texture data are read again at replay time, as the hardware would.
+namespace hle {
+namespace rec {
+struct Call {
+    std::function<uint32_t(X86Context&)> fn;
+    bool draw = false;
+};
+inline uint32_t& Base() { static uint32_t v = 0; return v; }      // guest buffer base being recorded
+inline bool& Replaying() { static bool v = false; return v; }
+inline std::unordered_map<uint32_t, std::vector<Call>>& Lists() {
+    static std::unordered_map<uint32_t, std::vector<Call>> v;
+    return v;
+}
+inline uint32_t& Scratch() { static uint32_t v = 0; return v; }   // guest stack for a rebuilt call
+
+// the "state or draw" entry points; everything else (creation, queries, blocking,
+// swap/present, fences, push-space) keeps running live
+inline const char* const kRecorded[] = {
+    "D3DDevice_DrawVertices", "D3DDevice_DrawIndexedVertices", "D3DDevice_DrawVerticesUP",
+    "D3DDevice_Begin", "D3DDevice_End", "D3DDevice_Clear",
+    "D3DDevice_SetRenderState_Simple", "D3DDevice_SetRenderStateNotInline",
+    "D3DDevice_SetTextureState_TexCoordIndex", "D3DDevice_SetTextureState_BumpEnv",
+    "D3DDevice_SetTextureState_BorderColor", "D3DDevice_SetTextureState_ColorKeyColor",
+    "D3DDevice_SetTextureStageStateNotInline", "D3DDevice_SetTransform", "D3DDevice_SetMaterial",
+    "D3DDevice_SetTexture", "D3DDevice_SetPalette", "D3DDevice_SwitchTexture",
+    "D3DDevice_SetStreamSource", "D3DDevice_SetIndices", "D3DDevice_SetVertexShader",
+    "D3DDevice_SetVertexShaderConstant1Fast", "D3DDevice_SetVertexShaderConstant1",
+    "D3DDevice_SetVertexShaderConstant4", "D3DDevice_SetVertexShaderConstantNotInlineFast",
+    "D3DDevice_LoadVertexShader", "D3DDevice_SelectVertexShader", "D3DDevice_SetShaderConstantMode",
+    "D3DDevice_SetPixelShader", "D3DDevice_SetPixelShaderConstant",
+    "D3DDevice_SetViewport", "D3DDevice_SetScissors", "D3DDevice_SetScreenSpaceOffset",
+    "D3DDevice_SetRenderTarget", "D3DDevice_SetTile",
+};
+inline const char* const kRecordedDraws[] = {
+    "D3DDevice_DrawVertices", "D3DDevice_DrawIndexedVertices", "D3DDevice_DrawVerticesUP",
+    "D3DDevice_Begin", "D3DDevice_End", "D3DDevice_Clear",
+};
+inline bool NameIs(std::string_view name, const char* const* list, size_t count) {
+    if (name.size() > 4 && name.compare(0, 4, "hle_") == 0) name.remove_prefix(4);
+    for (size_t i = 0; i < count; ++i)
+        if (name == list[i]) return true;
+    return false;
+}
+// name is the HLE body name, e.g. hle_D3DDevice_DrawIndexedVertices
+inline bool IsRecorded(std::string_view name) {
+    return NameIs(name, kRecorded, sizeof(kRecorded) / sizeof(*kRecorded));
+}
+inline bool IsDraw(std::string_view name) {
+    return NameIs(name, kRecordedDraws, sizeof(kRecordedDraws) / sizeof(*kRecordedDraws));
+}
+inline bool Active() { return Base() != 0 && !Replaying(); }
+inline uint32_t& ReplayBase() { static uint32_t v = 0; return v; }
+// where the call currently executing came from: live, capture or replay:<base>
+inline const char* SourceTag() {
+    static char tag[32];
+    if (Base() && !Replaying()) return "capture";
+    if (Replaying()) { std::snprintf(tag, sizeof(tag), "replay:%08X", ReplayBase()); return tag; }
+    return "live";
+}
+inline void Capture(std::function<uint32_t(X86Context&)> fn, bool draw) {
+    Lists()[Base()].push_back(Call{std::move(fn), draw});
+}
+// write vals[0..n) where the ABI expects them: registers, or a scratch guest stack
+inline void SetupArgs(X86Context& ctx, const Map& m, const uint32_t* vals, int n) {
+    if (!Scratch()) Scratch() = ::mem::AllocSystem(4 * (kMaxArgs + 2));
+    const uint32_t sp = Scratch();
+    ::kernel::W32(sp, 0);  // fake return address
+    for (int i = 0; i < n; ++i) {
+        if (!m.mapped || m.loc[i] == stack) {
+            const uint32_t slot = m.mapped ? m.slot[i] : uint32_t(i);
+            ::kernel::W32(sp + 4 + 4 * slot, vals[i]);
+        } else {
+            ctx.*kReg[m.loc[i]] = vals[i];
+        }
+    }
+    ctx.esp = sp;
+}
+// argument map of an argument type, for rebuilding the call at replay time
+template <class A> struct AbiMap { static constexpr Map map = Map{}; };
+template <class S> struct AbiMap<Args<S>> { static constexpr Map map = S::map; };
+}  // namespace rec
+}  // namespace hle
+
 // S::map is the function's map and A its argument type: plain stack arguments unless the image maps the name
 #define HLE_ABI_(S, A, text, declared, counted)                                                \
     struct S {                                                                                 \
@@ -95,14 +188,28 @@ inline uint32_t Call(X86Context& ctx, uint32_t fn, const Map& m, std::initialize
     static_assert(counted, "[abi] " text " does not have the argument count of the function"); \
     using A = std::conditional_t<S::map.mapped, ::hle::Args<S>, ::kernel::Args>;
 
-#define HLE_BODY_(fn, guest, A, pops)                    \
-    static uint32_t fn(X86Context& ctx, const A& a);     \
-    X86_FUNC(guest) {                                    \
-        (void)base;                                      \
-        A args{ctx};                                     \
-        uint32_t r = fn(ctx, args);                      \
-        ::kernel::Return(ctx, r, pops);                  \
-    }                                                    \
+#define HLE_BODY_(fn, guest, A, pops, nargs)                                         \
+    static uint32_t fn(X86Context& ctx, const A& a);                                 \
+    X86_FUNC(guest) {                                                                \
+        (void)base;                                                                  \
+        A args{ctx};                                                                 \
+        if ((nargs) > 0 && ::hle::rec::Active() && ::hle::rec::IsRecorded(#fn)) {    \
+            uint32_t vals[::hle::kMaxArgs] = {};                                     \
+            const int n = (nargs) < ::hle::kMaxArgs ? (nargs) : ::hle::kMaxArgs;     \
+            for (int i = 0; i < n; ++i) vals[i] = args[i];                           \
+            ::hle::rec::Capture(                                                    \
+                [vals, n](X86Context& c) -> uint32_t {                               \
+                    ::hle::rec::SetupArgs(c, ::hle::rec::AbiMap<A>::map, vals, n);   \
+                    A a2{c};                                                         \
+                    return fn(c, a2);                                                \
+                },                                                                   \
+                ::hle::rec::IsDraw(#fn));                                            \
+            ::kernel::Return(ctx, 0, pops);                                          \
+            return;                                                                  \
+        }                                                                            \
+        uint32_t r = fn(ctx, args);                                                  \
+        ::kernel::Return(ctx, r, pops);                                              \
+    }                                                                                \
     static uint32_t fn([[maybe_unused]] X86Context& ctx, [[maybe_unused]] const A& a)
 
 // Host implementation of a guest function: the strong definition replaces the recompiled weak one.
@@ -111,18 +218,18 @@ inline uint32_t Call(X86Context& ctx, uint32_t fn, const Map& m, std::initialize
     HLE_ABI_(hle_abi_##name, hle_args_##name, #name, ::hle::Map{},              \
              !hle_abi_##name::map.mapped || hle_abi_##name::map.n == (nargs))   \
     HLE_BODY_(hle_##name, GUEST(name), hle_args_##name,                         \
-              hle_abi_##name::map.mapped ? hle_abi_##name::map.pops : (nargs))
+              hle_abi_##name::map.mapped ? hle_abi_##name::map.pops : (nargs), (nargs))
 
 // __fastcall: first two arguments in ecx and edx, the rest on the stack
 #define HLE_FASTCALL(name, stack_args)                                                                   \
     HLE_ABI_(hle_abi_##name, hle_args_##name, #name, ::hle::Fastcall(stack_args),                        \
              hle_abi_##name::map.n == 2 + (stack_args) || (hle_abi_##name::map.n == 1 && !(stack_args))) \
-    HLE_BODY_(hle_##name, GUEST(name), hle_args_##name, hle_abi_##name::map.pops)
+    HLE_BODY_(hle_##name, GUEST(name), hle_args_##name, hle_abi_##name::map.pops, 2 + (stack_args))
 
 // __cdecl: the caller pops the arguments
 #define HLE_CDECL(name)                                                       \
     HLE_ABI_(hle_abi_##name, hle_args_##name, #name, ::hle::Map{}, true)      \
-    HLE_BODY_(hle_##name, GUEST(name), hle_args_##name, hle_abi_##name::map.mapped ? hle_abi_##name::map.pops : 0)
+    HLE_BODY_(hle_##name, GUEST(name), hle_args_##name, hle_abi_##name::map.mapped ? hle_abi_##name::map.pops : 0, 0)
 
 // Runs before the recompiled function, which then sees its arguments untouched
 #define HLE_WRAP_(fn, guest, orig, A)                \

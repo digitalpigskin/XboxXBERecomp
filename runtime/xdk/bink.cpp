@@ -3,6 +3,7 @@
 #include <mutex>
 #include <unordered_set>
 
+#include "core/log.h"
 #include "xdk/hle.h"
 
 using namespace kernel;
@@ -10,6 +11,7 @@ using namespace kernel;
 X86_EXTERN_FUNC(GUEST_ORIG(BinkGetSummary));
 X86_FUNC(GUEST(BinkGetSummary)) {
     uint32_t bink = R32(ctx.esp + 4);
+    if (std::getenv("XBE_TRACE_BINK")) LOGI("bink GetSummary %08X", bink);
     if (bink) {
         // 0x134 bytes read, 0x13C read time in ms
         uint64_t scaled = uint64_t(R32(bink + 0x134)) * 1000;
@@ -32,6 +34,7 @@ std::unordered_set<uint32_t> g_held;  // movies whose frame was not decoded this
 X86_EXTERN_FUNC(GUEST_ORIG(BinkDoFrame));
 X86_FUNC(GUEST(BinkDoFrame)) {
     uint32_t bink = R32(ctx.esp + 4);
+    if (std::getenv("XBE_TRACE_BINK")) LOGI("bink DoFrame %08X", bink);
     if (bink && CallGuest(ctx, kBinkWait, {bink})) {
         std::lock_guard<std::mutex> lock(g_held_lock);
         g_held.insert(bink);
@@ -45,6 +48,7 @@ X86_FUNC(GUEST(BinkDoFrame)) {
 X86_EXTERN_FUNC(GUEST_ORIG(BinkNextFrame));
 X86_FUNC(GUEST(BinkNextFrame)) {
     uint32_t bink = R32(ctx.esp + 4);
+    if (std::getenv("XBE_TRACE_BINK")) LOGI("bink NextFrame %08X", bink);
     {
         std::lock_guard<std::mutex> lock(g_held_lock);
         if (g_held.erase(bink)) {
