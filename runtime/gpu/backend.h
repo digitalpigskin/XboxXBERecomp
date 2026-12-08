@@ -38,6 +38,14 @@ public:
     virtual void RecordLate(uint32_t) {}
     virtual void Flush() = 0;
     virtual void SetGamma(const uint8_t* ramp /*3 x 256*/) = 0;
+    // D3D8 visibility tests (occlusion queries). The default is to do nothing:
+    // a backend that cannot report keeps the title's result polls pending.
+    // visibility tests: draws count passing pixels while kMCountEnable is set; ClearReport forgets the counted
+    // draws, GetReport writes the 16-byte report (time, count, then 0 for done) once the GPU is past them
+    virtual void VisibilityClear() {}
+    virtual void VisibilityBegin() {}
+    virtual void VisibilityEnd() {}
+    virtual void VisibilityReport(uint32_t /*guest_addr*/, uint32_t /*test_index*/) {}
     // the frame target is drawn app::AspectWiden() wider for an ultrawide output (Hor+): the XDK layer then moves the
     // title's horizontal centre to the widened frame's centre. False draws the console's width and moves nothing.
     // Asked of the backend CreateBackend made, once, before the render thread's wrapper takes it.

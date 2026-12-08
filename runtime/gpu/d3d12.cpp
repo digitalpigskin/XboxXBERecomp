@@ -2332,6 +2332,7 @@ void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c) 
     InverseTranspose3x3(wv, n);
     Transpose(n, c.wvn);
     for (int t = 0; t < 4; t++) Transpose(s.transforms[kTsTexture0 + size_t(t)].data(), c.tm[t]);
+    for (int t = 0; t < 4; t++) c.texscale[t][0] = c.texscale[t][1] = c.texscale[t][2] = c.texscale[t][3] = 1.0f;
 }
 
 // D3DLIGHT8 as floats: Type, Diffuse[4], Specular[4], Ambient[4], Position[3], Direction[3], Range, Falloff,

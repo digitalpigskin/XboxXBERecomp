@@ -5,6 +5,7 @@
 #if !defined(_WIN32)
 
 #include "gpu/vulkan.h"
+#include "xdk/hle.h"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -37,6 +39,7 @@
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend.h"
+#include "gpu/shot.h"
 #include "gpu/shaders.h"
 #include "gpu/spirv.h"
 #include "gpu/texture.h"
@@ -45,6 +48,7 @@
 #include "kernel/memory.h"
 
 namespace gpu {
+std::atomic<bool> g_gateShot{false};
 namespace {
 
 constexpr int kFrames = 3;
@@ -254,6 +258,12 @@ bool LatchCpuWrite(Target& t) {
     t.sig = sig; return true;
 }
 uint64_t TargetMapKey(uint32_t data, bool depth) { return uint64_t(data) << 1 | (depth ? 1 : 0); }
+static uint64_t Fnv1a64(const void* ptr, size_t n) {
+    const uint8_t* p = static_cast<const uint8_t*>(ptr);
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
 struct DrawTextures {
     TexInfo info[4]; VkImageView view[4] = {}; TextureDesc desc[4]; bool hasDesc[4] = {};
     bool rt[4] = {}; float k[4] = {1,1,1,1}; float wide[4] = {};
@@ -265,7 +275,7 @@ struct DrawShaders {
 };
 struct GuestExtent { uint32_t w, h; float dx = 0; };
 struct PsoKey {
-    uint64_t vs, ps; uint32_t regs, topo, strip, has_rt, has_ds; uint32_t elements[16];
+    uint64_t vs, ps; uint32_t regs, topo, strip, has_rt, has_ds; uint32_t elements[16], strides[16];
     uint32_t blend, src, dst, op, wmask, zen, zwrite, zfunc, sten, sfunc, smask, swmask, sfail, szfail, spass, cull, ccw, fill;
     int32_t zbias; float zslope; uint32_t rtfmt; uint32_t sref;
 };
@@ -304,6 +314,10 @@ public:
     void RecordLate(uint32_t data) override;
     void Flush() override;
     void SetGamma(const uint8_t* ramp) override;
+    void VisibilityClear() override;
+    void VisibilityBegin() override;
+    void VisibilityEnd() override;
+    void VisibilityReport(uint32_t guest_addr, uint32_t test_index) override;
     bool WidensFrame() const override { return app::HostAspect() > 0.0f; }
 private:
     struct Frame {
@@ -416,7 +430,7 @@ private:
     void PeriodicCapture(Target* front);
     void SavePipelineCache();
     void CapSaveColor(Target& t, const char* name);
-    void CapSaveColorAs(Target& t, const std::filesystem::path& file);
+    bool CapSaveColorAs(Target& t, const std::filesystem::path& file);
     void CapStep(const Surface& rt);
     void Destroy();
 
@@ -440,6 +454,8 @@ private:
     VkCommandPool pool_ = VK_NULL_HANDLE;
     Frame frames_[kFrames];
     uint64_t frame_ = 0, presents_ = 0;
+    uint64_t stepTarget_ = UINT64_MAX;
+    uint32_t stepIndex_ = 0;
     bool recording_ = false; uint64_t segmentGen_ = 0;  // bumped every time EnsureRecording opens a segment
     // The open render pass. BeginTargetPass leaves it open and reuses it for the next draw on the same
     // attachments; FlushPass ends it, and every command that may not be recorded inside a render pass
@@ -479,6 +495,16 @@ private:
     // no shared mutable container left to race, and Submit pays one atomic store per
     // segment, nothing per draw.
     std::atomic<uint64_t> submitCounter_{0};
+    // D3D8 visibility tests: while the count-enable state is set every draw gets an
+    // occlusion query of its own; ClearReport forgets them and GetReport sums them
+    // into the 16-byte hardware report. The pool is reset when a command segment
+    // opens (vkCmdResetQueryPool is illegal inside a render pass).
+    VkQueryPool visPool_ = VK_NULL_HANDLE;
+    static constexpr uint32_t kVisQueries = 512;
+    uint32_t visNext_ = 0;
+    std::vector<uint32_t> visCounted_;
+    // diagnostic counters: draws/vertices counted since the last clear
+    uint32_t visDraws_ = 0, visVerts_ = 0;
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipelineCache pipelineCache_ = VK_NULL_HANDLE;
@@ -716,6 +742,7 @@ void VulkanBackend::EnsureRecording() {
     InvalidateBinds();                         // nor any of its bindings
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     vkBeginCommandBuffer(f.cmd, &bi); recording_ = true;
+    if (visPool_) vkCmdResetQueryPool(f.cmd, visPool_, 0, kVisQueries);
 }
 // An allocation is only valid in the segment that will record its use: it must be
 // handed out while that segment is open, stamped with its generation. Anything
@@ -800,6 +827,69 @@ void VulkanBackend::Submit(bool wait, VkSemaphore waitSem, VkSemaphore signalSem
     if (wait) { WaitFrame(f); f.used = 0; }
 }
 void VulkanBackend::Flush() { Submit(true); }
+// Visibility tests (hardware model): the title sets kMCountEnable while its test
+// geometry draws, so Draw wraps each of those draws in an occlusion query and
+// records it. ClearReport forgets them; GetReport writes the 16-byte report
+// (time, count at +8, then 0 for done at +0x0C) once the GPU is past the draws.
+// The console counts its own pixels, so host fragments are scaled back down.
+void VulkanBackend::VisibilityBegin() {}
+void VulkanBackend::VisibilityEnd() {}
+void VulkanBackend::VisibilityClear() {
+    visCounted_.clear();
+    visNext_ = 0;
+    visDraws_ = 0;
+    visVerts_ = 0;
+    if (std::getenv("XBE_TRACE_VISIBILITY")) LOGI("visibility clear");
+}
+void VulkanBackend::VisibilityReport(uint32_t guest_addr, uint32_t test_index) {
+    if (!visPool_) return;
+    // XBE_VIS_LEGACY=1 (diagnostic) leaves every report pending, the pre-fix
+    // behaviour, to A/B whether delivered counts changed the title's decisions.
+    static const bool legacyPending = std::getenv("XBE_VIS_LEGACY") != nullptr;
+    if (legacyPending) {
+        if (std::getenv("XBE_TRACE_VISIBILITY")) LOGI("visibility report legacy pending report=%08X", guest_addr);
+        return;
+    }
+    Flush();  // submit and wait: the counted draws have executed
+    uint64_t total = 0;
+    unsigned ready = 0;
+    for (uint32_t slot : visCounted_) {
+        uint64_t value = 0;
+        const VkResult r = vkGetQueryPoolResults(device_, visPool_, slot, 1, sizeof(value), &value,
+                                                 sizeof(value), 0);
+        if (r == VK_SUCCESS) { total += value; ++ready; }
+        else if (std::getenv("XBE_TRACE_VISIBILITY"))
+            LOGI("visibility report query %u not ready r=%d", slot, int(r));
+    }
+    double spp = 1.0;
+    if (boundRt_ && boundRt_->gw && boundRt_->gh)
+        spp = double(boundRt_->w) * double(boundRt_->h) / (double(boundRt_->gw) * double(boundRt_->gh));
+    if (!(spp > 0.0)) spp = 1.0;
+    uint32_t count = uint32_t(double(total) / spp + 0.5);
+    static const bool visForce = std::getenv("XBE_VIS_FORCE") != nullptr;
+    if (visForce && count == 0) {
+        count = 1;
+        if (std::getenv("XBE_TRACE_VISIBILITY")) LOGI("visibility force report=%08X zero->one", guest_addr);
+    }
+    static const bool oldMode = std::getenv("XBE_VIS_OLD") != nullptr;
+    if (guest_addr) {
+        uint32_t* rp = static_cast<uint32_t*>(kernel::HostPtr(guest_addr));
+        if (oldMode) {
+            // XBE_VIS_OLD=1: the pre-2026-11-25 behaviour, the raw count written
+            // into the status field (+0x0C) with the real count word left at 0.
+            rp[3] = count;
+        } else {
+            rp[0] = uint32_t(presents_);
+            rp[1] = 0;
+            rp[2] = count;
+            std::atomic_thread_fence(std::memory_order_release);
+            rp[3] = 0;
+        }
+    }
+    if (std::getenv("XBE_TRACE_VISIBILITY"))
+        LOGI("visibility report test=%u report=%08X counted=%zu ready=%u pixels=%llu spp=%.3f count=%u",
+             test_index, guest_addr, visCounted_.size(), ready, (unsigned long long)total, spp, count);
+}
 VulkanBackend::Alloc VulkanBackend::UploadAlloc(uint64_t size, uint64_t align) {
     // The ring belongs to the open segment: allocating after a submit but before the
     // next segment starts would hand out space that segment's reset then reuses.
@@ -834,6 +924,15 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     { std::lock_guard lock(g_handover_lock); instance_ = g_instance ? g_instance : VulkanInstance(); surface_ = g_surface; }
     if (!instance_) return false;
     if (!CreateDeviceAndSwap()) return false;
+    {
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_OCCLUSION;
+        qi.queryCount = kVisQueries;
+        if (vkCreateQueryPool(device_, &qi, nullptr, &visPool_) != VK_SUCCESS) {
+            visPool_ = VK_NULL_HANDLE;
+            LOGE("vulkan: visibility query pool creation failed; reports stay pending");
+        }
+    }
     {
         VkDescriptorSetLayoutBinding b[10]{};
         for (int i = 0; i < 10; i++) { b[i].binding = uint32_t(i); b[i].descriptorCount = 1; b[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT; }
@@ -1230,10 +1329,9 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
         attrs[na].location = na; attrs[na].binding = (e >> 8) & 0xFF; attrs[na].format = VkFormatForDxgi(uint8_t(e & 0xFF)); attrs[na].offset = e >> 16; na++;
         used[attrs[na - 1].binding] = true;
     }
-    // strides live in the draw's buffers, not the D3D12 pipeline key: read them from asm_ while
-    // this draw is assembled (EnsurePipeline is called mid-Draw). Two draws sharing a key but
-    // not strides would share the first pipeline - the noted approximation of this backend.
-    for (uint32_t b = 0; b < asm_.buffer_count && nb < 16; b++) if (used[b]) { binds[nb].binding = b; binds[nb].stride = asm_.buffers[b].stride; binds[nb].inputRate = VK_VERTEX_INPUT_RATE_VERTEX; nb++; }
+    // Unlike D3D12, Vulkan bakes each binding's stride into the pipeline. Use
+    // the same keyed strides for creation and lookup, even across later draws.
+    for (uint32_t b = 0; b < 16; b++) if (used[b]) { binds[nb].binding = b; binds[nb].stride = k.strides[b]; binds[nb].inputRate = VK_VERTEX_INPUT_RATE_VERTEX; nb++; }
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vi.vertexBindingDescriptionCount = nb; vi.pVertexBindingDescriptions = binds; vi.vertexAttributeDescriptionCount = na; vi.pVertexAttributeDescriptions = attrs;
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -1355,10 +1453,24 @@ void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePale
     size_t bytes = (std::size(palette.colours) >> sizeCode) * sizeof(uint32_t);
     std::memcpy(palette.colours, kernel::HostPtr(palette.va), bytes);
     palette.hash = Hash(palette.colours, sizeof(palette.colours));
+    if (std::getenv("XBE_VK_DEBUG_TEX")) {
+        static int n = 0;
+        if (n++ < 8)
+            LOGI("vulkan: palette stage %d header %08X va %08X sizeCode %u c0 %08X c1 %08X c2 %08X c3 %08X", stage, header,
+                 palette.va, sizeCode, palette.colours[0], palette.colours[1], palette.colours[2], palette.colours[3]);
+    }
 }
 VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi, DrawTextures& stages) {
     TexInfo& info = stages.info[stage];
     StagePalette palette; ReadStagePalette(s, stage, d, palette);
+    if (const char* fa = std::getenv("XBE_TRACE_FONT_PALETTE")) {
+        uint32_t want = uint32_t(std::strtoul(fa, nullptr, 16));
+        if (d.data == want)
+            LOGI("font-palette tex %08X fmt %02X %ux%u palVA %08X h %08llX c0 %08X c1 %08X c2 %08X c3 %08X c4 %08X c5 %08X c15 %08X",
+                 d.data, d.format, d.width, d.height, palette.va, (unsigned long long)palette.hash,
+                 palette.colours[0], palette.colours[1], palette.colours[2], palette.colours[3],
+                 palette.colours[4], palette.colours[5], palette.colours[15]);
+    }
     const uint64_t key = uint64_t(palette.va) << 32 | d.data;
     Tex& tx = textures_[key];
     uint32_t total = TotalSize(d); bool same = SameTexture(tx, d);
@@ -1368,6 +1480,57 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
         uint64_t sig = MemSig(d.data, total) ^ DirtyEpoch(d.data) ^ palette.hash;
         if (sig != tx.sig || !same) { tx.sig = sig; UploadTexImage(tx, d, fi, p, palette.va ? palette.colours : nullptr); }
+        if (std::getenv("XBE_VK_DUMP_TEX") && !fi.depth && !fi.compressed && d.depth >= 1) {
+            uint32_t fw = 0, fh = 0;
+            if (const char* f = std::getenv("XBE_DUMP_TEX_SIZE")) std::sscanf(f, "%ux%u", &fw, &fh);
+            if ((fw && (d.width != fw || d.height != fh))) goto skip_dump;
+            if (const char* a = std::getenv("XBE_DUMP_TEX_ADDR")) {
+                if (d.data != uint32_t(std::strtoul(a, nullptr, 0))) goto skip_dump;
+            }
+            {
+            static std::unordered_set<uint32_t> dumped;
+            uint32_t dump_limit = 200;
+            if (const char* l = std::getenv("XBE_DUMP_TEX_LIMIT")) dump_limit = uint32_t(std::strtoul(l, nullptr, 0));
+            if (dumped.size() < dump_limit && dumped.insert(d.data).second) {
+                LOGI("tex-dump %zu %08X fmt=%02X %s %ux%u pal=%08X",
+                     dumped.size() - 1, d.data, d.format, Format(d.format).name,
+                     d.width, d.height, palette.va);
+                std::vector<uint8_t> rgba; uint32_t pitch = 0;
+                DecodeLevel(d, 0, 0, p, palette.va ? palette.colours : nullptr, rgba, pitch);
+                if (!rgba.empty()) {
+                    char path[160];
+                    std::snprintf(path, sizeof path, "/tmp/ncaa_tex_%02zu_%08X.ppm", dumped.size() - 1, d.data);
+                    if (FILE* f = std::fopen(path, "wb")) {
+                        std::fprintf(f, "P6\n%u %u\n255\n", d.width, d.height);
+                        for (uint32_t y = 0; y < d.height; y++)
+                            for (uint32_t x = 0; x < d.width; x++) {
+                                const uint8_t* q = &rgba[size_t(y) * pitch + size_t(x) * 4];
+                                uint8_t rgb[3] = {q[0], q[1], q[2]};
+                                std::fwrite(rgb, 1, 3, f);
+                            }
+                        std::fclose(f);
+                    }
+                    std::snprintf(path, sizeof path, "/tmp/ncaa_tex_%02zu_%08X.raw", dumped.size() - 1, d.data);
+                    if (FILE* f = std::fopen(path, "wb")) { std::fwrite(p, 1, total, f); std::fclose(f); }
+                    if (std::getenv("XBE_DUMP_TEX_ALPHA")) {
+                        std::snprintf(path, sizeof path, "/tmp/ncaa_tex_%02zu_%08X.alpha.pgm", dumped.size() - 1, d.data);
+                        if (FILE* f = std::fopen(path, "wb")) {
+                            std::fprintf(f, "P5\n%u %u\n255\n", d.width, d.height);
+                            for (uint32_t y = 0; y < d.height; y++)
+                                for (uint32_t x = 0; x < d.width; x++)
+                                    std::fputc(rgba[size_t(y) * pitch + size_t(x) * 4 + 3], f);
+                            std::fclose(f);
+                        }
+                    }
+                    std::snprintf(path, sizeof path, "/tmp/ncaa_tex_%02zu_%08X.pal", dumped.size() - 1, d.data);
+                    if (FILE* f = std::fopen(path, "wb")) { std::fwrite(palette.colours, 4, 256, f); std::fclose(f); }
+                    LOGI("vulkan: dumped texture %08X fmt %02X %ux%u linear %d palette %08X to /tmp/ncaa_tex_%02zu_%08X.ppm",
+                         d.data, d.format, d.width, d.height, int(d.linear), palette.va, dumped.size() - 1, d.data);
+                }
+            }
+            }
+        }
+skip_dump:;
     }
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
     return tx.res.SampleView();
@@ -1411,7 +1574,35 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     const FormatInfo& fi = Format(d.format);
     info.kind = TextureKindOf(d); info.rect = d.linear;
     auto tit = targets_.find(SizedTargetKey(d.data, fi.depth, d.width, d.height));
-    if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed) return BindTargetTexture(s, stage, d, tit->second, true, stages);
+    static const bool noSurfaceCache = std::getenv("XBE_NO_SURFACE_CACHE") != nullptr;
+    static const bool traceSurfaceCache = std::getenv("XBE_TRACE_SURFACE_CACHE") != nullptr;
+    const bool surfaceHit = tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed;
+    if (surfaceHit) {
+        if (traceSurfaceCache) {
+            static int n = 0;
+            if (n++ < 200) {
+                const Target& t = tit->second;
+                auto used = targetUsed_.find(t.data);
+                LOGI("surface-cache hit stage=%d tex=%08X fmt=%02X %ux%u levels=%u pitch=%u linear=%u key=%016llX target=%08X %ux%u bytes=%u drawn=%d target_frame=%llu frame=%llu bypass=%d",
+                     stage, d.data, d.format, d.width, d.height, d.levels, d.pitch, unsigned(d.linear),
+                     (unsigned long long)tit->first, t.data, t.gw, t.gh, t.bytes, int(t.drawn),
+                     used == targetUsed_.end() ? 0ull : (unsigned long long)used->second,
+                     (unsigned long long)frame_, int(noSurfaceCache));
+                static std::unordered_set<uint32_t> dumped;
+                if (dumped.insert(d.data).second) {
+                    const uint32_t rawSize = TotalSize(d);
+                    char name[96];
+                    std::snprintf(name, sizeof(name), "surface_hit_%08X.raw", d.data);
+                    auto file = std::filesystem::path(diag::CaptureDir()) / name;
+                    std::ofstream out(file, std::ios::binary);
+                    if (out) out.write(static_cast<const char*>(kernel::HostPtr(d.data)), rawSize);
+                    LOGI("surface-cache raw tex=%08X bytes=%u written=%u: %s", d.data, rawSize,
+                         unsigned(bool(out)), file.string().c_str());
+                }
+            }
+        }
+        if (!noSurfaceCache) return BindTargetTexture(s, stage, d, tit->second, true, stages);
+    }
     return BindGuestTexture(s, stage, d, fi, stages);
 }
 bool VulkanBackend::BindStageTextures(const State& s, DrawTextures& stages) {
@@ -1459,6 +1650,7 @@ void VulkanBackend::FillConstants(const State& s, const DrawShaders& sh, const D
     // a vertex program's screen space positions are the render target's pixels, SuperSampleScale of them to each of
     // the frame's on a supersampled back buffer; fixed function and pretransformed positions stay in the frame's
     c.surf[0] = float(size.w) * (sh.prog ? s.super_x : 1.0f); c.surf[1] = float(size.h) * (sh.prog ? s.super_y : 1.0f); c.surf[2] = 1.0f / s.zscale;
+    for (int i = 0; i < 4; i++) c.texscale[i][0] = c.texscale[i][1] = c.texscale[i][2] = c.texscale[i][3] = 1.0f;
     ColorF(s.rs[kRsFogColor], c.fog_color);
     c.misc[0] = float(SimpleState(s, kMAlphaRef) & 0xFF);
     c.misc[1] = SimpleState(s, kMAlphaTestEnable) ? float(CmpIndex(SimpleState(s, kMAlphaFunc))) : 7.0f;
@@ -1486,6 +1678,20 @@ void VulkanBackend::FillConstants(const State& s, const DrawShaders& sh, const D
         float wv[16], wvp[16], full[16];
         MatMulC(s.transforms[kTsWorld].data(), s.transforms[kTsView].data(), wv);
         MatMulC(wv, s.transforms[kTsProj].data(), wvp);
+        if (std::getenv("XBE_FONT_SCREEN_LOCAL") && stages.hasDesc[0] &&
+            (stages.desc[0].data == 0x80A6E000u || stages.desc[0].data == 0x80A56000u)) {
+            static const float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+            MatMulC(s.transforms[kTsWorld].data(), ident, wv);
+            MatMulC(wv, ident, wvp);
+        }
+        if (std::getenv("XBE_FONT_SCREEN_OFFSET") && stages.hasDesc[0] &&
+            (stages.desc[0].data == 0x80A6E000u || stages.desc[0].data == 0x80A56000u)) {
+            static const float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+            float wo[16]; std::memcpy(wo, s.transforms[kTsWorld].data(), sizeof(wo));
+            wo[12] += 320.0f; wo[13] += 240.0f;
+            MatMulC(wo, ident, wv);
+            MatMulC(wv, ident, wvp);
+        }
         const auto& v = s.viewport;
         float sx = float(v.w + size.dx * 2) / size.w, sy = float(v.h) / size.h;
         float ox = (2.0f * (v.x + size.dx) + v.w) / size.w - 1, oy = 1 - (2.0f * v.y + v.h) / size.h;
@@ -1510,7 +1716,7 @@ void VulkanBackend::FillConstants(const State& s, const DrawShaders& sh, const D
     }
 }
 bool TexcoordRectOf(const Assembled& a, int reg, float lo[2], float hi[2]) {
-    if (!a.vertices.empty() || !a.vertex_count || a.vertex_count > 4096 || !(a.regs >> reg & 1)) return false;
+    if (!a.vertex_count || a.vertex_count > 4096 || !(a.regs >> reg & 1)) return false;
     const VertexElement& e = a.elements[size_t(reg)];
     if (e.format != kDxgiRg32f && e.format != kDxgiRgba32f) return false;
     const VertexBuffer& vb = a.buffers[e.buffer];
@@ -1542,6 +1748,43 @@ void FillUvRect(const State& s, uint32_t prim, uint32_t count, const Assembled& 
         else { if (lo[0] < -1e-4f || lo[1] < -1e-4f || hi[0] > 1.0001f || hi[1] > 1.0001f) continue; l = lo[0] + 0.5f / w; r = hi[0] - 0.5f / w; t = lo[1] + 0.5f / hgt; b = hi[1] - 0.5f / hgt; }
         if (r <= l) { l = r = (l + r) * 0.5f; r += 1e-7f; } if (b <= t) { t = b = (t + b) * 0.5f; b += 1e-7f; }
         c.uvrect[i][0] = l; c.uvrect[i][1] = t; c.uvrect[i][2] = r; c.uvrect[i][3] = b;
+    }
+}
+// A program can emit texture coordinates in texels (the 2D UI does: v3 = 50, 52, 100 for a
+// 512-wide atlas). D3D's sampler takes normalised 0..1, so scale only draws whose coordinate range
+// leaves that interval; normalised draws keep 1. Fixed-function already gets tm[] above.
+// The vertex input a program copies into oT<stage>, if that instruction reads one directly.
+// The UI shader's declaration is three float4s (v0 position, v2 diffuse, v3 UV), so the type
+// cannot identify the texcoord; the program's oT0 write names it (the C operand, v3).
+int TexcoordInputOf(const VertexShader& vs, int stage) {
+    const uint32_t target = uint32_t(9 + stage);
+    for (size_t n = 0; n + 3 < vs.program.size(); n += 4) {
+        const uint32_t* t = &vs.program[n];
+        uint32_t omask = (t[3] >> 12) & 0xF, oreg = (t[3] >> 3) & 0xF, owrite = (t[3] >> 11) & 1;
+        if (!owrite || !omask || (oreg ? oreg : 12) != target) continue;
+        auto src = [&](int which) -> int {
+            uint32_t mux = which == 0 ? (t[2] >> 26) & 3 : which == 1 ? (t[2] >> 11) & 3 : (t[3] >> 28) & 3;
+            return mux == 2 ? int((t[1] >> 9) & 0xF) : -1;
+        };
+        for (int w = 0; w < 3; w++) { int r = src(w); if (r >= 0) return r; }
+    }
+    return -1;
+}
+void FillUvScale(const State& s, const Assembled& a, const DrawShaders& sh, const DrawTextures& stages, DrawConstants& c) {
+    static const bool enabled = std::getenv("XBE_UV_TEXEL_SCALE") != nullptr;
+    if (!enabled || !sh.prog || !s.vs) return;
+    for (int i = 0; i < 4; i++) {
+        if (!stages.hasDesc[i] || stages.rt[i] || stages.desc[i].width <= 16 || stages.desc[i].height <= 16) continue;
+        int reg = TexcoordInputOf(*s.vs, i);
+        if (reg < 0) continue;
+        float lo[2], hi[2];
+        if (!TexcoordRectOf(a, reg, lo, hi)) continue;
+        if (!(lo[0] < -4.0f || lo[1] < -4.0f || hi[0] > 4.0f || hi[1] > 4.0f)) continue;
+        c.texscale[i][0] = 1.0f / float(stages.desc[i].width);
+        c.texscale[i][1] = 1.0f / float(stages.desc[i].height);
+        LOG_FIRST(16, "uv-scale: shader %08X stage %d reg %d lo (%.2f,%.2f) hi (%.2f,%.2f) tex %08X %ux%u", s.vs_handle, i, reg,
+                  double(lo[0]), double(lo[1]), double(hi[0]), double(hi[1]), stages.desc[i].data, stages.desc[i].width,
+                  stages.desc[i].height);
     }
 }
 bool UnitTexcoordsOf(const Assembled& a) {
@@ -1641,7 +1884,8 @@ void VulkanBackend::DrawGeometry(const Assembled& a) {
 }
 DrawShaders ClassifyShaders(const State& s, const Assembled& a, uint32_t count) {
     DrawShaders sh; sh.prog = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
-    sh.quad = count <= 6 && !s.rs[kRsZEnable]; sh.fixed_transform = !sh.prog && !a.pretransformed;
+    sh.quad = count <= 6 && !s.rs[kRsZEnable]; if (std::getenv("XBE_NO_QUAD")) sh.quad = false;
+    sh.fixed_transform = !sh.prog && !a.pretransformed;
     if (!sh.prog) sh.fk = MakeFixedKey(s); return sh;
 }
 uint64_t VertexKeyOf(const State& s, const Assembled& a, const DrawShaders& sh) {
@@ -1654,7 +1898,11 @@ uint64_t VertexKeyOf(const State& s, const Assembled& a, const DrawShaders& sh) 
 }
 void BuildPsoKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, Target* rt, Target* ds, PsoKey& k) {
     std::memset(&k, 0, sizeof(k)); k.vs = vh; k.ps = ph; k.regs = a.regs;
-    for (int r = 0; r < 16; r++) if ((a.regs >> r) & 1) { const VertexElement& e = a.elements[size_t(r)]; k.elements[r] = e.format | uint32_t(e.buffer) << 8 | uint32_t(e.offset) << 16; }
+    for (int r = 0; r < 16; r++) if ((a.regs >> r) & 1) {
+        const VertexElement& e = a.elements[size_t(r)];
+        k.elements[r] = e.format | uint32_t(e.buffer) << 8 | uint32_t(e.offset) << 16;
+        k.strides[e.buffer] = a.buffers[e.buffer].stride;
+    }
     k.topo = uint32_t(a.topology); k.strip = a.strip; k.has_rt = rt != nullptr; k.has_ds = ds != nullptr; k.rtfmt = rt ? uint32_t(kBgra) : 0;
     k.sref = SimpleState(s, kMStencilRef) & 0xFF;
     k.blend = SimpleState(s, kMBlendEnable) != 0;
@@ -1786,7 +2034,7 @@ void VulkanBackend::LogDraw(const State& s, uint32_t prim, uint32_t count, const
     LOGI("vk-draw: present %llu rt %08X prim %u count %u | %u vertices, %u indices, draw count %u, topology %u strip %d",
          (unsigned long long)presents_, s.rt.data, prim, count, a.vertex_count, a.index_count, a.draw_count, uint32_t(a.topology), int(a.strip));
     LOGI("vk-draw:  vertex shader %08X: %s, pretransformed %d, quad %d, registers %04X, decode %llX",
-         s.vs_handle, sh.prog ? "program" : "fixed function (FVF)", int(a.pretransformed), int(sh.quad), a.regs, (unsigned long long)a.decode);
+         s.vs_handle, sh.prog ? "program" : "fixed function", int(a.pretransformed), int(sh.quad), a.regs, (unsigned long long)a.decode);
     if (s.vs && (s.vs_handle & 1)) {
         std::string decl; char tok[16];
         for (uint32_t d : s.vs->decl) { std::snprintf(tok, sizeof(tok), " %08X", d); decl += tok; }
@@ -1809,11 +2057,79 @@ void VulkanBackend::LogDraw(const State& s, uint32_t prim, uint32_t count, const
              int(stages.rt[i]), stages.info[i].kind, stages.info[i].rect, double(c.texsize[i][0]), double(c.texsize[i][1]), double(c.texsize[i][2]), double(c.texsize[i][3]),
              double(c.uvrect[i][0]), double(c.uvrect[i][1]), double(c.uvrect[i][2]), double(c.uvrect[i][3]));
     }
+    {
+        static int st = 0;
+        const char* frame = std::getenv("XBE_VK_DEBUG_PRESENT");
+        if ((frame && *frame && presents_ == std::strtoull(frame, nullptr, 0)) || presents_ == stepTarget_ || st++ < 24)
+            LOGI("vk-draw:  states alpha_test %u func %u ref %u blend %u src %u dst %u op %u | colorop %u args %u/%u/%u alphaop %u args %u/%u/%u result %u | cull %u zen %u zfunc %u zwrite %u",
+                 SimpleState(s, kMAlphaTestEnable), SimpleState(s, kMAlphaFunc), SimpleState(s, kMAlphaRef),
+                 SimpleState(s, kMBlendEnable), SimpleState(s, kMSrcBlend), SimpleState(s, kMDestBlend), SimpleState(s, kMBlendOp),
+                 s.tss[0][kTssColorOp], s.tss[0][kTssColorArg0], s.tss[0][kTssColorArg1], s.tss[0][kTssColorArg2],
+                 s.tss[0][kTssAlphaOp], s.tss[0][kTssAlphaArg0], s.tss[0][kTssAlphaArg1], s.tss[0][kTssAlphaArg2],
+                 s.tss[0][kTssResultArg], s.rs[kRsCullMode], s.rs[kRsZEnable], SimpleState(s, kMZFunc), SimpleState(s, kMZWriteEnable));
+        for (int i = 1; i < 4; i++)
+            LOGI("vk-draw:  stage %d combiner colorop %u args %u/%u/%u alphaop %u args %u/%u/%u result %u tex %08X",
+                 i, s.tss[i][kTssColorOp], s.tss[i][kTssColorArg0], s.tss[i][kTssColorArg1], s.tss[i][kTssColorArg2],
+                 s.tss[i][kTssAlphaOp], s.tss[i][kTssAlphaArg0], s.tss[i][kTssAlphaArg1], s.tss[i][kTssAlphaArg2],
+                 s.tss[i][kTssResultArg], s.textures[i]);
+    }
     for (int r = 0; r < 16; r++) if ((a.regs >> r) & 1) {
         const VertexElement& e = a.elements[size_t(r)];
         LOGI("vk-draw:  register %d: format %u, buffer %u offset %u stride %u", r, e.format, e.buffer, e.offset, a.buffers[e.buffer].stride);
     }
+    {
+        const float* t0 = s.transforms[16].data();
+        LOGI("vk-draw:  texture0 transform [%.4f %.4f %.4f %.4f] [%.4f %.4f %.4f %.4f] [%.4f %.4f %.4f %.4f] [%.4f %.4f %.4f %.4f]",
+             double(t0[0]), double(t0[1]), double(t0[2]), double(t0[3]), double(t0[4]), double(t0[5]), double(t0[6]), double(t0[7]),
+             double(t0[8]), double(t0[9]), double(t0[10]), double(t0[11]), double(t0[12]), double(t0[13]), double(t0[14]), double(t0[15]));
+    }
     std::vector<int> reads;
+    // XBE_VK_DRAW_BBOX=1: one host-pixel bbox over every vertex in the draw.
+    // Log-only diagnostic; the sampled vertex lines below only cover the first four.
+    {
+        static const bool drawBBox = std::getenv("XBE_VK_DRAW_BBOX") != nullptr;
+        if (drawBBox && a.vertex_count) {
+            float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+            float nz0 = 1e30f, nz1 = -1e30f;
+            float wx0 = 1e30f, wy0 = 1e30f, wz0 = 1e30f, wx1 = -1e30f, wy1 = -1e30f, wz1 = -1e30f;
+            for (uint32_t vtx = 0; vtx < a.vertex_count; vtx++) {
+                float in[16][4] = {}, out[16][4] = {};
+                for (int r = 0; r < 16; r++) if ((a.regs >> r) & 1) ReadVertexRegister(a, r, vtx, in[r]);
+                wx0 = std::min(wx0, in[0][0]); wy0 = std::min(wy0, in[0][1]); wz0 = std::min(wz0, in[0][2]);
+                wx1 = std::max(wx1, in[0][0]); wy1 = std::max(wy1, in[0][1]); wz1 = std::max(wz1, in[0][2]);
+                float p[4];
+                if (sh.prog) { EvalVertexProgram(s.vs->program, a.regs, in, s.vsc, out, reads); std::memcpy(p, out[0], sizeof(p)); }
+                else if (a.pretransformed) { p[0] = in[0][0]; p[1] = in[0][1]; p[2] = in[0][2] / c.surf[2]; p[3] = in[0][3] == 0 ? 1 : 1 / in[0][3]; std::memcpy(out[9], in[9], sizeof(out[9])); }
+                else {
+                    float cp[4]; for (int i = 0; i < 4; i++) cp[i] = in[0][0] * c.wvp[i * 4] + in[0][1] * c.wvp[i * 4 + 1] + in[0][2] * c.wvp[i * 4 + 2] + c.wvp[i * 4 + 3];
+                    p[0] = (cp[0] / cp[3] + 1) * 0.5f * c.surf[0]; p[1] = (1 - cp[1] / cp[3]) * 0.5f * c.surf[1]; p[2] = cp[2] / cp[3] / c.surf[2]; p[3] = cp[3];
+                    std::memcpy(out[9], in[9], sizeof(out[9]));
+                }
+                float px = std::fabs(p[0] - (c.surf[0] - 0.5f)) < 1e-3f ? c.surf[0] : p[0], py = std::fabs(p[1] - (c.surf[1] - 0.5f)) < 1e-3f ? c.surf[1] : p[1];
+                float nx = px * 2 / c.surf[0] - 1, ny = 1 - py * 2 / c.surf[1];
+                float hx = (nx + 1) * 0.5f * float(W), hy = (1 - ny) * 0.5f * float(H);
+                x0 = std::min(x0, hx); y0 = std::min(y0, hy); x1 = std::max(x1, hx); y1 = std::max(y1, hy);
+                const float nz = p[2] * c.surf[2];
+                nz0 = std::min(nz0, nz); nz1 = std::max(nz1, nz);
+            }
+            LOGI("vk-draw:  bbox host (%.1f,%.1f)-(%.1f,%.1f) over %u verts nz %.6f..%.6f",
+                 double(x0), double(y0), double(x1), double(y1), a.vertex_count, double(nz0), double(nz1));
+            LOGI("vk-draw:  bbox world (%.1f,%.1f,%.1f)-(%.1f,%.1f,%.1f) over %u verts",
+                 double(wx0), double(wy0), double(wz0), double(wx1), double(wy1), double(wz1), a.vertex_count);
+            {
+                const VertexBuffer& vb = a.buffers[a.elements[0].buffer];
+                if (vb.src && vb.stride) {
+                    uint32_t rawPos = 0, rawColor = 0; int cr = -1;
+                    std::memcpy(&rawPos, vb.src + a.elements[0].offset, 4);
+                    for (int r = 0; r < 16; r++)
+                        if ((a.regs >> r) & 1 && a.elements[r].format == kDxgiBgra8) {
+                            cr = r; std::memcpy(&rawColor, vb.src + a.elements[r].offset, 4); break;
+                        }
+                    LOGI("vk-draw:  raw v0 pos=%08X colorReg=%d color=%08X (stride %u)", rawPos, cr, rawColor, vb.stride);
+                }
+            }
+        }
+    }
     for (uint32_t vtx = 0; vtx < std::min(a.vertex_count, 4u); vtx++) {
         float in[16][4] = {}, out[16][4] = {};
         std::string regs;
@@ -1831,6 +2147,10 @@ void VulkanBackend::LogDraw(const State& s, uint32_t prim, uint32_t count, const
             p[0] = (cp[0] / cp[3] + 1) * 0.5f * c.surf[0]; p[1] = (1 - cp[1] / cp[3]) * 0.5f * c.surf[1]; p[2] = cp[2] / cp[3] / c.surf[2]; p[3] = cp[3];
             std::memcpy(out[9], in[9], sizeof(out[9]));
         }
+        if (sh.prog && (std::getenv("XBE_VK_DEBUG_PRESENT") || presents_ == stepTarget_))
+            LOGI("vk-draw:  vertex %u: oD0 (%.4f, %.4f, %.4f, %.4f) oD1 (%.4f, %.4f, %.4f, %.4f)",
+                 vtx, double(out[3][0]), double(out[3][1]), double(out[3][2]), double(out[3][3]),
+                 double(out[4][0]), double(out[4][1]), double(out[4][2]), double(out[4][3]));
         // kVsEpilogue: a pass ending half a pixel short of the far edges is pulled out to them, then pixels to clip
         float px = std::fabs(p[0] - (c.surf[0] - 0.5f)) < 1e-3f ? c.surf[0] : p[0], py = std::fabs(p[1] - (c.surf[1] - 0.5f)) < 1e-3f ? c.surf[1] : p[1];
         float nx = px * 2 / c.surf[0] - 1, ny = 1 - py * 2 / c.surf[1], nz = p[2] * c.surf[2];
@@ -1848,8 +2168,97 @@ void VulkanBackend::LogDraw(const State& s, uint32_t prim, uint32_t count, const
     for (int r : reads) LOGI("vk-draw:  c[%d] (D3D c%d) = (%.4f, %.4f, %.4f, %.4f)", r, r - 96, double(s.vsc[size_t(r)][0]), double(s.vsc[size_t(r)][1]), double(s.vsc[size_t(r)][2]), double(s.vsc[size_t(r)][3]));
 }
 void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
+    // XBE_FAST_UNTIL=<present>: preamble fast-forward. Skip all host draw work
+    // (uploads, pipelines, targets, diagnostics) before the target present to
+    // cut boot/menu wall time; the tiny visibility-test draws are still
+    // executed so the title's visibility-gated UI/object logic stays intact.
+    static const uint64_t fastUntil = [] {
+        const char* v = std::getenv("XBE_FAST_UNTIL");
+        return v ? std::strtoull(v, nullptr, 10) : 0ull;
+    }();
+    if (fastUntil && presents_ < fastUntil && s.simple[kMCountEnable >> 2] == 0) return;
     VkPerfScope perfDraw{g_vkPerf.draw};
     g_vkPerf.draws++;
+    // XBE_PROBE_READS="name@0xVA,name@0xVA,...": generic guest-RAM probe (u32 per
+    // entry), logged at XBE_PROBE_AT=<present> once or every XBE_PROBE_EVERY=<n>
+    // presents. The same VAs are the xbased oracle manifest (tools/tandem.py), so
+    // a retail savestate and a recomp run answer the same questions.
+    {
+        static const char* spec = std::getenv("XBE_PROBE_READS");
+        static const uint32_t every = [] {
+            const char* v = std::getenv("XBE_PROBE_EVERY");
+            return v ? uint32_t(std::strtoul(v, nullptr, 0)) : 60u;
+        }();
+        static const uint64_t at = [] {
+            const char* v = std::getenv("XBE_PROBE_AT");
+            return v ? std::strtoull(v, nullptr, 0) : 0ull;
+        }();
+        static uint64_t lastProbe = ~0ull;
+        if (spec && *spec && presents_ != lastProbe &&
+            ((at && presents_ == at) || (!at && every && presents_ % every == 0))) {
+            lastProbe = presents_;
+            char line[1024];
+            int off = std::snprintf(line, sizeof(line), "PROBE present=%llu", (unsigned long long)presents_);
+            for (const char* p = spec; *p && off > 0 && off < int(sizeof(line)) - 80;) {
+                const char* q = std::strchr(p, '@');
+                if (!q) break;
+                const std::string name(p, size_t(q - p));
+                const uint32_t va = uint32_t(std::strtoul(q + 1, nullptr, 0));
+                off += std::snprintf(line + off, sizeof(line) - size_t(off), " %s=%08X",
+                                     name.c_str(), *reinterpret_cast<const uint32_t*>(kernel::HostPtr(va)));
+                const char* comma = std::strchr(q + 1, ',');
+                if (!comma) break;
+                p = comma + 1;
+            }
+            LOGI("%s", line);
+        }
+    }
+    // Per-present draw index and the delta since the 192-index far-LOD patch,
+    // for the field-state A/B (the retail fan-out shows the patch first and the
+    // field meshes later; the recomp must be compared in order).
+    static uint64_t drawPresent = ~0ull;
+    static uint32_t drawInPresent = 0;
+    static uint32_t last192Draw = 0;
+    static uint64_t last192Present = ~0ull;
+    if (presents_ != drawPresent) { drawPresent = presents_; drawInPresent = 0; }
+    const uint32_t thisDraw = drawInPresent++;
+    const int d192 = (last192Present == presents_) ? int(thisDraw) - int(last192Draw) : -1;
+    // Optional draw-prefix captures for a single present. The numbers in the
+    // comma-separated list are zero-based Draw calls, captured before the call.
+    static const char* stepPresent = std::getenv("XBE_VK_STEP_PRESENT");
+    static const char* stepList = std::getenv("XBE_VK_STEP_DRAWS");
+    static const char* stepOnCount = std::getenv("XBE_VK_STEP_ON_COUNT");
+    if (stepOnCount && *stepOnCount && count == std::strtoul(stepOnCount, nullptr, 0)) {
+        stepTarget_ = presents_;
+        LOGI("vk-step: count %u armed present %llu", count, (unsigned long long)stepTarget_);
+    }
+    bool stepFrame = (stepPresent && *stepPresent && presents_ == std::strtoull(stepPresent, nullptr, 0)) ||
+                     presents_ == stepTarget_;
+    if (stepFrame && stepList && *stepList && !diag::CaptureDir().empty()) {
+        const uint32_t current = stepIndex_++;
+        const char* p = stepList;
+        while (*p) {
+            char* end = nullptr;
+            unsigned long value = std::strtoul(p, &end, 10);
+            if (end == p) break;
+            if (value == current) {
+                if (Target* target = FindTarget(s.rt, false)) {
+                    std::error_code ec;
+                    auto dir = std::filesystem::weakly_canonical(app::ExeDir() / diag::CaptureDir(), ec);
+                    std::filesystem::create_directories(dir, ec);
+                    char name[64];
+                    std::snprintf(name, sizeof(name), "before_draw_%05u.bmp", current);
+                    if (CapSaveColorAs(*target, dir / name))
+                        LOGI("vk-step: present %llu before draw %u rt %08X prim %u count %u: %s",
+                             (unsigned long long)presents_, current, s.rt.data, prim, count, (dir / name).string().c_str());
+                    else LOGW("vk-step: failed to capture present %llu before draw %u", (unsigned long long)presents_, current);
+                }
+                break;
+            }
+            if (*end != ',') break;
+            p = end + 1;
+        }
+    }
     if (cap_) CapStep(s.rt);
     if (DepthCopyDraw(s)) return;
     Assembled& a = asm_;
@@ -1864,12 +2273,509 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     PixelKey pk = MakePixelKey(s, stages.info); pk.quad = sh.quad; sh.pkey = Hash(&pk, sizeof(pk)); EnsurePixelShader(pk, sh);
     if (!sh.vs || !sh.ps) { g_vkPerf.skipped++; g_vkPerf.nopipeline++; g_vkPerf.nopipeShader++; LOG_FIRST(16, "vulkan: draw skipped, no shader: rt %08X", s.rt.data); return; }
     PsoKey k; BuildPsoKey(s, a, sh.vh, sh.ph, boundRt_, boundDs_, k);
+    if (const char* fontAddr = std::getenv("XBE_FONT_ZALWAYS")) {
+        uint32_t want = uint32_t(std::strtoul(fontAddr, nullptr, 16));
+        if (stages.hasDesc[0] && stages.desc[0].data == want) { k.zen = 1; k.zfunc = 0x207; }
+    }
+    if (std::getenv("XBE_VK_TRACE_PSO_STRIDES")) {
+        // Compare the old key (which omitted strides) throughout a run. Report
+        // actual conflicting draws, rather than inferring them from a sample.
+        struct Seen { PsoKey key; uint64_t present; };
+        static std::unordered_map<uint64_t, Seen> first;
+        static std::unordered_set<uint64_t> reported;
+        static unsigned reports = 0;
+        PsoKey legacy = k; std::memset(legacy.strides, 0, sizeof(legacy.strides));
+        uint64_t h = Hash(&legacy, sizeof(legacy));
+        auto [it, inserted] = first.try_emplace(h, Seen{k, presents_});
+        if (!inserted && reports < 64) {
+            PsoKey old = it->second.key; std::memset(old.strides, 0, sizeof(old.strides));
+            if (!std::memcmp(&legacy, &old, sizeof(old))) {
+                for (unsigned b = 0; b < 16; b++) if (k.strides[b] != it->second.key.strides[b]) {
+                    if (reported.insert(Hash(k.strides, sizeof(k.strides), h)).second) {
+                        LOGI("vk-pso-stride: present %llu buffer %u stride %u previously %u at present %llu regs %04X vs %llX ps %llX",
+                             (unsigned long long)presents_, b, k.strides[b], it->second.key.strides[b],
+                             (unsigned long long)it->second.present, k.regs, (unsigned long long)k.vs, (unsigned long long)k.ps);
+                        reports++;
+                    }
+                    break;
+                }
+            }
+        }
+    }
     VkPipeline pso = EnsurePipeline(k, sh.vs, sh.ps);
     if (!pso) { g_vkPerf.skipped++; g_vkPerf.nopipeline++; g_vkPerf.nopipePso++; LOG_FIRST(16, "vulkan: draw skipped, no pipeline: rt %08X vs %llx ps %llx", s.rt.data, (unsigned long long)sh.vh, (unsigned long long)sh.ph); return; }
     GuestExtent size = BoundExtent(boundRt_ ? s.rt : s.zs);
-    DrawConstants c{}; FillUvRect(s, prim, count, a, sh, stages, c); FillConstants(s, sh, stages, size, c);
+    DrawConstants c{}; FillUvRect(s, prim, count, a, sh, stages, c); FillUvScale(s, a, sh, stages, c); FillConstants(s, sh, stages, size, c);
+    if (stepFrame && stepIndex_) {
+        const uint32_t all = stepIndex_ - 1;
+        LOGI("vk-step-draw index=%u prim=%u count=%u verts=%u vs=%08X ps=%08X rt=%08X zs=%08X blend=%u/%u/%u/%u cw=%u",
+             all, prim, a.index_count, a.vertex_count, s.vs_handle, s.ps ? s.ps->handle : 0u,
+             s.rt.data, s.zs.data, SimpleState(s, kMBlendEnable), SimpleState(s, kMSrcBlend),
+             SimpleState(s, kMDestBlend), SimpleState(s, kMBlendOp), SimpleState(s, kMColorWriteEnable));
+        for (int i = 0; i < 4; i++) {
+            if (!stages.hasDesc[i]) continue;
+            const TextureDesc& d = stages.desc[i];
+            const uint32_t rawSize = TotalSize(d);
+            const uint64_t rawHash = Fnv1a64(kernel::HostPtr(d.data), rawSize);
+            LOGI("vk-step-tex index=%u stage=%d data=%08X fmt=%02X w=%u h=%u levels=%u pitch=%u linear=%u rt=%u rawbytes=%u rawhash=%016llX",
+                 all, i, d.data, d.format, d.width, d.height, d.levels, d.pitch,
+                 unsigned(d.linear), unsigned(stages.rt[i]), rawSize, (unsigned long long)rawHash);
+        }
+    }
+    // Optional deeper diagnostics for individual zero-based draw prefixes. The
+    // ordinary step log only samples four vertices and omits shader source.
+    if (const char* details = std::getenv("XBE_VK_STEP_DETAIL_DRAWS"); stepFrame && stepIndex_ && details && *details) {
+        const uint32_t current = stepIndex_ - 1;
+        bool selected = false;
+        for (const char* p = details; *p;) {
+            char* end = nullptr;
+            unsigned long value = std::strtoul(p, &end, 10);
+            if (end == p) break;
+            if (value == current) { selected = true; break; }
+            if (*end != ',') break;
+            p = end + 1;
+        }
+        if (selected) {
+            LOGI("vk-step-draw index=%u prim=%u count=%u verts=%u vs=%08X ps=%08X rt=%08X zs=%08X blend=%u/%u/%u/%u cw=%u",
+                 current, prim, a.index_count, a.vertex_count, s.vs_handle, s.ps ? s.ps->handle : 0u,
+                 s.rt.data, s.zs.data, SimpleState(s, kMBlendEnable), SimpleState(s, kMSrcBlend),
+                 SimpleState(s, kMDestBlend), SimpleState(s, kMBlendOp), SimpleState(s, kMColorWriteEnable));
+            for (int i = 0; i < 4; i++) {
+                if (!stages.hasDesc[i]) continue;
+                const TextureDesc& d = stages.desc[i];
+                const uint32_t rawSize = TotalSize(d);
+                const uint64_t rawHash = Fnv1a64(kernel::HostPtr(d.data), rawSize);
+                LOGI("vk-step-tex index=%u stage=%d data=%08X fmt=%02X w=%u h=%u levels=%u pitch=%u linear=%u rt=%u rawbytes=%u rawhash=%016llX",
+                     current, i, d.data, d.format, d.width, d.height, d.levels, d.pitch,
+                     unsigned(d.linear), unsigned(stages.rt[i]), rawSize, (unsigned long long)rawHash);
+            }
+            LOGI("vk-step-detail: draw %u vs_program %u ps_program %u vs_hash %llX ps_hash %llX fog %u mode %u fogp (%g,%g,%g,%g) fogcolor (%g,%g,%g,%g)",
+                 current, unsigned(sh.prog), pk.programmable, (unsigned long long)sh.vh, (unsigned long long)sh.ph,
+                 s.rs[kRsFogEnable], s.rs[kRsFogTableMode], double(c.fog[0]), double(c.fog[1]), double(c.fog[2]), double(c.fog[3]),
+                 double(c.fog_color[0]), double(c.fog_color[1]), double(c.fog_color[2]), double(c.fog_color[3]));
+            auto vs = sh.prog ? VertexProgramHlsl(s.vs->program, a.regs, a.decode) : FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk);
+            auto ps = PixelHlsl(pk);
+            for (const auto& [stage, source] : {std::pair{"vs", &vs}, std::pair{"ps", &ps}}) {
+                char name[80]; std::snprintf(name, sizeof(name), "step_draw_%05u_%s.hlsl", current, stage);
+                auto file = std::filesystem::path(diag::CaptureDir()) / name;
+                std::ofstream out(file); if (out) out << *source;
+                LOGI("vk-step-detail: draw %u %s HLSL %zu bytes written %u: %s", current, stage, source->size(), unsigned(bool(out)), file.string().c_str());
+            }
+            for (int i = 0; i < 4; i++) {
+                const auto& t = s.tss[size_t(i)];
+                LOGI("vk-step-detail: draw %u stage %d colorop %u args %u/%u/%u alphaop %u args %u/%u/%u result %u kind %u rect %u",
+                     current, i, t[kTssColorOp], t[kTssColorArg0], t[kTssColorArg1], t[kTssColorArg2],
+                     t[kTssAlphaOp], t[kTssAlphaArg0], t[kTssAlphaArg1], t[kTssAlphaArg2], t[kTssResultArg], stages.info[i].kind, stages.info[i].rect);
+                if (!stages.hasDesc[i] || stages.rt[i]) continue;
+                const TextureDesc& d = stages.desc[i]; const FormatInfo& fi = Format(d.format);
+                if (fi.compressed || fi.depth || fi.host != Host::BGRA8 || d.depth != 1 || d.cube) continue;
+                StagePalette pal; ReadStagePalette(s, i, d, pal);
+                std::vector<uint8_t> px; uint32_t pitch = 0;
+                DecodeLevel(d, 0, 0, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), pal.va ? pal.colours : nullptr, px, pitch);
+                char name[80]; std::snprintf(name, sizeof(name), "step_draw_%05u_tex%d.bgra", current, i);
+                auto file = std::filesystem::path(diag::CaptureDir()) / name;
+                std::ofstream out(file, std::ios::binary); if (out) out.write(reinterpret_cast<const char*>(px.data()), std::streamsize(px.size()));
+                const uint32_t rawSize = TotalSize(d);
+                std::snprintf(name, sizeof(name), "step_draw_%05u_tex%d.raw", current, i);
+                auto rawFile = std::filesystem::path(diag::CaptureDir()) / name;
+                std::ofstream rawOut(rawFile, std::ios::binary);
+                if (rawOut) rawOut.write(static_cast<const char*>(kernel::HostPtr(d.data)), rawSize);
+                LOGI("vk-step-detail: draw %u stage %d texture %08X %ux%u levels %u pitch %u linear %u palette %08X decoded pitch %u bytes %zu raw bytes %u written %u: %s",
+                     current, i, d.data, d.width, d.height, d.levels, d.pitch, unsigned(d.linear), pal.va, pitch, px.size(), rawSize, unsigned(bool(out && rawOut)), rawFile.string().c_str());
+            }
+        }
+    }
+    if (stepFrame && stepIndex_ == 1) {
+        const auto& t = s.tss[0];
+        LOGI("vk-step-state: vs_program %u ps_program %u vs_hash %llX ps_hash %llX fixed_light %08X types %08X tex0_key %08X fog %u mode %u range %u shade %u specular %u",
+             unsigned(sh.prog), pk.programmable, (unsigned long long)sh.vh, (unsigned long long)sh.ph, sh.fk.light, sh.fk.types, sh.fk.tex[0],
+             s.rs[kRsFogEnable], s.rs[kRsFogTableMode], s.rs[kRsRangeFogEnable], SimpleState(s, kMShadeMode), s.rs[kRsSpecularEnable]);
+        LOGI("vk-step-state: stage0 coord %08X transform %08X address %u/%u/%u filter %u/%u/%u border %08X clamp_override %u | pixel proj %08X flat %u two_sided %u",
+             t[kTssTexCoordIndex], t[kTssTextureTransformFlags], t[kTssAddressU], t[kTssAddressV], t[kTssAddressW],
+             t[kTssMagFilter], t[kTssMinFilter], t[kTssMipFilter], t[kTssBorderColor], unsigned(UnitTexcoordsOf(a)), pk.proj, pk.flat, pk.two_sided);
+        for (int i = 0; i < 4; i++)
+            LOGI("vk-step-state: pixel stage %d colorop %u alphaop %u texkind %u rect %u", i, pk.ff[i][0], pk.ff[i][4], pk.tex[i].kind, pk.tex[i].rect);
+        for (int r : {3, 9}) if ((a.regs >> r) & 1) {
+            float lo[4] = {INFINITY, INFINITY, INFINITY, INFINITY};
+            float hi[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+            for (uint32_t v = 0; v < a.vertex_count; v++) {
+                float x[4]; ReadVertexRegister(a, r, v, x);
+                for (int j = 0; j < 4; j++) { lo[j] = std::min(lo[j], x[j]); hi[j] = std::max(hi[j], x[j]); }
+            }
+            LOGI("vk-step-state: v%d range (%g,%g,%g,%g)..(%g,%g,%g,%g) over %u vertices", r,
+                 double(lo[0]), double(lo[1]), double(lo[2]), double(lo[3]), double(hi[0]), double(hi[1]), double(hi[2]), double(hi[3]), a.vertex_count);
+        }
+        if (stages.hasDesc[0] && !stages.rt[0]) {
+            const TextureDesc& d = stages.desc[0]; const FormatInfo& fi = Format(d.format);
+            if (!fi.compressed && !fi.depth && fi.host == Host::BGRA8 && d.depth == 1 && !d.cube) {
+                StagePalette pal; ReadStagePalette(s, 0, d, pal);
+                std::vector<uint8_t> px; uint32_t pitch = 0;
+                DecodeLevel(d, 0, 0, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), pal.va ? pal.colours : nullptr, px, pitch);
+                auto file = std::filesystem::path(diag::CaptureDir()) / "step_draw_00000_tex0.bgra";
+                std::ofstream out(file, std::ios::binary); if (out) out.write(reinterpret_cast<const char*>(px.data()), std::streamsize(px.size()));
+                LOGI("vk-step-state: decoded texture0 %08X %ux%u BGRA pitch %u bytes %zu written %u: %s",
+                     d.data, d.width, d.height, pitch, px.size(), unsigned(bool(out)), file.string().c_str());
+            }
+        }
+    }
+    if (const char* fontAddr = std::getenv("XBE_FONT_Z0")) {
+        uint32_t want = uint32_t(std::strtoul(fontAddr, nullptr, 16));
+        if (!sh.prog && stages.hasDesc[0] && stages.desc[0].data == want) {
+            c.wvp[2] = c.wvp[6] = c.wvp[10] = c.wvp[14] = 0;
+        }
+    }
+    // XBE_DIAG_MAGENTA=1: one-shot visual diagnostic (not a fix). Paint the
+    // fixed-function 0x2D3 noise patch cyan and the 060D family magenta by
+    // rewriting the guest vertex colour stream, so a captured frame shows which
+    // surface is the white ground under the players. Diagnostic only.
+    static const bool diagMagenta = std::getenv("XBE_DIAG_MAGENTA") != nullptr;
+    if (diagMagenta && (s.vs_handle == 0x252u || s.vs_handle == 0x2D3u)) {
+        const VertexElement& e = a.elements[3];
+        VertexBuffer& vb = a.buffers[e.buffer];
+        if (vb.src && vb.stride) {
+            const uint32_t n = std::min<uint32_t>(vb.bytes / vb.stride,
+                                                  a.vertex_count ? a.vertex_count : 1);
+            for (uint32_t vtx = 0; vtx < n; vtx++) {
+                uint8_t* p = const_cast<uint8_t*>(vb.src) + size_t(vtx) * vb.stride + e.offset;
+                if (e.format == kDxgiBgra8) {
+                    const uint32_t c = s.vs_handle == 0x2D3u ? 0xFF00FFFFu : 0xFFFF00FFu;
+                    std::memcpy(p, &c, 4);
+                } else {
+                    const float c[4] = {0, 1, 1, 1};
+                    std::memcpy(p, c, sizeof(c));
+                }
+            }
+            LOG_FIRST(4, "diag magenta: vs %08X regs %04X count %u cr-format %u verts %u",
+                      s.vs_handle, a.regs, a.index_count, uint32_t(e.format), n);
+        }
+    }
+    // Field-surface detector (log-only): the 2026-11-02 proof turf blob has a
+    // content hash that survives per-boot address changes, so any draw bound to
+    // that texture is the field surface wherever it is submitted. The stadium
+    // board texture (1611e4ec...) shares the format and dimensions but not the
+    // hash. Its stage-0 palette and first colours are logged with the draw.
+    bool fieldTex = false;
+    if (stages.hasDesc[0] && stages.desc[0].format == 0x0B &&
+        stages.desc[0].width == 64 && stages.desc[0].height == 64) {
+        const uint64_t th = gpu::Hash(kernel::HostPtr(stages.desc[0].data), 4096);
+        fieldTex = th == 0xb14d7b5ac7c9e777ull;
+        static const bool inv = std::getenv("XBE_TRACE_FIELD_TEX") != nullptr;
+        if (inv) {
+            static std::vector<uint32_t> seen;
+            bool first = std::find(seen.begin(), seen.end(), stages.desc[0].data) == seen.end();
+            if (first) {
+                seen.push_back(stages.desc[0].data);
+                LOGI("p8-64 draw tex=%08X hash=%016llX%s", stages.desc[0].data,
+                     (unsigned long long)th, fieldTex ? " FIELD" : "");
+            }
+        }
+    }
+    if (a.index_count == 192) { last192Draw = thisDraw; last192Present = presents_; }
+    // Field-mesh palette trace: also on the proof turf texture, and on the known
+    // field-family index counts (proof 1464, kickoff 1242, play-window 828/716).
+    // index counts of the field/board family (the proof's field was 1464 verts
+    // / 2196 indices; the far field is 1808 verts / 2712 indices; boards
+    // 716/1074 and 828/1242):
+    if (fieldTex || a.index_count == 2196 || a.index_count == 2712 || a.index_count == 1242 ||
+        a.index_count == 1074 || a.index_count == 3526 || a.index_count == 2158 ||
+        a.index_count == 1222 || a.index_count == 934 || a.index_count == 192 ||
+        (stages.hasDesc[0] && stages.desc[0].data == 0x8A30E300u) ||
+        (a.index_count == 4 && s.vs_handle == 0xB0164901u)) {
+        StagePalette fieldPal;
+        if (stages.hasDesc[0]) ReadStagePalette(s, 0, stages.desc[0], fieldPal);
+        // Full active render state at the field draws, for the normal vs
+        // keep-gate A/B: fog (deferred block), combiner stages, texture factor,
+        // colour write, z/cull, viewport depth, draw index relative to the 192
+        // far-LOD patch, and sample vertex colours across the strip. Logged on
+        // any change and as a heartbeat so a steady mode-4 frame is covered.
+        {
+            static uint64_t stKey = ~0ull, stN = 0;
+            ++stN;
+            uint64_t k2 = 0;
+            auto mx = [&k2](uint64_t v) { k2 = k2 * 1000003ull ^ v; };
+            for (int r : {kRsFogEnable, kRsFogTableMode, kRsFogStart, kRsFogEnd, kRsFogDensity,
+                          kRsRangeFogEnable, kRsFogColor, kRsTextureFactor, kRsZEnable, kRsCullMode})
+                mx(s.rs[size_t(r)]);
+            mx(SimpleState(s, kMAlphaTestEnable)); mx(SimpleState(s, kMAlphaFunc)); mx(SimpleState(s, kMAlphaRef));
+            mx(SimpleState(s, kMBlendEnable)); mx(SimpleState(s, kMSrcBlend));
+            mx(SimpleState(s, kMDestBlend)); mx(SimpleState(s, kMBlendOp));
+            mx(SimpleState(s, kMZFunc)); mx(SimpleState(s, kMZWriteEnable)); mx(SimpleState(s, kMColorWriteEnable));
+            for (int i = 0; i < 4; i++)
+                for (int t : {kTssColorOp, kTssColorArg0, kTssColorArg1, kTssColorArg2,
+                              kTssAlphaOp, kTssAlphaArg0, kTssAlphaArg1, kTssAlphaArg2, kTssResultArg})
+                    mx(s.tss[size_t(i)][size_t(t)]);
+            uint32_t vz0, vz1;
+            std::memcpy(&vz0, &s.viewport.min_z, 4);
+            std::memcpy(&vz1, &s.viewport.max_z, 4);
+            mx(vz0); mx(vz1);
+            for (int i = 0; i < 16; i++)
+                for (int j = 0; j < 4; j++) mx(uint64_t(int64_t(s.psc[size_t(i)][size_t(j)] * 1000.0f)));
+            mx(s.light_enable);
+            for (int i = 0; i < 17; i++) mx(uint64_t(int64_t(s.material[size_t(i)] * 1000.0f)));
+            for (int i = 0; i < 8; i++)
+                for (int j = 0; j < 26; j++) mx(s.lights[size_t(i)][size_t(j)]);
+            if (k2 != stKey || stN % 600 == 0) {
+                stKey = k2;
+                float fs, fe, fd;
+                std::memcpy(&fs, &s.rs[kRsFogStart], 4);
+                std::memcpy(&fe, &s.rs[kRsFogEnd], 4);
+                std::memcpy(&fd, &s.rs[kRsFogDensity], 4);
+                LOGI("field-state n=%llu draw=%u/%llu d192=%d fog=%u/%u range=%u start=%.2f end=%.2f dens=%.4g fogc=%08X tf=%08X atest=%u/%u/%u blend=%u/%u/%u/%u z=%u/%u/%u cull=%u cw=%u vpz=%.4f..%.4f zs=%.0f vs=%08X ps=%08X tex0=%08X",
+                     (unsigned long long)stN, thisDraw, (unsigned long long)presents_, d192,
+                     s.rs[kRsFogEnable], s.rs[kRsFogTableMode], s.rs[kRsRangeFogEnable],
+                     double(fs), double(fe), double(fd), s.rs[kRsFogColor], s.rs[kRsTextureFactor],
+                     SimpleState(s, kMAlphaTestEnable), SimpleState(s, kMAlphaFunc), SimpleState(s, kMAlphaRef),
+                     SimpleState(s, kMBlendEnable), SimpleState(s, kMSrcBlend), SimpleState(s, kMDestBlend), SimpleState(s, kMBlendOp),
+                     s.rs[kRsZEnable], SimpleState(s, kMZFunc), SimpleState(s, kMZWriteEnable), s.rs[kRsCullMode],
+                     SimpleState(s, kMColorWriteEnable),
+                     double(s.viewport.min_z), double(s.viewport.max_z), double(s.zscale),
+                     s.vs_handle, s.ps ? s.ps->handle : 0u, s.textures[0]);
+                LOGI("field-state2 tss0=%u/%u,%u,%u,%u/a%u/%u,%u,%u,%u r%u tss1=%u/%u,%u,%u,%u/a%u/%u,%u,%u,%u r%u tss2=%u/%u,%u,%u,%u/a%u/%u,%u,%u,%u r%u tss3=%u/%u,%u,%u,%u/a%u/%u,%u,%u,%u r%u psc0=(%.3f,%.3f,%.3f,%.3f) psc1=(%.3f,%.3f,%.3f,%.3f) psc2=(%.3f,%.3f,%.3f,%.3f)",
+                     s.tss[0][kTssColorOp], s.tss[0][kTssColorArg0], s.tss[0][kTssColorArg1], s.tss[0][kTssColorArg2],
+                     s.tss[0][kTssAlphaOp], s.tss[0][kTssAlphaArg0], s.tss[0][kTssAlphaArg1], s.tss[0][kTssAlphaArg2], s.tss[0][kTssResultArg],
+                     s.tss[1][kTssColorOp], s.tss[1][kTssColorArg0], s.tss[1][kTssColorArg1], s.tss[1][kTssColorArg2],
+                     s.tss[1][kTssAlphaOp], s.tss[1][kTssAlphaArg0], s.tss[1][kTssAlphaArg1], s.tss[1][kTssAlphaArg2], s.tss[1][kTssResultArg],
+                     s.tss[2][kTssColorOp], s.tss[2][kTssColorArg0], s.tss[2][kTssColorArg1], s.tss[2][kTssColorArg2],
+                     s.tss[2][kTssAlphaOp], s.tss[2][kTssAlphaArg0], s.tss[2][kTssAlphaArg1], s.tss[2][kTssAlphaArg2], s.tss[2][kTssResultArg],
+                     s.tss[3][kTssColorOp], s.tss[3][kTssColorArg0], s.tss[3][kTssColorArg1], s.tss[3][kTssColorArg2],
+                     s.tss[3][kTssAlphaOp], s.tss[3][kTssAlphaArg0], s.tss[3][kTssAlphaArg1], s.tss[3][kTssAlphaArg2], s.tss[3][kTssResultArg],
+                     double(s.psc[0][0]), double(s.psc[0][1]), double(s.psc[0][2]), double(s.psc[0][3]),
+                     double(s.psc[1][0]), double(s.psc[1][1]), double(s.psc[1][2]), double(s.psc[1][3]),
+                     double(s.psc[2][0]), double(s.psc[2][1]), double(s.psc[2][2]), double(s.psc[2][3]));
+                int cr2 = -1;
+                for (int r = 0; r < 16; r++)
+                    if (((a.regs >> r) & 1) && a.elements[r].format == kDxgiBgra8) { cr2 = r; break; }
+                if (cr2 >= 0 && a.vertex_count) {
+                    const VertexBuffer& vbc = a.buffers[a.elements[cr2].buffer];
+                    const uint32_t samples[5] = {0, a.vertex_count / 4, a.vertex_count / 2,
+                                                 3 * a.vertex_count / 4, a.vertex_count - 1};
+                    uint32_t cs[5] = {};
+                    for (int i = 0; i < 5 && vbc.src; i++)
+                        std::memcpy(&cs[i], vbc.src + size_t(samples[i]) * vbc.stride + a.elements[cr2].offset, 4);
+                    auto asf = [](uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; };
+                LOGI("field-state lights len=%u matD=(%.3f,%.3f,%.3f,%.3f) matA=(%.3f,%.3f,%.3f,%.3f) matE=(%.3f,%.3f,%.3f,%.3f) l0t=%u l0d=(%.3f,%.3f,%.3f) l0p=(%.1f,%.1f,%.1f) l1t=%u l1d=(%.3f,%.3f,%.3f)",
+                     s.light_enable,
+                     double(s.material[0]), double(s.material[1]), double(s.material[2]), double(s.material[3]),
+                     double(s.material[4]), double(s.material[5]), double(s.material[6]), double(s.material[7]),
+                     double(s.material[12]), double(s.material[13]), double(s.material[14]), double(s.material[15]),
+                     s.lights[0][0],
+                     double(asf(s.lights[0][1])), double(asf(s.lights[0][2])), double(asf(s.lights[0][3])),
+                     double(asf(s.lights[0][13])), double(asf(s.lights[0][14])), double(asf(s.lights[0][15])),
+                     s.lights[1][0],
+                     double(asf(s.lights[1][1])), double(asf(s.lights[1][2])), double(asf(s.lights[1][3])));
+                LOGI("field-state vcols v%u=%08X v%u=%08X v%u=%08X v%u=%08X v%u=%08X",
+                         samples[0], cs[0], samples[1], cs[1], samples[2], cs[2], samples[3], cs[3], samples[4], cs[4]);
+                }
+            }
+        }
+        static uint64_t fieldN = 0;
+        static uint32_t fieldKey = 0;
+        const uint32_t tex = stages.hasDesc[0] ? stages.desc[0].data : 0;
+        const uint32_t key = tex ^ fieldPal.va ^ a.index_count ^ (fieldTex ? 0x80000000u : 0u);
+        if (fieldN < 40 || key != fieldKey) {
+            ++fieldN;
+            fieldKey = key;
+            LOGI("field-mesh draw count=%u verts=%u tex=%08X fmt=%02X pal=%08X c=%08X %08X %08X %08X fieldtex=%d",
+                 a.index_count, a.vertex_count, tex,
+                 stages.hasDesc[0] ? uint32_t(stages.desc[0].format) : 0u, fieldPal.va,
+                 fieldPal.colours[0], fieldPal.colours[1], fieldPal.colours[2], fieldPal.colours[3],
+                 fieldTex ? 1 : 0);
+            uint32_t cols[4] = {};
+            int cr = -1;
+            for (int r = 0; r < 16; r++)
+                if (((a.regs >> r) & 1) && a.elements[r].format == kDxgiBgra8) { cr = r; break; }
+            if (cr >= 0) {
+                const VertexBuffer& vbc = a.buffers[a.elements[cr].buffer];
+                for (uint32_t vtx = 0; vtx < 4 && vtx < a.vertex_count && vbc.src; vtx++)
+                    std::memcpy(&cols[vtx], vbc.src + size_t(vtx) * vbc.stride + a.elements[cr].offset, 4);
+            }
+            float p0[4] = {}, p1[4] = {};
+            if (a.vertex_count && a.buffers[a.elements[0].buffer].src) {
+                ReadVertexRegister(a, 0, 0, p0);
+                ReadVertexRegister(a, 0, std::min(1u, a.vertex_count - 1u), p1);
+            }
+            LOGI("field-mesh state fog=%u/%u fogc=%08X cr=%d col=%08X %08X %08X %08X pos0=%.2f,%.2f,%.2f pos1=%.2f,%.2f,%.2f atest=%u/%u/%u blend=%u %u/%u op%u z=%u/%u/%u cull=%u",
+                 s.rs[kRsFogEnable], s.rs[kRsFogTableMode], s.rs[kRsFogColor],
+                 cr, cols[0], cols[1], cols[2], cols[3],
+                 double(p0[0]), double(p0[1]), double(p0[2]), double(p1[0]), double(p1[1]), double(p1[2]),
+                 SimpleState(s, kMAlphaTestEnable), SimpleState(s, kMAlphaFunc), SimpleState(s, kMAlphaRef),
+                 SimpleState(s, kMBlendEnable), SimpleState(s, kMSrcBlend), SimpleState(s, kMDestBlend), SimpleState(s, kMBlendOp),
+                 s.rs[kRsZEnable], SimpleState(s, kMZFunc), SimpleState(s, kMZWriteEnable), s.rs[kRsCullMode]);
+            {
+                static uint64_t lastKey2 = ~0ull;
+                uint64_t k = 0;
+                for (int r : {96, 97, 98, 173, 174, 175, 176, 187, 188, 189, 190})
+                    for (int j = 0; j < 4; j++) k = k * 1000003ull ^ (uint64_t)(int64_t)(s.vsc[size_t(r)][j] * 1000.0f);
+                if (k != lastKey2) {
+                    lastKey2 = k;
+                    char kb[400]; int off = 0;
+                    for (int r : {96, 97, 98, 99, 173, 174, 187, 188})
+                        off += std::snprintf(kb + off, sizeof(kb) - size_t(off), " c%d=(%.2f,%.2f,%.2f,%.2f)", r,
+                                             double(s.vsc[size_t(r)][0]), double(s.vsc[size_t(r)][1]),
+                                             double(s.vsc[size_t(r)][2]), double(s.vsc[size_t(r)][3]));
+                    LOGI("field-mesh consts changed%s", kb);
+                }
+            }
+            {
+                static const bool kh = std::getenv("XBE_TRACE_FIELDGATE") != nullptr;
+                if (kh) {
+                    auto fnv = [](const uint8_t* p, size_t n) {
+                        uint32_t h = 2166136261u;
+                        for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u;
+                        return h;
+                    };
+                    const uint32_t vk = fnv(reinterpret_cast<const uint8_t*>(&s.vsc[0][0]), 192 * 16);
+                    const uint8_t* ib = indices;
+                    const uint32_t ik = (ib && count) ? fnv(ib, size_t(count) * 2u) : 0;
+                    LOGI("field-mesh khash=%04x ihash=%04x count=%u prim=%u", vk & 0xFFFF, ik & 0xFFFF, count, prim);
+                }
+            }
+            if (fieldN <= 4 && a.vertex_count) {
+                float wx0 = 1e30f, wy0 = 1e30f, wz0 = 1e30f, wx1 = -1e30f, wy1 = -1e30f, wz1 = -1e30f;
+                float cx0 = 1e30f, cy0 = 1e30f, cz0 = 1e30f, cx1 = -1e30f, cy1 = -1e30f, cz1 = -1e30f;
+                float o0[4] = {};
+                static FILE* vertFile = nullptr;
+                static bool vertDone = false;
+                const char* vertPath = std::getenv("XBE_VK_DUMP_FIELD_VERTS");
+                const bool wantVerts = !vertDone && vertPath && a.index_count == 3526;
+                for (uint32_t vtx = 0; vtx < a.vertex_count; vtx++) {
+                    float in[16][4] = {}, out[16][4] = {};
+                    for (int r = 0; r < 16; r++) if ((a.regs >> r) & 1) ReadVertexRegister(a, r, vtx, in[r]);
+                    wx0 = std::min(wx0, in[0][0]); wy0 = std::min(wy0, in[0][1]); wz0 = std::min(wz0, in[0][2]);
+                    wx1 = std::max(wx1, in[0][0]); wy1 = std::max(wy1, in[0][1]); wz1 = std::max(wz1, in[0][2]);
+                    if (s.vs) {
+                        std::vector<int> rd;
+                        EvalVertexProgram(s.vs->program, a.regs, in, s.vsc, out, rd);
+                        const float w = out[0][3] != 0 ? out[0][3] : 1;
+                        cx0 = std::min(cx0, out[0][0] / w); cy0 = std::min(cy0, out[0][1] / w); cz0 = std::min(cz0, out[0][2] / w);
+                        cx1 = std::max(cx1, out[0][0] / w); cy1 = std::max(cy1, out[0][1] / w); cz1 = std::max(cz1, out[0][2] / w);
+                        if (wantVerts) {
+                            if (!vertFile) vertFile = std::fopen(vertPath, "w");
+                            if (vertFile) {
+                                const float sx = out[0][0] * float(size.w) / c.surf[0];
+                                const float sy = out[0][1] * float(size.h) / c.surf[1];
+                                std::fprintf(vertFile, "%u %.4f %.4f %.4f %.4f\n", vtx,
+                                             double(sx), double(sy), double(out[0][2]), double(out[0][3]));
+                            }
+                        }
+                        if (vtx == 0) std::memcpy(o0, out[9], sizeof(o0));
+                    }
+                    if (wantVerts && vertFile && vtx + 1 == a.vertex_count) {
+                        std::fclose(vertFile);
+                        vertFile = nullptr;
+                        vertDone = true;
+                    }
+                }
+                LOGI("field-mesh bbox world (%.1f,%.1f,%.1f)-(%.1f,%.1f,%.1f) clip (%.2f,%.2f,%.2f)-(%.2f,%.2f,%.2f) oD0=%.3f,%.3f,%.3f,%.3f vs=%08X over %u verts",
+                     double(wx0), double(wy0), double(wz0), double(wx1), double(wy1), double(wz1),
+                     double(cx0), double(cy0), double(cz0), double(cx1), double(cy1), double(cz1),
+                     double(o0[0]), double(o0[1]), double(o0[2]), double(o0[3]), s.vs_handle, a.vertex_count);
+                std::string cr2;
+                {
+                    std::vector<int> rd;
+                    float in0[16][4] = {}, out0[16][4] = {};
+                    for (int r = 0; r < 16; r++) if ((a.regs >> r) & 1) ReadVertexRegister(a, r, 0, in0[r]);
+                    if (s.vs) EvalVertexProgram(s.vs->program, a.regs, in0, s.vsc, out0, rd);
+                    for (size_t i = 0; i < rd.size() && i < 12; i++) {
+                        int r = rd[i];
+                        char cb[96];
+                        std::snprintf(cb, sizeof(cb), " c%d=(%.3f,%.3f,%.3f,%.3f)", r,
+                                      double(s.vsc[size_t(r)][0]), double(s.vsc[size_t(r)][1]),
+                                      double(s.vsc[size_t(r)][2]), double(s.vsc[size_t(r)][3]));
+                        cr2 += cb;
+                    }
+                }
+                LOGI("field-mesh consts%s", cr2.c_str());
+            }
+        }
+    }
+    // Ground-draw material/light trace (log-only): the in-play ground is the
+    // 192-index plane whose white noise texture is modulated by the fixed-
+    // function material/lighting; log those colours on change to see whether
+    // the white field comes from the material/light or the texture.
+    if (a.index_count == 192) {
+        auto fl = [](uint32_t u) { float v; std::memcpy(&v, &u, 4); return v; };
+        const uint32_t tex = stages.hasDesc[0] ? stages.desc[0].data : 0;
+        const uint32_t key = tex ^ (uint32_t)std::lround(s.material[0] * 255) ^ ((uint32_t)s.light_enable << 24);
+        static uint64_t gN = 0; static uint32_t gKey = 0;
+        if (gN < 40 || key != gKey) {
+            ++gN; gKey = key;
+            LOGE("ground mat tex=%08X D=%.3f,%.3f,%.3f,%.3f A=%.3f,%.3f,%.3f,%.3f en=%02X l0=%.3f,%.3f,%.3f,%.3f",
+                 tex, s.material[0], s.material[1], s.material[2], s.material[3],
+                 s.material[4], s.material[5], s.material[6], s.material[7], s.light_enable,
+                 fl(s.lights[0][1]), fl(s.lights[0][2]), fl(s.lights[0][3]), fl(s.lights[0][4]));
+        }
+    }
+    if (gpu::PeekGateShot() && stepTarget_ == UINT64_MAX) {
+        static const uint64_t gateDelay = [] {
+            const char* v = std::getenv("XBE_VK_GATE_DELAY");
+            return v ? std::strtoull(v, nullptr, 0) : 0ull;
+        }();
+        stepTarget_ = presents_ + gateDelay;
+    }
     static const bool debugDraw = std::getenv("XBE_VK_DEBUG_DRAW") != nullptr;
-    if (debugDraw && presents_ % 60 == 0) LogDraw(s, prim, count, a, sh, stages, c, size);
+    static const char* debugPresent = std::getenv("XBE_VK_DEBUG_PRESENT");
+    if ((debugDraw && presents_ % 60 == 0) || presents_ == stepTarget_ ||
+        (debugPresent && *debugPresent && presents_ == std::strtoull(debugPresent, nullptr, 0)))
+        LogDraw(s, prim, count, a, sh, stages, c, size);
+    // Diagnostic: log every draw with at least N vertices (large meshes; field,
+    // stands) to test per-frame submission. Log-only, off by default.
+    static const char* minVerts = std::getenv("XBE_VK_TRACE_DRAW_MINVERTS");
+    static const char* minVertsPresent = std::getenv("XBE_VK_TRACE_MIN_PRESENT");
+    static uint32_t minVertsHits = 0;
+    if (minVerts && *minVerts && minVertsHits < 3000 &&
+        presents_ >= (minVertsPresent ? std::strtoull(minVertsPresent, nullptr, 0) : 0) &&
+        a.vertex_count >= uint32_t(std::strtoul(minVerts, nullptr, 0))) {
+        ++minVertsHits;
+        LOGI("vk-draw: MINVERTS hit %u present %llu prim %u count %u verts %u idx %u",
+             minVertsHits, (unsigned long long)presents_, prim, count,
+             a.vertex_count, a.index_count);
+        LogDraw(s, prim, count, a, sh, stages, c, size);
+    }
+    // Diagnostic: log every draw with a given index count (e.g. the proof field
+    // mesh, 1464 indices) to test per-frame submission. Log-only, off by default.
+    static const char* traceCount = std::getenv("XBE_VK_TRACE_DRAW_COUNT");
+    static uint32_t traceCountHits = 0;
+    // XBE_VK_TRACE_DRAW_COUNT accepts a comma-separated list of index counts
+    static bool traceCountHit = false;
+    if (traceCount && *traceCount) {
+        const char* p = traceCount;
+        while (*p) {
+            char* end = nullptr;
+            const unsigned long want = std::strtoul(p, &end, 0);
+            if (end == p) break;
+            if (a.index_count == uint32_t(want)) traceCountHit = true;
+            p = (*end == ',') ? end + 1 : end;
+        }
+    }
+    if (traceCountHit && traceCountHits < 200000 &&
+        presents_ >= (minVertsPresent ? std::strtoull(minVertsPresent, nullptr, 0) : 0)) {
+        traceCountHit = false;
+        ++traceCountHits;
+        LOGI("vk-draw: TRACECOUNT hit %u present %llu prim %u count %u verts %u idx %u src=%s",
+             traceCountHits, (unsigned long long)presents_, prim, count,
+             a.vertex_count, a.index_count, ::hle::rec::SourceTag());
+        LogDraw(s, prim, count, a, sh, stages, c, size);
+    }
+    if (const char* fd = std::getenv("XBE_TRACE_FONT_DRAW")) {
+        uint32_t want = uint32_t(std::strtoul(fd, nullptr, 16));
+        static int shown = 0;
+        if (shown < 1 && presents_ > 5000 && stages.hasDesc[0] && stages.desc[0].data == want) {
+            shown++;
+            LogDraw(s, prim, count, a, sh, stages, c, size);
+        }
+    }
+    if (const char* fontAddr = std::getenv("XBE_TRACE_FONT")) {
+        uint32_t want = uint32_t(std::strtoul(fontAddr, nullptr, 16));
+        if (stages.hasDesc[0] && stages.desc[0].data == want)
+            LOGI("font-draw prim %u count %u vt %u rt %08X | colorop %u args %u/%u/%u alphaop %u args %u/%u/%u result %u | test %u func %u ref %u | blend %u src %u dst %u op %u | zen %u zfunc %u zwrite %u",
+                 prim, count, a.vertex_count, s.rt.data,
+                 s.tss[0][kTssColorOp], s.tss[0][kTssColorArg0], s.tss[0][kTssColorArg1], s.tss[0][kTssColorArg2],
+                 s.tss[0][kTssAlphaOp], s.tss[0][kTssAlphaArg0], s.tss[0][kTssAlphaArg1], s.tss[0][kTssAlphaArg2],
+                 s.tss[0][kTssResultArg], SimpleState(s, kMAlphaTestEnable), SimpleState(s, kMAlphaFunc), SimpleState(s, kMAlphaRef),
+                 SimpleState(s, kMBlendEnable), SimpleState(s, kMSrcBlend), SimpleState(s, kMDestBlend), SimpleState(s, kMBlendOp),
+                 s.rs[kRsZEnable], SimpleState(s, kMZFunc), SimpleState(s, kMZWriteEnable));
+    }
     Alloc vc, dc;
     bool sameVsc, sameDc;
     EnsureSetRoom();  // before the constants: a flush here restarts the upload ring
@@ -1909,7 +2815,25 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (set != boundSet_) { vkCmdBindDescriptorSets(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 1, &set, 0, nullptr); boundSet_ = set; }
     if (std::memcmp(boundBlend_, bf, sizeof(bf)) != 0) { vkCmdSetBlendConstants(Cmd(), bf); std::memcpy(boundBlend_, bf, sizeof(bf)); }
     SetViewportScissor(s, size, boundRt_ ? boundRt_->w : boundDs_->w, boundRt_ ? boundRt_->h : boundDs_->h);
+    uint32_t visQuery = UINT32_MAX;
+    if (visPool_ && SimpleState(s, kMCountEnable)) {
+        visQuery = visNext_++ % kVisQueries;
+        vkCmdBeginQuery(Cmd(), visPool_, visQuery, 0);
+        ++visDraws_;
+        visVerts_ += a.vertex_count;
+    }
     DrawGeometry(a);
+    if (visQuery != UINT32_MAX) {
+        vkCmdEndQuery(Cmd(), visPool_, visQuery);
+        visCounted_.push_back(visQuery);
+    }
+    if (std::getenv("XBE_TRACE_VISIBILITY") && s.vs && s.vs->pretransformed) {
+        static uint64_t immediate = 0;
+        ++immediate;
+        if (immediate <= 8 || immediate % 500 == 0)
+            LOGI("visibility Vulkan immediate calls=%llu present=%llu pretransformed=%u regs=%04X prim=%u count=%u",
+                 (unsigned long long)immediate, (unsigned long long)presents_, unsigned(a.pretransformed), a.regs, prim, count);
+    }
     if (cap_) std::fprintf(cap_, "%04u draw rt %08X ds %08X prim %u count %u vs %08X\n", capI_++, s.rt.data, boundDs_ ? s.zs.data : 0, prim, count, s.vs_handle);
 }
 // ---- Clear ----
@@ -2041,10 +2965,17 @@ ImageRes VulkanBackend::ShrinkImage(ImageRes& src, uint32_t w, uint32_t h, uint3
     else { down = CreateImage(w, h, kBgra, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT); if (!down.Valid()) return down; }
     Target tmp; tmp.res = down; tmp.w = down.w; tmp.h = down.h; tmp.gw = w; tmp.gh = h;
     float uv[4] = {0, 0, 1, 1}; BlitInto(tmp, src, uv, false, true, taps, mul, false);
+    FlushPass();  // tmp is stack-local and must not remain the current pass target
     down = tmp.res; if (reuse) *reuse = down; return down;
 }
+void HostReadBarrier(VkCommandBuffer cmd, VkBuffer buf) {
+    VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.buffer = buf; b.offset = 0; b.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &b, 0, nullptr);
+}
 bool VulkanBackend::ReadBackImage(ImageRes& src, uint32_t w, uint32_t h, std::vector<uint8_t>& out) {
-    Transition(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE;
     VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; ci.size = uint64_t(w) * h * 4; ci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     // D6: every step is checked; a failure returns false with nothing mapped, instead
@@ -2056,8 +2987,11 @@ bool VulkanBackend::ReadBackImage(ImageRes& src, uint32_t w, uint32_t h, std::ve
     ai.memoryTypeIndex = FindHostMemory(mr.memoryTypeBits, coherent);
     if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(device_, &ai, nullptr, &mem) != VK_SUCCESS) { vkDestroyBuffer(device_, buf, nullptr); return false; }
     if (vkBindBufferMemory(device_, buf, mem, 0) != VK_SUCCESS) { vkDestroyBuffer(device_, buf, nullptr); vkFreeMemory(device_, mem, nullptr); return false; }
+    FlushPass();  // Transition may be a no-op; the copy still cannot be in a pass
+    Transition(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy region{}; region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; region.imageSubresource.layerCount = 1; region.imageExtent = {w, h, 1};
     vkCmdCopyImageToBuffer(Cmd(), src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &region);
+    HostReadBarrier(Cmd(), buf);
     Flush();
     void* p = nullptr;
     if (vkMapMemory(device_, mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS || !p) { vkDestroyBuffer(device_, buf, nullptr); vkFreeMemory(device_, mem, nullptr); return false; }
@@ -2084,6 +3018,7 @@ ImageRes VulkanBackend::PrepareCopySource(Target& t, ImageRes* reuseDown) {
         float wide = float(t.gw) + t.dx * 2;
         float uv[4] = {t.dx / wide, 0, float(t.gw) / wide, 1};
         BlitInto(tmp, t.res, uv, false, true, 1, 1.0f, false);
+        FlushPass();  // tmp must not outlive its stack frame as the pass target
         down = tmp.res; if (reuseDown) *reuseDown = down; return down;
     }
     if (t.w != t.gw || t.h != t.gh) return ShrinkImage(t.res, t.gw, t.gh, 1, 1.0f, reuseDown);
@@ -2302,6 +3237,35 @@ void VulkanBackend::PeriodicCapture(Target* front) {
 }
 void VulkanBackend::Present(const Surface& front) {
     VkPerfScope perfPresent{g_vkPerf.present};
+    // Diagnostic: XBE_DUMP_RAM_PATH=<file> + XBE_DUMP_RAM_PRESENT=<n> writes the
+    // 64 MiB guest physical RAM (VA 0x80000000) once at that present for offline
+    // texture/asset scanning. Off by default, log-only.
+    if (const char* rp = std::getenv("XBE_DUMP_RAM_PATH")) {
+        static const char* ra = std::getenv("XBE_DUMP_RAM_PRESENT");
+        static bool dumped = false;
+        if (!dumped && ra && presents_ == std::strtoull(ra, nullptr, 0)) {
+            dumped = true;
+            if (FILE* f = std::fopen(rp, "wb")) {
+                std::fwrite(kernel::HostPtr(0x80000000u), 1, 64u << 20, f);
+                std::fclose(f);
+                LOGE("ram dump: wrote 64 MiB guest RAM to %s at present %llu", rp,
+                     (unsigned long long)presents_);
+            }
+        }
+    }
+    // XBE_FAST_UNTIL=<present>: skip the host present, front-target upload and
+    // all captures before the target present. Nothing normal was recorded (Draw
+    // skipped); close any tiny segment and keep the guest frame count.
+    static const uint64_t fastUntilP = [] {
+        const char* v = std::getenv("XBE_FAST_UNTIL");
+        return v ? std::strtoull(v, nullptr, 10) : 0ull;
+    }();
+    if (fastUntilP && presents_ < fastUntilP) {
+        if (recording_) Submit(true);
+        presents_++; presentsSeen_.store(presents_); frame_++;
+        if (diag::Perf() && presents_ % 600 == 0) LogPerf();
+        return;
+    }
     if (cap_) {
         CapStep(Surface{});
         if (Target* f = FindTarget(front, false)) CapSaveColor(*f, "final");
@@ -2318,6 +3282,37 @@ void VulkanBackend::Present(const Surface& front) {
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) { UploadTarget(*t, front); g_vkPerf.rtups++; }
     PeriodicCapture(t);
+    if (t && presents_ == stepTarget_ && !diag::CaptureDir().empty()) {
+        std::error_code ec;
+        auto dir = std::filesystem::weakly_canonical(app::ExeDir() / diag::CaptureDir(), ec);
+        std::filesystem::create_directories(dir, ec);
+        char name[64];
+        std::snprintf(name, sizeof(name), "step_present_%05llu.bmp", (unsigned long long)presents_);
+        if (const char* ram = std::getenv("XBE_DUMP_RAM_ON_STEP")) {
+            if (FILE* f = std::fopen(ram, "wb")) {
+                std::fwrite(kernel::HostPtr(0x80000000u), 1, 64u << 20, f);
+                std::fclose(f);
+                LOGI("ram dump: wrote 64 MiB guest RAM to %s at step present %llu", ram, (unsigned long long)presents_);
+            }
+        }
+        if (CapSaveColorAs(*t, dir / name))
+            LOGI("vk-step: present %llu complete: %s", (unsigned long long)presents_, (dir / name).string().c_str());
+        else LOGW("vk-step: failed to capture completed present %llu", (unsigned long long)presents_);
+        // XBE_VK_SHOT_TARGETS=1: also save every offscreen color target drawn this
+        // frame (the 3D field-detail scene lives there, not in the UI front).
+        if (std::getenv("XBE_VK_SHOT_TARGETS")) {
+            for (auto& kv : targets_) {
+                Target& tt = kv.second;
+                if (!tt.drawn || tt.depth || !tt.data || !tt.gw || !tt.gh) continue;
+                char nm[64];
+                std::snprintf(nm, sizeof(nm), "rt_%08X_%05llu.bmp", tt.data, (unsigned long long)presents_);
+                if (CapSaveColorAs(tt, dir / nm))
+                    LOGI("vk-step: target %08X present %llu saved", tt.data, (unsigned long long)presents_);
+            }
+        }
+        // XBE_VK_GATE_CAPTURE: arm the next gate flash capture after a completed one.
+        if (std::getenv("XBE_VK_GATE_CAPTURE")) { gpu::TakeGateShot(); stepTarget_ = UINT64_MAX; }
+    }
     if (rampDirty_) UploadGammaRamp();
     uint32_t imageIndex = 0; VkSemaphore waitSem = VK_NULL_HANDLE; bool haveSwap = swapchain_ != VK_NULL_HANDLE;
     if (haveSwap) {
@@ -2378,6 +3373,17 @@ void VulkanBackend::Present(const Surface& front) {
         LOGI("vulkan: present %llu image %u front %08X guest %ux%u target %ux%u scale %.3f widen %.3f targetAspect %.3f srcAspect %.3f window %ux%u srcPx (%.0f,%.0f %.0fx%.0f) srcUv (0,%.3f)-(1,%.3f) dst (%.0f,%.0f %.0fx%.0f) gamma=%d",
              (unsigned long long)presents_, imageIndex, t->data, t->gw, t->gh, t->w, t->h, scale_, widen_, app::TargetAspect(), aspect, bbW_, bbH_, sx, sy, sw, sh, v0, dv, (float(bbW_) - vw) / 2, (float(bbH_) - vh) / 2, vw, vh, int(gamma_));
     }
+    if (stepTarget_ == UINT64_MAX) {
+        if (const char* trigger = std::getenv("XBE_VK_STEP_TRIGGER")) {
+            std::error_code ec;
+            if (*trigger && std::filesystem::exists(trigger, ec)) {
+                stepTarget_ = presents_ + 1;
+                stepIndex_ = 0;
+                std::filesystem::remove(trigger, ec);
+                LOGI("vk-step: trigger observed; capturing present %llu", (unsigned long long)stepTarget_);
+            }
+        }
+    }
     presents_++; presentsSeen_.store(presents_); frame_++;
     ReleaseOldTextures();
     { Frame& f = Cur(); if (f.fencePending) WaitFrame(f); }
@@ -2412,14 +3418,19 @@ void VulkanBackend::ApplySettings() {
         targets_.clear(); scale_ = want; widen_ = wide; hostAspect_ = aspect; boundRt_ = boundDs_ = nullptr;
     }
 }
-void VulkanBackend::CapSaveColorAs(Target& t, const std::filesystem::path& file) {
-    ImageRes src = PrepareCopySource(t, nullptr);
-    std::vector<uint8_t> px; if (!ReadBackImage(src, t.gw, t.gh, px)) return;
-    if (src.image != t.res.image) DestroyImage(src);
-    FILE* f = std::fopen(file.string().c_str(), "wb"); if (!f) return;
+bool VulkanBackend::CapSaveColorAs(Target& t, const std::filesystem::path& file) {
+    ImageRes src = PrepareCopySource(t, nullptr); if (!src.Valid()) return false;
+    // PrepareCopySource returns the target by value at native scale. Transition
+    // the owned image in that case, so the next draw sees its actual layout.
+    ImageRes& readSrc = src.image == t.res.image ? t.res : src;
+    std::vector<uint8_t> px; bool ok = ReadBackImage(readSrc, t.gw, t.gh, px);
+    if (src.image != t.res.image) DeferDestroyImage(src);
+    if (!ok) return false;
+    FILE* f = std::fopen(file.string().c_str(), "wb"); if (!f) return false;
     uint8_t hd[54] = {'B', 'M'}; auto put = [&](int o, uint32_t v) { std::memcpy(hd + o, &v, 4); };
     put(2, 54 + uint32_t(px.size())); put(10, 54); put(14, 40); put(18, t.gw); put(22, uint32_t(-int32_t(t.gh))); hd[26] = 1; hd[28] = 32; put(34, uint32_t(px.size()));
-    std::fwrite(hd, 1, 54, f); std::fwrite(px.data(), 1, px.size(), f); std::fclose(f);
+    bool written = std::fwrite(hd, 1, 54, f) == 54 && std::fwrite(px.data(), 1, px.size(), f) == px.size();
+    return std::fclose(f) == 0 && written;
 }
 void VulkanBackend::CapSaveColor(Target& t, const char* name) { CapSaveColorAs(t, capDir_ / (std::string(name) + ".bmp")); }
 void VulkanBackend::CapStep(const Surface& rt) {
@@ -2438,8 +3449,9 @@ void VulkanBackend::Sync(uint32_t data, uint32_t size) {
     if (!ReadBackFits(data, it->second.gw, it->second.gh, size)) return;
     Target& t = it->second;
     ImageRes src = PrepareCopySource(t, nullptr); if (!src.Valid()) return;
-    std::vector<uint8_t> px; bool ok = ReadBackImage(src, t.gw, t.gh, px);
-    if (src.image != t.res.image) DestroyImage(src);
+    ImageRes& readSrc = src.image == t.res.image ? t.res : src;
+    std::vector<uint8_t> px; bool ok = ReadBackImage(readSrc, t.gw, t.gh, px);
+    if (src.image != t.res.image) DeferDestroyImage(src);
     if (!ok) return;
     uint32_t pitch = GuestPitch(t.gw); uint8_t* guest = static_cast<uint8_t*>(kernel::HostPtr(data));
     for (uint32_t y = 0; y < t.gh; y++) std::memcpy(guest + size_t(y) * pitch, &px[size_t(y) * t.gw * 4], t.gw * 4);
@@ -2515,9 +3527,14 @@ void VulkanBackend::RecordLate(uint32_t data) {
         if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(device_, &ai, nullptr, &l.rbm[slot]) != VK_SUCCESS) { vkDestroyBuffer(device_, l.rb[slot], nullptr); l.rb[slot] = VK_NULL_HANDLE; return; }
         if (vkBindBufferMemory(device_, l.rb[slot], l.rbm[slot], 0) != VK_SUCCESS) { vkDestroyBuffer(device_, l.rb[slot], nullptr); l.rb[slot] = VK_NULL_HANDLE; vkFreeMemory(device_, l.rbm[slot], nullptr); l.rbm[slot] = VK_NULL_HANDLE; return; }
     }
-    Transition(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    // The source is either the original target or the reusable downsampled
+    // image; in both cases the owning layout must follow the recorded barrier.
+    ImageRes& readSrc = src.image == t.res.image ? t.res : l.down;
+    FlushPass();  // Transition may be a no-op while another pass is open
+    Transition(readSrc, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy region{}; region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; region.imageSubresource.layerCount = 1; region.imageExtent = {l.gw, l.gh, 1};
     vkCmdCopyImageToBuffer(Cmd(), src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, l.rb[slot], 1, &region);
+    HostReadBarrier(Cmd(), l.rb[slot]);
     // D2/D3: stamp the slot recorded-but-unsubmitted, with the fence the next Submit
     // of this segment will signal resolved now, on the render thread.
     l.fence[slot] = submitCounter_.load(std::memory_order_relaxed) + 1; l.submitFence[slot] = Cur().fence; l.frame[slot] = presents_; l.next = (slot + 1) % kFrames;
@@ -2563,6 +3580,7 @@ void VulkanBackend::Destroy() {
         vkDestroyBuffer(device_, f.upload, nullptr); vkFreeMemory(device_, f.uploadMem, nullptr);
         vkDestroySemaphore(device_, f.imageAvailable, nullptr); vkDestroySemaphore(device_, f.renderFinished, nullptr); vkDestroyFence(device_, f.fence, nullptr);
     }
+    if (visPool_) { vkDestroyQueryPool(device_, visPool_, nullptr); visPool_ = VK_NULL_HANDLE; }
     vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr); vkDestroyDescriptorSetLayout(device_, setLayout_, nullptr);
     vkDestroyCommandPool(device_, pool_, nullptr); vkDestroyDevice(device_, nullptr); device_ = VK_NULL_HANDLE;
     if (surface_) { vkDestroySurfaceKHR(instance_, surface_, nullptr); surface_ = VK_NULL_HANDLE; std::lock_guard lock(g_handover_lock); g_surface = VK_NULL_HANDLE; }

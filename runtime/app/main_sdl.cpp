@@ -197,16 +197,19 @@ struct OpenRequest {
 void DoOpenGameWindow(bool apply) {
     CloseSplash();
     if (apply) ApplyNow();
-    SDL_ShowWindow(g_window);
-    SDL_RaiseWindow(g_window);
+    if (g_window) { SDL_ShowWindow(g_window); SDL_RaiseWindow(g_window); }
 }
 
 // The Vulkan backend owns the device; once its Init has run (on a guest
 // thread), finish the ImGui Vulkan backend on this thread under UiLock.
+static std::atomic<bool> g_imgui_sdl{false};
+
 void TryInitImGuiVulkan() {
     if (g_imgui_vulkan.load(std::memory_order_relaxed) || !ImGui::GetCurrentContext()) return;
     const gpu::VulkanHandles& h = gpu::GetVulkanHandles();
     if (h.device == VK_NULL_HANDLE || h.renderPass == VK_NULL_HANDLE) return;
+    if (h.imageCount < 2) return;  // headless: no swapchain images, no ImGui
+
     std::lock_guard lock(UiLock());
     if (g_imgui_vulkan.load(std::memory_order_relaxed)) return;
     ImGui_ImplVulkan_InitInfo info{};
@@ -231,7 +234,7 @@ void TryInitImGuiVulkan() {
 bool HandleEvent(const SDL_Event& e) {  // window thread; true: quit
     // ImGui first, under the same lock the renderer builds its frame with,
     // as ImGui_ImplWin32_WndProcHandler is in main.cpp's WndProc.
-    if (ImGui::GetCurrentContext()) {
+    if (ImGui::GetCurrentContext() && g_imgui_sdl.load(std::memory_order_relaxed)) {
         std::lock_guard lock(UiLock());
         ImGui_ImplSDL3_ProcessEvent(&e);
     }
@@ -248,7 +251,7 @@ bool HandleEvent(const SDL_Event& e) {  // window thread; true: quit
         return false;
     }
     if (e.type == SDL_EVENT_QUIT) return true;
-    if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == SDL_GetWindowID(g_window)) return true;
+    if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && g_window && e.window.windowID == SDL_GetWindowID(g_window)) return true;
     // Pixel size / display scale changes refresh the cached drawable size; the
     // Vulkan backend polls it (platform::ClientSize) in ResizeSwapIfNeeded and
     // recreates the swapchain at the new size - on Wayland the swapchain
@@ -269,7 +272,7 @@ bool HandleEvent(const SDL_Event& e) {  // window thread; true: quit
         } else if (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)) {
             // Alt+Enter: desktop fullscreen and back, without rewriting the
             // saved display mode (the F1 panel owns that setting).
-            SDL_SetWindowFullscreen(g_window, (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) == 0);
+            if (g_window) SDL_SetWindowFullscreen(g_window, (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) == 0);
             CacheClientSize();
         }
         // F1/F2 need no host handling: ImGui has the key from ProcessEvent
@@ -353,7 +356,10 @@ void Pace() {
         next = now;
         return;
     }
-    auto period = std::chrono::nanoseconds(1000000000ull / cap);
+    // XBE_TIME_SCALE: the cap is in game frames; the host period divides by the
+    // virtual clock speed so, e.g., cap 60 at scale 2 runs 120 host fps.
+    const double scale = kernel::TimeScale();
+    auto period = std::chrono::nanoseconds(uint64_t(1000000000ull / (cap * scale)));
     next += period;
     if (next < now - period) next = now;
     while (clock::now() + std::chrono::milliseconds(2) < next) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -437,38 +443,50 @@ int main(int argc, char** argv) {
     app::g_apply_event = SDL_RegisterEvents(2);
     app::g_open_event = app::g_apply_event + 1;
 
+    // NCAA_HEADLESS=1 (with SDL_VIDEODRIVER=dummy): no window, no surface,
+    // no swapchain; the backend renders to its offscreen target only.
+    const bool headless = std::getenv("NCAA_HEADLESS") != nullptr;
     app::Mode out = app::Output();
-    SDL_WindowFlags flags = SDL_WINDOW_VULKAN;
-    if (app::Get().display_mode == app::DisplayMode::Windowed) flags |= SDL_WINDOW_RESIZABLE;
-    else if (app::Get().display_mode == app::DisplayMode::Borderless) flags |= SDL_WINDOW_BORDERLESS;
-    if (splash || handover) flags |= SDL_WINDOW_HIDDEN;
-    std::string title = app::Narrow(app::kGame.title);
-    app::g_window = SDL_CreateWindow(title.c_str(), int(std::max(out.width, 1u)), int(std::max(out.height, 1u)), flags);
-    if (!app::g_window) {
-        LOGE("sdl: window failed: %s", SDL_GetError());
-        return 1;
+    if (!headless) {
+        SDL_WindowFlags flags = SDL_WINDOW_VULKAN;
+        if (app::Get().display_mode == app::DisplayMode::Windowed) flags |= SDL_WINDOW_RESIZABLE;
+        else if (app::Get().display_mode == app::DisplayMode::Borderless) flags |= SDL_WINDOW_BORDERLESS;
+        if (splash || handover) flags |= SDL_WINDOW_HIDDEN;
+        std::string title = app::Narrow(app::kGame.title);
+        app::g_window = SDL_CreateWindow(title.c_str(), int(std::max(out.width, 1u)), int(std::max(out.height, 1u)), flags);
+        if (!app::g_window) {
+            LOGE("sdl: window failed: %s", SDL_GetError());
+            return 1;
+        }
+        SDL_SetWindowPosition(app::g_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     }
-    SDL_SetWindowPosition(app::g_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     app::CacheClientSize();
-    app::g_focus = SDL_GetKeyboardFocus() == app::g_window;
+    app::g_focus = !headless && SDL_GetKeyboardFocus() == app::g_window;
     // HDR is honestly off on this platform, from the start.
     app::SetHdr({false, false, 0, "HDR is not available on Linux"});
 
     // Vulkan handshake: the backend owns the instance; SDL names the
     // extensions it needs, the backend creates it, SDL makes the surface.
+    // NCAA_HEADLESS=1 (with SDL_VIDEODRIVER=dummy): no swapchain, the backend
+    // renders to its offscreen target and the frame loop free-runs.
     uint32_t ext_count = 0;
-    char const* const* exts = SDL_Vulkan_GetInstanceExtensions(&ext_count);
-    if (!exts) {
-        LOGE("sdl: no Vulkan instance extensions: %s", SDL_GetError());
-        return 1;
+    char const* const* exts = nullptr;
+    if (!headless) {
+        exts = SDL_Vulkan_GetInstanceExtensions(&ext_count);
+        if (!exts) {
+            LOGE("sdl: no Vulkan instance extensions: %s", SDL_GetError());
+            return 1;
+        }
     }
     gpu::SetVulkanInstanceExtensions(exts, ext_count);
     VkInstance instance = gpu::VulkanInstance();
+    if (instance == VK_NULL_HANDLE) return 1;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
-    if (instance == VK_NULL_HANDLE || !SDL_Vulkan_CreateSurface(app::g_window, instance, nullptr, &surface)) {
+    if (!headless && !SDL_Vulkan_CreateSurface(app::g_window, instance, nullptr, &surface)) {
         LOGE("vulkan: surface failed: %s", SDL_GetError());
         return 1;
     }
+    if (headless) LOGI("vulkan: headless (no surface): offscreen present only");
     gpu::SetVulkanSurface(instance, surface);
 
     IMGUI_CHECKVERSION();
@@ -476,14 +494,17 @@ int main(int argc, char** argv) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    ImGui_ImplSDL3_InitForVulkan(app::g_window);
+    if (!headless && app::g_window) {
+        ImGui_ImplSDL3_InitForVulkan(app::g_window);
+        app::g_imgui_sdl.store(true, std::memory_order_relaxed);
+    }
     // ImGui_ImplVulkan_Init waits for the backend's device: TryInitImGuiVulkan
     // in the loop below, once gpu::GetVulkanHandles() is valid.
 
     input::Init();
     if (app::kGame.window) app::kGame.window(app::g_window);
     std::string hdd = app::Instance() > 1 ? "hdd" + std::to_string(app::Instance()) : "hdd";
-    if (app::Instance()) SDL_SetWindowTitle(app::g_window, (title + " [" + std::to_string(app::Instance()) + "]").c_str());
+    if (app::Instance() && app::g_window) SDL_SetWindowTitle(app::g_window, (app::Narrow(app::kGame.title) + " [" + std::to_string(app::Instance()) + "]").c_str());
     // Behind a splash the window stays hidden until the game's first frame;
     // handed over, it is set up hidden.
     if (handover) {
@@ -519,7 +540,7 @@ int main(int argc, char** argv) {
         if (vh.device != VK_NULL_HANDLE) vkDeviceWaitIdle(vh.device);
         ImGui_ImplVulkan_Shutdown();
     }
-    ImGui_ImplSDL3_Shutdown();
+    if (app::g_imgui_sdl.load(std::memory_order_relaxed)) ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();
     // The instance and surface belong to the Vulkan backend and die with it
     // in kernel::Shutdown; the window is the process's, exiting with it.

@@ -54,6 +54,7 @@ const char* kCommonTail = R"(    float4 spread[4];
     float4 amb;
     float4 lt[56];
     float4 uvrect[4];
+    float4 texscale[4];
 };
 )";
 
@@ -386,7 +387,7 @@ std::string TexFetch(const PixelKey& k, int i) {
     uint32_t dm = i == 0 ? 0 : (k.dot_mapping >> ((i - 1) * 4)) & 0xF;
     const std::string tc = F("tc%d", i);
     const char* q = tc.c_str();
-    std::string norm = (t.rect ? F(" / texsize[%d].xy", i) : "") + F(" + texsize[%d].zw", i);
+    std::string norm = (t.rect ? F(" / texsize[%d].xy", i) : F(" * texscale[%d].xy", i)) + F(" + texsize[%d].zw", i);
     auto put = [&](const std::string& v) { return F("float4 t%d = %s;\n", i, v.c_str()); };
     // dpN, or dpNn for stage N + 1's product taken early
     auto dp = [&](int n, int coord, uint32_t map, uint32_t src) {
@@ -513,10 +514,13 @@ std::string FfOp(uint32_t op, const std::string& a1, const std::string& a2, cons
         case 10: return a1 + " - " + a2;
         case 11: return a1 + " + " + a2 + " * (1 - " + a1 + ")";
         case 12: return "lerp(" + a2 + ", " + a1 + ", v0.a)";
-        case 13: return "lerp(" + a2 + ", " + a1 + ", cur.a)";
-        case 14: return F("lerp(%s, %s, t%d.a)", a2.c_str(), a1.c_str(), stage);
-        case 15: return "lerp(" + a2 + ", " + a1 + ", tfactor.a)";
-        case 16: return F("%s + %s * (1 - t%d.a)", a1.c_str(), a2.c_str(), stage);
+        // D3DTOP_BLEND*ALPHA: the alpha source is the texture, texture factor or current
+        // colour respectively. 13/14/15/16 used to be rotated, which collapsed alpha-mask
+        // fonts to the current/white colour.
+        case 13: return F("lerp(%s, %s, t%d.a)", a2.c_str(), a1.c_str(), stage);
+        case 14: return "lerp(" + a2 + ", " + a1 + ", tfactor.a)";
+        case 15: return F("%s + %s * (1 - t%d.a)", a1.c_str(), a2.c_str(), stage);
+        case 16: return "lerp(" + a2 + ", " + a1 + ", cur.a)";
         case 18: return alpha ? a1 : a1 + " + " + a2 + " * " + a1.substr(0, a1.size() - 4) + ".a";
         case 19: return alpha ? a1 : a1 + " * " + a2 + " + " + a1.substr(0, a1.size() - 4) + ".a";
         case 20: return alpha ? a1 : a1 + " + " + a2 + " * (1 - " + a1.substr(0, a1.size() - 4) + ".a)";
@@ -858,7 +862,7 @@ std::string PixelHlsl(const PixelKey& k) {
             const uint32_t* f = k.ff[i];
             if (f[0] <= 1) break;
             const TexInfo& t = k.tex[i];
-            std::string norm = (t.rect ? F(" / texsize[%d].xy", i) : "") + F(" + texsize[%d].zw", i);
+            std::string norm = (t.rect ? F(" / texsize[%d].xy", i) : F(" * texscale[%d].xy", i)) + F(" + texsize[%d].zw", i);
             std::string uv = (k.proj >> i) & 1 ? F("(tc%d.xy / tc%d.w)%s", i, i, norm.c_str()) : F("tc%d.xy%s", i, norm.c_str());
             std::string cube;
             if (t.shadow)

@@ -220,6 +220,12 @@ bool CompileGlslang(const std::string& hlsl, const char* entry, bool fragment, s
         if (error) *error = std::string("glslang: ") + program.getInfoLog();
         return false;
     }
+    // The shifts configured on TShader are applied by the program IO mapper,
+    // not by link(). Without it, t0 and s0 both remain at binding 0.
+    if (!program.mapIO()) {
+        if (error) *error = std::string("glslang IO mapping: ") + program.getInfoLog();
+        return false;
+    }
     glslang::SpvOptions options;
     options.generateDebugInfo = false;
     options.optimizeSize = false;
@@ -243,7 +249,9 @@ void SetSpirvCacheDir(std::filesystem::path dir, std::string device_key) {
     for (char& c : device_key)
         if (!(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_'))
             c = '_';
-    g_dir = dir / device_key;
+    // Old modules were emitted before the glslang descriptor IO mapping was
+    // applied. Keep them on disk but never load them under the corrected ABI.
+    g_dir = dir / device_key / "bindings-v2";
 }
 
 void DiscardCachedSpirv(const std::string& hlsl, const char* entry, bool fragment) {

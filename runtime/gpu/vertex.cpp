@@ -221,9 +221,10 @@ const VertexShader* PickLayout(const State& s, VertexShader& fvf_layout) {
     return s.vs.get();
 }
 
-// D3DFVF: an FVF handle with position XYZRHW
+// Immediate-mode layouts use a synthetic shader handle for their packed inputs,
+// but still retain the original FVF's XYZRHW position semantics.
 bool Pretransformed(const State& s) {
-    return !(s.vs_handle & 1) && (s.vs_handle & 0xE) == 0x4;
+    return (s.vs_handle & 1) ? s.vs && s.vs->pretransformed : (s.vs_handle & 0xE) == 0x4;
 }
 
 IndexBounds IndexRange(const uint8_t* ip, uint32_t count) {

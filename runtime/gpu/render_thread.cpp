@@ -47,7 +47,7 @@ constexpr uint32_t kHeaderRing = 1u << 20;  // guest memory for header copies; a
 
 enum class WaitFor : uint8_t { ReadBack, Resource, Fence, Flush, Copy, Frame, Count };
 
-enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Sync, RecordLate, Flush, Gamma };
+enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Sync, RecordLate, Flush, Gamma, VisClear, VisBegin, VisEnd, VisReport };
 
 struct Cmd {
     Op op;
@@ -251,6 +251,19 @@ public:
     void Flush() override {
         cur_->cmds.push_back(Cmd{Op::Flush});
         Wait(Submit(), WaitFor::Flush, "flush");
+    }
+
+    void VisibilityClear() override { cur_->cmds.push_back(Cmd{Op::VisClear}); }
+    void VisibilityBegin() override { cur_->cmds.push_back(Cmd{Op::VisBegin}); }
+    void VisibilityEnd() override { cur_->cmds.push_back(Cmd{Op::VisEnd}); }
+    void VisibilityReport(uint32_t guest_addr, uint32_t test_index) override {
+        Cmd c{Op::VisReport};
+        c.a = guest_addr;
+        c.b = test_index;
+        cur_->cmds.push_back(c);
+        // The inner backend flushes, reads the query and writes guest memory;
+        // wait for it so the title's result poll sees the value in order.
+        Wait(Submit(), WaitFor::Flush, "visibility report");
     }
 
     void SetGamma(const uint8_t* ramp) override {
@@ -521,6 +534,10 @@ private:
             case Op::RecordLate: inner_->RecordLate(c.a); break;
             case Op::Flush: inner_->Flush(); break;
             case Op::Gamma: inner_->SetGamma(data); break;
+            case Op::VisClear: inner_->VisibilityClear(); break;
+            case Op::VisBegin: inner_->VisibilityBegin(); break;
+            case Op::VisEnd: inner_->VisibilityEnd(); break;
+            case Op::VisReport: inner_->VisibilityReport(c.a, c.b); break;
         }
     }
 

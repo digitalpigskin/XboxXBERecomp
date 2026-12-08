@@ -95,5 +95,6 @@ struct DrawConstants {
     float amb[4];        // D3DRS_AMBIENT
     float lt[8][7][4];   // per light: diffuse, specular, ambient, position range, direction falloff, attenuation, cos theta/2 phi/2
     float uvrect[4][4];  // per stage: the draw's texcoord rect inset by half a texel (min xy, max xy), all zero when unused
+    float texscale[4][4];  // per stage: 1, or 1/size when the shader emits texel-space coordinates
 };
 }  // namespace gpu

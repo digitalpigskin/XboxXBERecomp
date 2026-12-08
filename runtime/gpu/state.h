@@ -139,6 +139,11 @@ enum : uint32_t {
     kMPsDotMapping = 0x1E74,
     kMPsInputTexture = 0x1E78,
     kMDepthClipControl = 0x1D78,
+    // visibility tests: 0x17C8 forgets the draws counted since the last clear,
+    // 0x17CC is the count-enable state, 0x17D0 writes the 16-byte report at a physical address
+    kMClearReport = 0x17C8,
+    kMCountEnable = 0x17CC,
+    kMGetReport = 0x17D0,
 };
 
 // texture stage state types as XDK 5849 numbers them, the host's for every build as the D3DRS indices above are; those
@@ -166,6 +171,7 @@ struct VertexShader {
     std::vector<uint32_t> program;  // 4 dwords per instruction
     uint32_t program_type = 0;      // 0x2078 vertex, 0x7378 state, 0x7778 read/write
     uint64_t hash = 0;
+    bool pretransformed = false;  // synthetic immediate-mode layout made from an XYZRHW FVF
     // stream layout parsed from the declaration: register -> stream, offset, type
     struct Input {
         int stream = -1;
@@ -225,6 +231,22 @@ struct State {
     // so a vertex program's screen space positions are in those pixels while the title's surfaces, viewport, scissors
     // and rects stay in the frame's. 1 for any other render target or multisample type.
     float super_x = 1, super_y = 1;
+
+    // A deliberate snapshot copy for deferred UI draws. Dirty is not copied as
+    // atomic state; a copied State marks every block because every byte is new.
+    void CopyFrom(const State& o) {
+        simple = o.simple; rs = o.rs; tss = o.tss; textures = o.textures; palettes = o.palettes;
+        streams = o.streams; index_buffer = o.index_buffer; index_data = o.index_data; base_vertex = o.base_vertex;
+        vs_handle = o.vs_handle; vs = o.vs; ps = o.ps; vsc = o.vsc; psc = o.psc; viewport = o.viewport;
+        rt = o.rt; zs = o.zs; scissor_count = o.scissor_count; scissors = o.scissors; transforms = o.transforms;
+        material = o.material; lights = o.lights; light_enable = o.light_enable;
+        ss_offset_x = o.ss_offset_x; ss_offset_y = o.ss_offset_y; zscale = o.zscale;
+        super_x = o.super_x; super_y = o.super_y;
+        dirty.All();
+    }
+    State() = default;
+    State(const State& o) { CopyFrom(o); }
+    State& operator=(const State& o) { if (this != &o) CopyFrom(o); return *this; }
 
     // Not API state, and kept last: the render thread's recorder sends the plain data before it. A bit per 64 byte
     // block of this State, set by whoever writes the block, so the recorder compares only the blocks written since its
