@@ -1912,6 +1912,9 @@ void BuildPsoKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, T
     if (k.has_ds) {
         k.zen = s.rs[kRsZEnable] != 0;
         if (k.zen) { k.zwrite = SimpleState(s, kMZWriteEnable) != 0; k.zfunc = SimpleState(s, kMZFunc); }
+        // XBE_VK_ZLESS_AS_LEQUAL=1 (experiment): ties pass, to test coplanar z-fighting.
+        static const bool lessAsLequal = [] { const char* v = std::getenv("XBE_VK_ZLESS_AS_LEQUAL"); return v && *v == '1'; }();
+        if (lessAsLequal && k.zen && k.zfunc == 0x201) k.zfunc = 0x203;
         k.sten = s.rs[kRsStencilEnable] != 0;
         if (k.sten) { k.sfunc = SimpleState(s, kMStencilFunc); k.smask = SimpleState(s, kMStencilMask) & 0xFF; k.swmask = SimpleState(s, kMStencilWriteMask) & 0xFF; k.sfail = s.rs[kRsStencilFail]; k.szfail = SimpleState(s, kMStencilZFail); k.spass = SimpleState(s, kMStencilPass); }
         if (a.topology == Topology::Triangles && SimpleState(s, kMSolidOffsetEnable)) {
@@ -2353,6 +2356,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                  current, unsigned(sh.prog), pk.programmable, (unsigned long long)sh.vh, (unsigned long long)sh.ph,
                  s.rs[kRsFogEnable], s.rs[kRsFogTableMode], double(c.fog[0]), double(c.fog[1]), double(c.fog[2]), double(c.fog[3]),
                  double(c.fog_color[0]), double(c.fog_color[1]), double(c.fog_color[2]), double(c.fog_color[3]));
+            LOGI("vk-step-detail: draw %u depth zen %u zfunc %X zwrite %u solidoffset %u depthoffset %g slopescale %g zscale %g -> zbias %d zslope %g topology %u cull %X",
+                 current, s.rs[kRsZEnable], SimpleState(s, kMZFunc), SimpleState(s, kMZWriteEnable), SimpleState(s, kMSolidOffsetEnable),
+                 double(BitsF(SimpleState(s, kMDepthOffset))), double(BitsF(SimpleState(s, kMSlopeScale))), double(s.zscale),
+                 k.zbias, double(k.zslope), unsigned(a.topology), s.rs[kRsCullMode]);
             auto vs = sh.prog ? VertexProgramHlsl(s.vs->program, a.regs, a.decode) : FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk);
             auto ps = PixelHlsl(pk);
             for (const auto& [stage, source] : {std::pair{"vs", &vs}, std::pair{"ps", &ps}}) {
