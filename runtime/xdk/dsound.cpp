@@ -6,7 +6,10 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
+#include <cstring>
 #include <map>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "audio/audio.h"
@@ -339,7 +342,7 @@ static void DumpVoices(uint32_t frames) {
         }
         buf.resize(frames, 0.0f);
         std::fwrite(buf.data(), 4, frames, f);
-        std::fflush(f);
+        if ((g_vdump_total + frames) % audio::kRate < frames) std::fflush(f);
         std::fill(buf.begin(), buf.end(), 0.0f);
     }
     for (auto& [obj, f] : files) if (!g_vdump.count(obj)) { std::vector<float> z(frames, 0.0f); std::fwrite(z.data(), 4, frames, f); }
@@ -462,10 +465,104 @@ void Run(X86Context& ctx, const std::vector<Done>& done) {
     for (const Done& d : done) CallGuest(ctx, d.callback, {d.context, d.packet_context, d.status});
 }
 
+// The voices are read at the console's pace, not the host device's. A device pulls in periods (10 ms
+// chunks, several at once: a 2048-frame PipeWire period is 43 ms), and mixing straight from that pull
+// read the title's buffers a whole period ahead of real time. NCAA Football 2004 plays its 5.1 output
+// through 2400-frame (50 ms) PCM rings that it refills by the play cursor, so the mixer overtook the
+// refill and played the previous lap of the ring for ~220 frames every ~160 ms (clicks). Here a mixer
+// thread renders 1 ms at a time by the wall clock into a FIFO, and the device drains the FIFO behind
+// it. That lag starts at 20 ms and grows by any shortfall a pull finds, so it settles just above the
+// device's period. The mixer's pace follows the device's clock (see Mix).
+namespace paced {
+constexpr uint32_t kCap = 1u << 15;  // frames (683 ms)
+std::mutex g_fifo_lock;
+std::vector<float> g_fifo(kCap * 2);
+uint64_t g_head = 0, g_tail = 0;  // frames written, frames read
+uint32_t g_lead = audio::kRate / 50;  // frames the device lags the mixer by
+bool g_priming = true;
+uint32_t g_pull = 0;  // the device's largest burst of pulls
+
+// the device side: it lags the mixer by the lead, and an underrun grows the lead and waits for it again
+void Pull(float* out, uint32_t frames) {
+    std::lock_guard<std::mutex> lock(g_fifo_lock);
+    const uint64_t have = g_head - g_tail;
+    {
+        // a device pull is often several callbacks back to back: size the burst, not the call
+        static std::chrono::steady_clock::time_point prev;
+        static uint32_t burst = 0;
+        const auto now = std::chrono::steady_clock::now();
+        burst = now - prev < std::chrono::milliseconds(2) ? burst + frames : frames;
+        prev = now;
+        g_pull = std::max(g_pull, burst);
+    }
+    if (g_priming && have >= uint64_t(g_lead) + frames) g_priming = false;
+    if (!g_priming && have < frames) {
+        const uint32_t grown = std::min<uint32_t>(g_lead + uint32_t(frames - have) + audio::kRate / 200, kCap / 2);
+        LOGI("dsound: output underrun, lead %u -> %u frames (device pulled %u, %llu ready)", g_lead, grown, frames,
+             (unsigned long long)have);
+        g_lead = grown;
+        g_priming = true;
+    }
+    if (g_priming) {
+        std::memset(out, 0, frames * 2 * sizeof(float));
+        return;
+    }
+    for (uint32_t i = 0; i < frames; i++) {
+        const float* f = &g_fifo[((g_tail + i) % kCap) * 2];
+        out[i * 2] = f[0];
+        out[i * 2 + 1] = f[1];
+    }
+    g_tail += frames;
+    // far behind (the mixer ran while nothing pulled): catch up to the lead
+    if (g_head - g_tail > uint64_t(g_lead) + g_pull + audio::kRate / 10) g_tail = g_head - g_lead - g_pull;
+}
+
+// The console side: the voices are read 1 ms at a time on the wall clock, never in bursts. The
+// device's clock is not the host's (SDL's dummy device drains ~1.2% fast), so the pace leans up to 2.5%
+// towards keeping the FIFO at the lead plus one device pull, the way an APU's clock would be the
+// output's.
+[[noreturn]] void Mix() {
+    using namespace std::chrono;
+    constexpr uint32_t kStep = audio::kRate / 1000;
+    float buf[kStep * 2];
+    auto last = steady_clock::now();
+    double due = 0;   // frames owed by the clock
+    double level_avg = 0;
+    for (;;) {
+        const auto now = steady_clock::now();
+        const double dt = duration<double>(now - last).count();
+        last = now;
+        double target, level;
+        {
+            std::lock_guard<std::mutex> lock(g_fifo_lock);
+            level = double(g_head - g_tail);
+            target = double(g_lead) + double(g_pull);
+        }
+        level_avg += (level - level_avg) * std::min(1.0, dt / 0.5);  // ~0.5 s average
+        const double adj = std::clamp((target - level_avg) / double(audio::kRate), -0.025, 0.025);
+        due += std::min(dt, 1.0) * audio::kRate * (1.0 + adj);  // a long stall: skip, not race
+        while (due >= kStep) {
+            Render(buf, kStep);
+            due -= kStep;
+            std::lock_guard<std::mutex> lock(g_fifo_lock);
+            if (g_head - g_tail + kStep > kCap) g_tail = g_head + kStep - kCap;  // nobody pulling: drop the oldest
+            for (uint32_t i = 0; i < kStep; i++) {
+                float* f = &g_fifo[((g_head + i) % kCap) * 2];
+                f[0] = buf[i * 2];
+                f[1] = buf[i * 2 + 1];
+            }
+            g_head += kStep;
+        }
+        std::this_thread::sleep_for(microseconds(500));
+    }
+}
+}  // namespace paced
+
 void Start() {
     if (g_started) return;
     g_started = true;
-    audio::StartOutput(Render);
+    audio::StartOutput(paced::Pull);
+    std::thread(paced::Mix).detach();
     // for a title that never calls DirectSoundDoWork: its callbacks come from here instead
     StartHostThread("dsound", [](X86Context& ctx) {
         constexpr int64_t kPumpMs = 250;
