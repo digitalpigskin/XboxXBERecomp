@@ -2325,6 +2325,36 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                  unsigned(d.linear), unsigned(stages.rt[i]), rawSize, (unsigned long long)rawHash);
         }
     }
+    // XBE_VK_DUMP_POS_COUNTS=3526,190: once per listed index count, write each vertex's input
+    // position and vertex-program output to pos_count_<n>.txt in the capture directory.
+    if (static const char* posCounts = std::getenv("XBE_VK_DUMP_POS_COUNTS"); posCounts && *posCounts && sh.prog && s.vs &&
+        !diag::CaptureDir().empty()) {
+        static std::unordered_set<uint32_t> done;
+        bool want = false;
+        for (const char* p = posCounts; *p;) {
+            char* end = nullptr; unsigned long v = std::strtoul(p, &end, 10);
+            if (end == p) break;
+            if (v == a.index_count) want = true;
+            if (*end != ',') break;
+            p = end + 1;
+        }
+        if (want && done.insert(a.index_count).second) {
+            char pname[64]; std::snprintf(pname, sizeof(pname), "pos_count_%u.txt", a.index_count);
+            std::error_code ec; std::filesystem::create_directories(app::ExeDir() / diag::CaptureDir(), ec);
+            if (FILE* pf = std::fopen((app::ExeDir() / diag::CaptureDir() / pname).string().c_str(), "w")) {
+                for (uint32_t vtx = 0; vtx < a.vertex_count; vtx++) {
+                    float in[16][4] = {}, out[16][4] = {};
+                    for (int r = 0; r < 16; r++) if ((a.regs >> r) & 1) ReadVertexRegister(a, r, vtx, in[r]);
+                    std::vector<int> rd;
+                    EvalVertexProgram(s.vs->program, a.regs, in, s.vsc, out, rd);
+                    std::fprintf(pf, "%u %.6f %.6f %.6f  %.4f %.4f %.4f %.6f\n", vtx, double(in[0][0]), double(in[0][1]), double(in[0][2]),
+                                 double(out[0][0]), double(out[0][1]), double(out[0][2]), double(out[0][3]));
+                }
+                std::fclose(pf);
+                LOGI("pos-dump: count %u, %u vertices, present %llu", a.index_count, a.vertex_count, (unsigned long long)presents_);
+            }
+        }
+    }
     // Optional deeper diagnostics for individual zero-based draw prefixes. The
     // ordinary step log only samples four vertices and omits shader source.
     if (const char* details = std::getenv("XBE_VK_STEP_DETAIL_DRAWS"); stepFrame && stepIndex_ && details && *details) {
@@ -2360,6 +2390,20 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                  current, s.rs[kRsZEnable], SimpleState(s, kMZFunc), SimpleState(s, kMZWriteEnable), SimpleState(s, kMSolidOffsetEnable),
                  double(BitsF(SimpleState(s, kMDepthOffset))), double(BitsF(SimpleState(s, kMSlopeScale))), double(s.zscale),
                  k.zbias, double(k.zslope), unsigned(a.topology), s.rs[kRsCullMode]);
+            if (sh.prog && s.vs) {  // input position and vertex-program output position per vertex
+                char pname[80]; std::snprintf(pname, sizeof(pname), "step_draw_%05u_pos.txt", current);
+                if (FILE* pf = std::fopen((std::filesystem::path(diag::CaptureDir()) / pname).string().c_str(), "w")) {
+                    for (uint32_t vtx = 0; vtx < a.vertex_count; vtx++) {
+                        float in[16][4] = {}, out[16][4] = {};
+                        for (int r = 0; r < 16; r++) if ((a.regs >> r) & 1) ReadVertexRegister(a, r, vtx, in[r]);
+                        std::vector<int> rd;
+                        EvalVertexProgram(s.vs->program, a.regs, in, s.vsc, out, rd);
+                        std::fprintf(pf, "%u %.6f %.6f %.6f  %.4f %.4f %.4f %.6f\n", vtx, double(in[0][0]), double(in[0][1]), double(in[0][2]),
+                                     double(out[0][0]), double(out[0][1]), double(out[0][2]), double(out[0][3]));
+                    }
+                    std::fclose(pf);
+                }
+            }
             auto vs = sh.prog ? VertexProgramHlsl(s.vs->program, a.regs, a.decode) : FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk);
             auto ps = PixelHlsl(pk);
             for (const auto& [stage, source] : {std::pair{"vs", &vs}, std::pair{"ps", &ps}}) {
