@@ -72,6 +72,14 @@ HLE_STDCALL(XInputOpen, 4) {
         LOGI("xapi: XInputOpen rejected type=0x%X (want 0x%X) port=%u", type, kGamepadType, port);
         return 0;
     }
+    // A console fails XInputOpen on an empty port (NULL, ERROR_DEVICE_NOT_CONNECTED); a title that
+    // opens all four ports counts the handles it got as the controllers present (NCAA Football
+    // 2004's Select Controller drew three phantom pads). It opens the port again when
+    // XGetDeviceChanges reports an insertion.
+    if (!input::Poll(int(port)).connected) {
+        LOGI("xapi: XInputOpen port=%u: no controller", port);
+        return 0;
+    }
     uint32_t h = mem::AllocSystem(16);
     std::lock_guard<std::mutex> lock(g_ports_lock);
     g_handles[h] = {port, 0, {}};
@@ -161,9 +169,9 @@ HLE_STDCALL(XInputGetState, 2) {
     }
     if (!p.connected) {
         LOG_FIRST(4, "xapi: XInputGetState port=%u not connected", port);
-        // A console fails XInputOpen on an empty port, so titles never poll one; here every port
-        // opens. Some titles copy the state without checking the result (NCAA Football 2004's
-        // pad poll does), so give them a neutral pad instead of their stack's leftovers.
+        // A handle can outlive its controller's removal. Some titles copy the state without checking
+        // the result (NCAA Football 2004's pad poll does), so give them a neutral pad instead of
+        // their stack's leftovers.
         if (a[1]) std::memset(HostPtr(a[1]), 0, 22);
         return 1167;  // ERROR_DEVICE_NOT_CONNECTED
     }
