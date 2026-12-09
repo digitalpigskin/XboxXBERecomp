@@ -26,7 +26,11 @@ namespace d3d {
 inline void RecBegin(uint32_t base) {
     std::lock_guard<std::recursive_mutex> lock(d3d::Lock());
     hle::rec::Base() = base;
-    if (base) hle::rec::Lists()[base].clear();
+    if (base) {
+        hle::rec::Lists()[base].clear();
+        for (uint32_t copy : hle::rec::Owned()[base]) ::mem::FreeSystem(copy);
+        hle::rec::Owned()[base].clear();
+    }
 }
 inline void RecEnd(uint32_t base) {
     std::lock_guard<std::recursive_mutex> lock(d3d::Lock());

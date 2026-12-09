@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <string_view>
 #include <type_traits>
@@ -177,6 +178,42 @@ inline void SetupArgs(X86Context& ctx, const Map& m, const uint32_t* vals, int n
 // argument map of an argument type, for rebuilding the call at replay time
 template <class A> struct AbiMap { static constexpr Map map = Map{}; };
 template <class S> struct AbiMap<Args<S>> { static constexpr Map map = S::map; };
+
+// Guest copies made by Snapshot, per recorded buffer base; freed when that base re-records.
+inline std::unordered_map<uint32_t, std::vector<uint32_t>>& Owned() {
+    static std::unordered_map<uint32_t, std::vector<uint32_t>> v;
+    return v;
+}
+// The hardware copies a state call's data into the push buffer when it is recorded, so a
+// replay sees the values from record time. Calls that pass that data by pointer (matrices,
+// constants, viewport, material, rects, user vertex data) would otherwise be re-read at
+// replay time from buffers the title has since reused. Copy the pointed-to bytes into a
+// private guest allocation and capture that address instead. Resource handles (textures,
+// vertex/index buffers, surfaces, shaders) stay by reference, as on the hardware.
+// `vals` holds the logical arguments in the HLE body's a[] order.
+inline void Snapshot(std::string_view name, uint32_t* vals, int n) {
+    if (name.size() > 4 && name.compare(0, 4, "hle_") == 0) name.remove_prefix(4);
+    int arg = -1;
+    uint64_t size = 0;
+    auto v = [&](int i) -> uint64_t { return i < n ? vals[i] : 0; };
+    if (name == "D3DDevice_SetTransform") { arg = 1; size = 64; }
+    else if (name == "D3DDevice_SetMaterial") { arg = 0; size = 17 * 4; }
+    else if (name == "D3DDevice_SetViewport") { arg = 0; size = 6 * 4; }
+    else if (name == "D3DDevice_SetVertexShaderConstant1Fast" ||
+             name == "D3DDevice_SetVertexShaderConstant1") { arg = 1; size = 16; }
+    else if (name == "D3DDevice_SetVertexShaderConstant4") { arg = 1; size = 64; }
+    else if (name == "D3DDevice_SetVertexShaderConstantNotInlineFast") { arg = 1; size = v(2) * 4; }
+    else if (name == "D3DDevice_SetPixelShaderConstant") { arg = 1; size = v(2) * 16; }
+    else if (name == "D3DDevice_SetScissors") { arg = 2; size = v(0) * 16; }
+    else if (name == "D3DDevice_Clear") { arg = 1; size = v(0) * 16; }
+    else if (name == "D3DDevice_DrawVerticesUP") { arg = 2; size = v(1) * v(3); }
+    if (arg < 0 || arg >= n || vals[arg] == 0 || size == 0 || size > (1u << 20)) return;
+    const uint32_t copy = ::mem::AllocSystem(uint32_t(size));
+    if (!copy) return;
+    std::memcpy(::kernel::HostPtr(copy), ::kernel::HostPtr(vals[arg]), size_t(size));
+    Owned()[Base()].push_back(copy);
+    vals[arg] = copy;
+}
 }  // namespace rec
 }  // namespace hle
 
@@ -197,6 +234,7 @@ template <class S> struct AbiMap<Args<S>> { static constexpr Map map = S::map; }
             uint32_t vals[::hle::kMaxArgs] = {};                                     \
             const int n = (nargs) < ::hle::kMaxArgs ? (nargs) : ::hle::kMaxArgs;     \
             for (int i = 0; i < n; ++i) vals[i] = args[i];                           \
+            ::hle::rec::Snapshot(#fn, vals, n);                                      \
             ::hle::rec::Capture(                                                    \
                 [vals, n](X86Context& c) -> uint32_t {                               \
                     ::hle::rec::SetupArgs(c, ::hle::rec::AbiMap<A>::map, vals, n);   \
