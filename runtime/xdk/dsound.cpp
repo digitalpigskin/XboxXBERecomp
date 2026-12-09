@@ -252,11 +252,18 @@ void Levels(Voice& v, float g[2][2]) {
         for (uint32_t s = c; c < v.channels && s < per && s < n; s += step) {
             uint32_t b = bin[s];
             if (speakers && (b == 3 || b > 9)) continue;  // sub and effect sends
-            float x = Db(v.bin_mb[b]) * v.volume * v.headroom * Db(-600 * g_bin_headroom[b]) *
-                      (b == 2 ? 0.707f : 1.0f);
-            // even bins are left, odd right, 2 is the centre
-            if (!speakers || b == 2 || !(b & 1)) g[c][0] = std::max(g[c][0], x);
-            if (!speakers || b == 2 || (b & 1)) g[c][1] = std::max(g[c][1], x);
+            float x = Db(v.bin_mb[b]) * v.volume * v.headroom * Db(-600 * g_bin_headroom[b]);
+            if (!speakers) {
+                g[c][0] = std::max(g[c][0], x);
+                g[c][1] = std::max(g[c][1], x);
+                continue;
+            }
+            // The stereo fold of the speaker bins, measured against xbased (which runs the APU and the
+            // title's DSP program) on NCAA Football 2004: L = FL + 0.707 C + 0.707 BL, R likewise. The
+            // bins a voice reaches add up. Even bins are left, odd right, 2 is the centre.
+            if (b == 2 || b == 4 || b == 5) x *= 0.707f;
+            if (b == 2 || !(b & 1)) g[c][0] += x;
+            if (b == 2 || (b & 1)) g[c][1] += x;
         }
     }
     if (!v.is3d || v.mode == 2) return;
