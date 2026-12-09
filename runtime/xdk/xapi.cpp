@@ -161,6 +161,10 @@ HLE_STDCALL(XInputGetState, 2) {
     }
     if (!p.connected) {
         LOG_FIRST(4, "xapi: XInputGetState port=%u not connected", port);
+        // A console fails XInputOpen on an empty port, so titles never poll one; here every port
+        // opens. Some titles copy the state without checking the result (NCAA Football 2004's
+        // pad poll does), so give them a neutral pad instead of their stack's leftovers.
+        if (a[1]) std::memset(HostPtr(a[1]), 0, 22);
         return 1167;  // ERROR_DEVICE_NOT_CONNECTED
     }
     std::lock_guard<std::mutex> lock(g_ports_lock);
