@@ -430,7 +430,7 @@ private:
     void PeriodicCapture(Target* front);
     void SavePipelineCache();
     void CapSaveColor(Target& t, const char* name);
-    bool CapSaveColorAs(Target& t, const std::filesystem::path& file);
+    bool CapSaveColorAs(Target& t, const std::filesystem::path& file, bool opaque = false);
     void CapStep(const Surface& rt);
     void Destroy();
 
@@ -3270,11 +3270,14 @@ void VulkanBackend::PeriodicCapture(Target* front) {
     std::filesystem::path dir = std::filesystem::weakly_canonical(app::ExeDir() / diag::CaptureDir(), ec);
     std::filesystem::create_directories(dir, ec);
     char name[64]; std::snprintf(name, sizeof(name), "front_%05llu.bmp", (unsigned long long)presents_);
-    CapSaveColorAs(*front, dir / name);
+    // A display ignores the front buffer's alpha; image viewers do not, and a
+    // partly transparent capture looks washed out over a light background.
+    CapSaveColorAs(*front, dir / name, true);
     {   // the host-resolution target as well: the guest dump above shrinks the
         // (possibly widened) target to guest size and hides the widening geometry
         std::vector<uint8_t> px;
         if (ReadBackImage(front->res, front->w, front->h, px)) {
+            for (size_t i = 3; i < px.size(); i += 4) px[i] = 0xFF;
             char hname[64]; std::snprintf(hname, sizeof(hname), "front_%05llu_host.bmp", (unsigned long long)presents_);
             FILE* f = std::fopen((dir / hname).string().c_str(), "wb");
             if (f) {
@@ -3469,7 +3472,7 @@ void VulkanBackend::ApplySettings() {
         targets_.clear(); scale_ = want; widen_ = wide; hostAspect_ = aspect; boundRt_ = boundDs_ = nullptr;
     }
 }
-bool VulkanBackend::CapSaveColorAs(Target& t, const std::filesystem::path& file) {
+bool VulkanBackend::CapSaveColorAs(Target& t, const std::filesystem::path& file, bool opaque) {
     ImageRes src = PrepareCopySource(t, nullptr); if (!src.Valid()) return false;
     // PrepareCopySource returns the target by value at native scale. Transition
     // the owned image in that case, so the next draw sees its actual layout.
@@ -3477,6 +3480,7 @@ bool VulkanBackend::CapSaveColorAs(Target& t, const std::filesystem::path& file)
     std::vector<uint8_t> px; bool ok = ReadBackImage(readSrc, t.gw, t.gh, px);
     if (src.image != t.res.image) DeferDestroyImage(src);
     if (!ok) return false;
+    if (opaque) for (size_t i = 3; i < px.size(); i += 4) px[i] = 0xFF;
     FILE* f = std::fopen(file.string().c_str(), "wb"); if (!f) return false;
     uint8_t hd[54] = {'B', 'M'}; auto put = [&](int o, uint32_t v) { std::memcpy(hd + o, &v, 4); };
     put(2, 54 + uint32_t(px.size())); put(10, 54); put(14, 40); put(18, t.gw); put(22, uint32_t(-int32_t(t.gh))); hd[26] = 1; hd[28] = 32; put(34, uint32_t(px.size()));
