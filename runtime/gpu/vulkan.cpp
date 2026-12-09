@@ -2247,7 +2247,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                     auto dir = std::filesystem::weakly_canonical(app::ExeDir() / diag::CaptureDir(), ec);
                     std::filesystem::create_directories(dir, ec);
                     char name[64];
-                    std::snprintf(name, sizeof(name), "before_draw_%05u.bmp", current);
+                    std::snprintf(name, sizeof(name), "before_p%05llu_draw_%05u.bmp", (unsigned long long)presents_, current);
                     if (CapSaveColorAs(*target, dir / name))
                         LOGI("vk-step: present %llu before draw %u rt %08X prim %u count %u: %s",
                              (unsigned long long)presents_, current, s.rt.data, prim, count, (dir / name).string().c_str());
