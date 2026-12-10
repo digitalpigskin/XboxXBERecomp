@@ -120,6 +120,44 @@ void DumpThreads() {
 // A guest address is printed as its offset into the 4 GB guest reservation.
 // Requires SA_SIGINFO, so it is installed with sigaction below rather than
 // std::signal.
+// Stop signals. SDL turns SIGTERM/SIGINT into SDL_EVENT_QUIT, which the window loop handles.
+// Once, in a 100-minute headless run, that took 12 s. This handler chains to SDL's and notes the
+// time. A watchdog exits the process if the quit has not been handled 3 s later, logging how long
+// ago the window loop last turned over (stale: the loop was blocked; fresh: no quit event came).
+struct sigaction g_prev_stop[2];
+std::atomic<int64_t> g_stop_at{0};
+std::atomic<int> g_stop_sig{0};
+std::atomic<int64_t> g_loop_at{0};
+int64_t MonoNs() {
+    timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);  // async-signal-safe
+    return int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+}
+void StopHandler(int sig) {
+    int64_t zero = 0;
+    if (g_stop_at.compare_exchange_strong(zero, MonoNs())) g_stop_sig.store(sig);
+    const struct sigaction& prev = g_prev_stop[sig == SIGINT ? 1 : 0];
+    if (prev.sa_handler != SIG_DFL && prev.sa_handler != SIG_IGN) prev.sa_handler(sig);
+    else if (prev.sa_handler == SIG_DFL) _exit(128 + sig);
+}
+void InstallStopWatchdog() {
+    struct sigaction sa{};
+    sa.sa_handler = &StopHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGTERM, &sa, &g_prev_stop[0]);
+    sigaction(SIGINT, &sa, &g_prev_stop[1]);
+    std::thread([] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            const int64_t at = g_stop_at.load();
+            if (!at || MonoNs() - at < 3000000000) continue;
+            LOGE("quit: signal %d not handled after 3 s (window loop last turned over %.1f s ago); exiting",
+                 g_stop_sig.load(), double(MonoNs() - g_loop_at.load()) / 1e9);
+            kernel::Shutdown(0);
+        }
+    }).detach();
+}
+
 void CrashHandler(int sig, siginfo_t* info, void* uc) {
     const void* at = info ? info->si_addr : nullptr;
     const uint8_t* base = mem::Base();
@@ -440,6 +478,7 @@ int main(int argc, char** argv) {
         LOGE("sdl: video failed to start: %s", SDL_GetError());
         return 1;
     }
+    app::InstallStopWatchdog();  // after SDL_Init, so it chains to SDL's quit handler
     app::g_apply_event = SDL_RegisterEvents(2);
     app::g_open_event = app::g_apply_event + 1;
 
@@ -521,6 +560,7 @@ int main(int argc, char** argv) {
 
     bool quit = false;
     while (!quit) {
+        app::g_loop_at.store(app::MonoNs(), std::memory_order_relaxed);
         SDL_Event e;
         if (SDL_WaitEventTimeout(&e, 16)) {
             if (app::HandleEvent(e)) quit = true;
