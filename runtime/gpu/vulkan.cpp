@@ -2505,13 +2505,15 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // that texture is the field surface wherever it is submitted. The stadium
     // board texture (1611e4ec...) shares the format and dimensions but not the
     // hash. Its stage-0 palette and first colours are logged with the draw.
+    // Off by default: XBE_TRACE_FIELD_MESH=1 logs the field-family draws and the ground material.
+    static const bool traceField = std::getenv("XBE_TRACE_FIELD_MESH") != nullptr;
+    static const bool traceFieldTex = std::getenv("XBE_TRACE_FIELD_TEX") != nullptr;
     bool fieldTex = false;
-    if (stages.hasDesc[0] && stages.desc[0].format == 0x0B &&
+    if ((traceField || traceFieldTex) && stages.hasDesc[0] && stages.desc[0].format == 0x0B &&
         stages.desc[0].width == 64 && stages.desc[0].height == 64) {
         const uint64_t th = gpu::Hash(kernel::HostPtr(stages.desc[0].data), 4096);
         fieldTex = th == 0xb14d7b5ac7c9e777ull;
-        static const bool inv = std::getenv("XBE_TRACE_FIELD_TEX") != nullptr;
-        if (inv) {
+        if (traceFieldTex) {
             static std::vector<uint32_t> seen;
             bool first = std::find(seen.begin(), seen.end(), stages.desc[0].data) == seen.end();
             if (first) {
@@ -2527,7 +2529,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // index counts of the field/board family (the proof's field was 1464 verts
     // / 2196 indices; the far field is 1808 verts / 2712 indices; boards
     // 716/1074 and 828/1242):
-    if (fieldTex || a.index_count == 2196 || a.index_count == 2712 || a.index_count == 1242 ||
+    if (traceField) if (fieldTex || a.index_count == 2196 || a.index_count == 2712 || a.index_count == 1242 ||
         a.index_count == 1074 || a.index_count == 3526 || a.index_count == 2158 ||
         a.index_count == 1222 || a.index_count == 934 || a.index_count == 192 ||
         (stages.hasDesc[0] && stages.desc[0].data == 0x8A30E300u) ||
@@ -2744,7 +2746,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // 192-index plane whose white noise texture is modulated by the fixed-
     // function material/lighting; log those colours on change to see whether
     // the white field comes from the material/light or the texture.
-    if (a.index_count == 192) {
+    if (traceField && a.index_count == 192) {
         auto fl = [](uint32_t u) { float v; std::memcpy(&v, &u, 4); return v; };
         const uint32_t tex = stages.hasDesc[0] ? stages.desc[0].data : 0;
         const uint32_t key = tex ^ (uint32_t)std::lround(s.material[0] * 255) ^ ((uint32_t)s.light_enable << 24);
