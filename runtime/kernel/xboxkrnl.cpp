@@ -1299,7 +1299,7 @@ KERNEL_EXPORT(24, ExQueryNonVolatileSetting, 5) {
     switch (index) {
         case 7: v = 1; break;                      // XC_LANGUAGE english
         case 8: v = VideoFlags(); break;          // XC_VIDEO_FLAGS
-        case 9: v = 0x00010001; break;             // XC_AUDIO_FLAGS stereo
+        case 9: v = 0; break;                      // XC_AUDIO_FLAGS: stereo, no AC3/DTS (low word 1 is mono)
         case 0x103: v = 0x00400100; break;         // XC_FACTORY_AV_REGION NTSC-M
         case 0x104: v = 1; break;                  // XC_FACTORY_GAME_REGION north america
         case 0x12: v = 1; break;                   // XC_DVD_REGION
