@@ -362,6 +362,10 @@ bool HandleEvent(const SDL_Event& e) {  // window thread; true: quit
         SDL_SignalSemaphore(req->done);
         return false;
     }
+    if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) {
+        input::OnDeviceEvent(e.type, e.gdevice.which);
+        return false;
+    }
     if (e.type == SDL_EVENT_QUIT) return true;
     if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && g_window && e.window.windowID == SDL_GetWindowID(g_window)) return true;
     // Pixel size / display scale changes refresh the cached drawable size; the
@@ -631,7 +635,7 @@ int main(int argc, char** argv) {
     // ImGui_ImplVulkan_Init waits for the backend's device: TryInitImGuiVulkan
     // in the loop below, once gpu::GetVulkanHandles() is valid.
 
-    input::Init();
+    input::Init(/*host_pumps_events=*/true);  // the loop below alone drains SDL's queue
     if (app::kGame.window) app::kGame.window(app::g_window);
     std::string hdd = app::Instance() > 1 ? "hdd" + std::to_string(app::Instance()) : "hdd";
     if (app::Instance() && app::g_window) SDL_SetWindowTitle(app::g_window, (app::Narrow(app::kGame.title) + " [" + std::to_string(app::Instance()) + "]").c_str());

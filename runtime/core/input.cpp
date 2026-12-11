@@ -17,6 +17,7 @@ namespace {
 // a controller takes the lowest free port when it is plugged in and keeps it until it is unplugged
 std::mutex g_lock;
 bool g_sdl = false;
+bool g_host_pumps = false;
 SDL_Gamepad* g_pads[4] = {};
 
 void AddPad(SDL_JoystickID id) {
@@ -44,6 +45,13 @@ void UpdatePads() {
     uint64_t now = SDL_GetTicks();
     if (!g_sdl || now == last) return;
     last = now;
+    if (g_host_pumps) {
+        // SDL_PumpEvents is for the main thread, and draining the queue here would take the
+        // window's events (quit, close, focus, keys) from the window loop. SDL_UpdateGamepads
+        // may run on any thread and refreshes pad state without touching the queue.
+        SDL_UpdateGamepads();
+        return;
+    }
     SDL_PumpEvents();
     SDL_Event e;
     while (SDL_PeepEvents(&e, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) == 1) {
@@ -54,7 +62,7 @@ void UpdatePads() {
 
 }  // namespace
 
-void Init() {
+void Init(bool host_pumps_events) {
     // WGI reads the triggers apart and HIDAPI takes PlayStation and Switch pads. Reads come from the guest's threads,
     // so SDL's own thread takes the device notices.
     SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");
@@ -71,11 +79,19 @@ void Init() {
     LOGI("input: SDL %d.%d.%d", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v));
     std::lock_guard lock(g_lock);
     g_sdl = true;
+    g_host_pumps = host_pumps_events;
     int count = 0;
     if (SDL_JoystickID* ids = SDL_GetGamepads(&count)) {
         for (int i = 0; i < count; i++) AddPad(ids[i]);
         SDL_free(ids);
     }
+}
+
+void OnDeviceEvent(uint32_t type, uint32_t which) {
+    std::lock_guard lock(g_lock);
+    if (!g_sdl) return;
+    if (type == SDL_EVENT_GAMEPAD_ADDED) AddPad(SDL_JoystickID(which));
+    else if (type == SDL_EVENT_GAMEPAD_REMOVED) RemovePad(SDL_JoystickID(which));
 }
 
 Pad Poll(int port) {
