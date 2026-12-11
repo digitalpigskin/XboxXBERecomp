@@ -2829,7 +2829,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     static const char* traceCount = xbe::Getenv("XBE_VK_TRACE_DRAW_COUNT");
     static uint32_t traceCountHits = 0;
     // XBE_VK_TRACE_DRAW_COUNT accepts a comma-separated list of index counts
-    static bool traceCountHit = false;
+    // Per draw: a match before XBE_VK_TRACE_MIN_PRESENT must not carry over to a later draw.
+    bool traceCountHit = false;
     if (traceCount && *traceCount) {
         const char* p = traceCount;
         while (*p) {
@@ -2842,7 +2843,6 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     if (traceCountHit && traceCountHits < 200000 &&
         presents_ >= (minVertsPresent ? std::strtoull(minVertsPresent, nullptr, 0) : 0)) {
-        traceCountHit = false;
         ++traceCountHits;
         LOGI("vk-draw: TRACECOUNT hit %u present %llu prim %u count %u verts %u idx %u src=%s",
              traceCountHits, (unsigned long long)presents_, prim, count,
