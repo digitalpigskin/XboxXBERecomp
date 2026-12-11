@@ -32,6 +32,9 @@ struct VOut {
     float4 tc2 : TEXCOORD2;
     float4 tc3 : TEXCOORD3;
     float fogamt : TEXCOORD4;
+#ifdef XBE_VS_POINTSIZE
+    [[vk::builtin("PointSize")]] float psize : PSIZE;  // Vulkan vertex stage only: point lists must write it
+#endif
 };
 cbuffer VC : register(b0) { float4 c[192]; };
 cbuffer DC : register(b1) {
@@ -242,6 +245,9 @@ const char* kVsEpilogue = R"(
     o.tc2 = oT2;
     o.tc3 = oT3;
     o.fogamt = fogfactor(oFog.x);
+#ifdef XBE_VS_POINTSIZE
+    o.psize = 1;
+#endif
     return o;
 }
 )";
@@ -797,6 +803,9 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     o.tc2 = oT2;
     o.tc3 = oT3;
     o.fogamt = fogfactor(abs(cp.z));
+#ifdef XBE_VS_POINTSIZE
+    o.psize = 1;
+#endif
     return o;
 }
 )";

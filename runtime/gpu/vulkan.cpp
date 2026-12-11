@@ -1263,7 +1263,10 @@ bool VulkanBackend::BindTargets(const State& s) {
     boundRt_ = rt; boundDs_ = ds; return true;
 }
 // ---- shaders / pipelines ----
-VkShaderModule VulkanBackend::CompileModule(const std::string& src, const char* entry, bool fragment, uint64_t& hash) {
+VkShaderModule VulkanBackend::CompileModule(const std::string& hlsl, const char* entry, bool fragment, uint64_t& hash) {
+    // A vertex shader drawn as a point list must write PointSize (VUID-VkGraphicsPipelineCreateInfo-topology-08773).
+    // 1 pixel, as on the D3D12 path; shaders.cpp adds the output under this define, so pixel shaders are unchanged.
+    const std::string src = fragment ? hlsl : "#define XBE_VS_POINTSIZE 1\n" + hlsl;
     uint64_t seed = Hash(entry, std::strlen(entry), fragment ? 0x7073ull : 0x7673ull);
     hash = Hash(src.data(), src.size(), seed);
     auto it = modules_.find(hash); if (it != modules_.end()) return it->second;
@@ -3012,7 +3015,7 @@ void VulkanBackend::UploadTarget(Target& t, const Surface& s) {
     DeferDestroyImage(tex);
     t.epoch = DirtyEpoch(t.data); t.sig = MemSig(t.data, t.bytes);
 }
-void VulkanBackend::PrepareBlitSource(ImageRes& src, bool gamma) {
+void VulkanBackend::PrepareBlitSource(ImageRes& src, bool /*gamma: lut_ is made readable either way*/) {
     // Layout transitions are image barriers: they MUST be recorded outside any render
     // pass. BlitToImage is called from inside the destination pass (its caller has
     // already begun it), so the source transition happens here, before that pass
@@ -3023,7 +3026,9 @@ void VulkanBackend::PrepareBlitSource(ImageRes& src, bool gamma) {
     // is made here, where submitting a full segment is still possible.
     EnsureSetRoom();
     Transition(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    if (gamma) Transition(lut_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    // BlitToImage binds lut_ whether or not gamma is on, and a blit can come before the first present uploads
+    // the ramp: a bound image must be in the layout its descriptor names (VUID-vkCmdDraw-None-09600)
+    Transition(lut_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 void VulkanBackend::BlitToImage(VkFormat rtvFormat, uint32_t w, uint32_t h, ImageRes& src, const float uv[4], bool gamma, bool alpha, uint32_t taps, float mul, bool over, const std::array<float, 4>* viewportRect, bool swap) {
     // Caller has begun the destination render pass and called PrepareBlitSource.
@@ -3466,6 +3471,9 @@ void VulkanBackend::Present(const Surface& front) {
     if (t) PrepareBlitSource(t->res, gamma_);
     EnsureRecording();
     VkFramebuffer fb = haveSwap ? swapFbs_[imageIndex] : offscreenFb_;
+    // headless: swapPass_ is a RenderPassFor pass, which expects the image in COLOR_ATTACHMENT_OPTIMAL; offscreen_
+    // starts UNDEFINED (the first present's VUID-vkCmdDraw-None-09600). A no-op after the first present.
+    if (!haveSwap) Transition(offscreen_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     bi.renderPass = swapPass_; bi.framebuffer = fb; bi.renderArea = {{0, 0}, {bbW_, bbH_}};
     VkClearValue clear{}; clear.color.float32[3] = 1; bi.clearValueCount = 1; bi.pClearValues = &clear;
