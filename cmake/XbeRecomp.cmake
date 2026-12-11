@@ -82,7 +82,25 @@ target_compile_definitions(xbe_symbols PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(xbe_symbols PRIVATE Zydis tomlplusplus::tomlplusplus)
 endif()
 
+# The host stack: "sdl" is the SDL3 window, the Vulkan renderer and SDL audio (always, off Windows);
+# "win32" is the Win32 window, Direct3D 12 and XAudio2. Windows picks with XBE_WIN_HOST; the sources
+# test XBE_HOST_SDL, defined for the image targets when Windows takes the SDL stack.
 if(WIN32)
+    set(XBE_WIN_HOST "sdl" CACHE STRING "Windows host stack: sdl (SDL3 + Vulkan + SDL audio, as on Linux) or win32 (Win32 + D3D12 + XAudio2)")
+    set_property(CACHE XBE_WIN_HOST PROPERTY STRINGS sdl win32)
+    if(XBE_WIN_HOST STREQUAL "sdl")
+        set(XBE_HOST_SDL TRUE)
+    elseif(XBE_WIN_HOST STREQUAL "win32")
+        set(XBE_HOST_SDL FALSE)
+    else()
+        message(FATAL_ERROR "XBE_WIN_HOST must be sdl or win32, not '${XBE_WIN_HOST}'")
+    endif()
+    message(STATUS "Windows host stack: ${XBE_WIN_HOST}")
+else()
+    set(XBE_HOST_SDL TRUE)
+endif()
+
+if(NOT XBE_HOST_SDL)
 set(XBE_IMGUI_SOURCES
     ${imgui_SOURCE_DIR}/imgui.cpp
     ${imgui_SOURCE_DIR}/imgui_draw.cpp
@@ -101,8 +119,8 @@ set(XBE_IMGUI_SOURCES
 endif()
 
 file(GLOB XBE_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XBE_SDK_DIR}/runtime/*/*.cpp)
-if(WIN32)
-# the Linux app/GPU/audio counterparts stay out of the Windows link entirely
+if(NOT XBE_HOST_SDL)
+# the SDL app/GPU/audio counterparts stay out of the Win32-host link entirely
 list(REMOVE_ITEM XBE_RUNTIME_SOURCES
     ${XBE_SDK_DIR}/runtime/app/main_sdl.cpp
     ${XBE_SDK_DIR}/runtime/app/image_decode.cpp
@@ -123,16 +141,22 @@ list(APPEND XBE_RUNTIME_SOURCES
 if(EXISTS ${XBE_SDK_DIR}/runtime/gpu/spirv.cpp)
     list(APPEND XBE_RUNTIME_SOURCES ${XBE_SDK_DIR}/runtime/gpu/spirv.cpp)
 endif()
+if(WIN32)
+# Windows keeps its Win32 splash (WIC), so the PNG decoder and zlib stay Linux-only
+list(REMOVE_ITEM XBE_RUNTIME_SOURCES ${XBE_SDK_DIR}/runtime/app/image_decode.cpp)
+endif()
 list(REMOVE_DUPLICATES XBE_RUNTIME_SOURCES)
 find_package(Vulkan REQUIRED)
+if(NOT WIN32)
 find_package(ZLIB REQUIRED)  # runtime/app/image_decode.cpp: the splash PNG decoder
+endif()
 # Shader compilers for the Vulkan backend. runtime/gpu/spirv.cpp carries both paths and picks at run
 # time: DXC is dlopen'd (libdxcompiler.so), so it is never linked - it only needs XBE_HAVE_DXC and its
 # headers; glslang is linked and enabled by its own headers being present (__has_include). Both are
 # offered when found. XBE_SHADER_BACKEND makes one of them required instead of optional.
 set(XBE_SHADER_BACKEND "" CACHE STRING "require a Vulkan shader compiler: dxc or glslang (empty: whatever is found)")
 set_property(CACHE XBE_SHADER_BACKEND PROPERTY STRINGS dxc glslang)
-find_path(XBE_DXC_INCLUDE dxc/dxcapi.h HINTS /opt/dxc/include)
+find_path(XBE_DXC_INCLUDE dxc/dxcapi.h HINTS /opt/dxc/include $ENV{VULKAN_SDK}/Include)
 find_library(XBE_GLSLANG glslang)
 find_library(XBE_SPIRV SPIRV)
 find_library(XBE_GLSLANG_RES glslang-default-resource-limits)
@@ -148,6 +172,7 @@ endif()
 if(XBE_GLSLANG AND XBE_SPIRV AND XBE_GLSLANG_RES AND XBE_GLSLANG_INCLUDE)
     list(APPEND XBE_SHADER_LIBS ${XBE_GLSLANG} ${XBE_SPIRV} ${XBE_GLSLANG_RES})
     list(APPEND XBE_SHADER_INCLUDES ${XBE_GLSLANG_INCLUDE})
+    list(APPEND XBE_SHADER_DEFINES XBE_HAVE_GLSLANG=1)  # read on Windows only (gpu/spirv.cpp)
     set(XBE_HAVE_GLSLANG_FOUND TRUE)
 endif()
 if(XBE_SHADER_BACKEND STREQUAL "dxc" AND NOT XBE_HAVE_DXC_FOUND)
@@ -202,8 +227,20 @@ function(add_xbe_image target xbe config partitions game_dir)
     target_include_directories(${target} SYSTEM PRIVATE ${imgui_SOURCE_DIR})
     target_compile_options(${target} PRIVATE -fno-strict-aliasing)
     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
-    if(WIN32)
+    if(WIN32 AND NOT XBE_HOST_SDL)
     target_link_libraries(${target} PRIVATE tomlplusplus::tomlplusplus $<LINK_ONLY:SDL3::SDL3-static> d3d12 dxgi dxguid d3dcompiler xaudio2 ole32 windowscodecs dbghelp winmm dwmapi ws2_32)
+    elseif(WIN32)
+    # The SDL host on Windows: the Linux stack's SDL3 and Vulkan, the Win32 splash's WIC, and the
+    # OS-level libraries the rest of the runtime uses. DXC is LoadLibrary'd by gpu/spirv.cpp, never
+    # linked; its DLL is copied beside the exe.
+    target_compile_definitions(${target} PRIVATE XBE_HOST_SDL=1 ${XBE_SHADER_DEFINES})
+    target_include_directories(${target} SYSTEM PRIVATE ${XBE_SHADER_INCLUDES})
+    target_link_libraries(${target} PRIVATE tomlplusplus::tomlplusplus SDL3::SDL3-static Vulkan::Vulkan
+        ${XBE_SHADER_LIBS} ole32 windowscodecs dbghelp winmm dwmapi ws2_32)
+    if(EXISTS "$ENV{VULKAN_SDK}/Bin/dxcompiler.dll")
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "$ENV{VULKAN_SDK}/Bin/dxcompiler.dll" $<TARGET_FILE_DIR:${target}>)
+    endif()
     else()
     # SDL3 plain, not LINK_ONLY: the app layer (main_sdl, vulkan surface) needs its headers too.
     # DXC is dlopen'd by gpu/spirv.cpp and so is never linked, only included.

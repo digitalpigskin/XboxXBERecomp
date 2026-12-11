@@ -1,4 +1,4 @@
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(XBE_HOST_SDL)
 
 // the host: window, message loop, crash dumps; the game is described by app::kGame
 #ifndef WIN32_LEAN_AND_MEAN

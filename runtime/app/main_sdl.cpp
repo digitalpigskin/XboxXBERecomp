@@ -2,7 +2,7 @@
 // by app::kGame exactly as on Windows (app/main.cpp). The whole file is the
 // non-Windows counterpart of main.cpp and defines the same app:: symbols, so
 // exactly one of the two is ever linked (see cmake/XbeRecomp.cmake).
-#if !defined(_WIN32)
+#if !defined(_WIN32) || defined(XBE_HOST_SDL)
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -20,8 +20,24 @@
 #include <string>
 #include <thread>
 
+#if defined(_WIN32)
+// Windows with the SDL host (XBE_HOST_SDL): SDL_main.h supplies WinMain for the
+// WIN32-subsystem executable and calls main() below.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dbghelp.h>
+#include <timeapi.h>
+#include <cwchar>
+#include <SDL3/SDL_main.h>
+#else
 #include <unistd.h>
 #include <ucontext.h>
+#endif
 
 #include "app/app.h"
 #include "app/platform.h"
@@ -53,6 +69,15 @@ Uint32 g_apply_event = 0, g_open_event = 0;
 std::string Narrow(const wchar_t* wide) {
     std::string out;
     if (!wide) return out;
+#if defined(_WIN32)
+    // wchar_t is UTF-16 on Windows
+    int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+    if (n > 1) {
+        out.resize(size_t(n - 1));
+        WideCharToMultiByte(CP_UTF8, 0, wide, -1, out.data(), n, nullptr, nullptr);
+    }
+    return out;
+#endif
     for (const wchar_t* p = wide; *p; p++) {
         char32_t c = char32_t(*p);  // wchar_t is one UTF-32 code unit on Linux
         if (c < 0x80) {
@@ -124,10 +149,57 @@ void DumpThreads() {
 // Once, in a 100-minute headless run, that took 12 s. This handler chains to SDL's and notes the
 // time. A watchdog exits the process if the quit has not been handled 3 s later, logging how long
 // ago the window loop last turned over (stale: the loop was blocked; fresh: no quit event came).
+std::atomic<int64_t> g_loop_at{0};
+#if defined(_WIN32)
+int64_t MonoNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+// No POSIX stop signals on Windows: closing the window is SDL_EVENT_QUIT.
+void InstallStopWatchdog() {}
+
+// As main.cpp's filter: the guest registers and return addresses go to the log, the fault
+// address is named as guest or host, and a minidump goes to CrashDumps beside the exe.
+LONG WINAPI CrashFilter(EXCEPTION_POINTERS* e) {
+    if (e && e->ExceptionRecord) {
+        auto* r = e->ExceptionRecord;
+        LOGE("exception %08lX at %p", r->ExceptionCode, r->ExceptionAddress);
+        if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2) {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(r->ExceptionInformation[1]);
+            const uint8_t* base = mem::Base();
+            if (base && p >= base && p < base + (size_t{1} << 32))
+                LOGE("  %s guest address %08X (host %p)", r->ExceptionInformation[0] ? "write" : "read",
+                     uint32_t(p - base), static_cast<const void*>(p));
+            else
+                LOGE("  %s host %p", r->ExceptionInformation[0] ? "write" : "read", static_cast<const void*>(p));
+        }
+    }
+    if (kernel::Thread* t = kernel::Current(); t && t->ctx) {
+        LOGE("on guest thread %X", t->id);
+        kernel::LogGuestStack(*t->ctx, 256);
+    }
+    std::filesystem::path dir = ExeDir() / "CrashDumps";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t name[64];
+    swprintf(name, 64, L"%ls.%04u.%02u.%02u_%02u.%02u.%02u.dmp", kGame.name, st.wYear, st.wMonth, st.wDay, st.wHour,
+             st.wMinute, st.wSecond);
+    HANDLE f = CreateFileW((dir / name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        MINIDUMP_EXCEPTION_INFORMATION info{GetCurrentThreadId(), e, FALSE};
+        MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), f,
+                          MINIDUMP_TYPE(MiniDumpWithDataSegs | MiniDumpWithHandleData | MiniDumpWithThreadInfo |
+                                        MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory),
+                          e ? &info : nullptr, nullptr, nullptr);
+        CloseHandle(f);
+    }
+    logx::Flush();
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#else
 struct sigaction g_prev_stop[2];
 std::atomic<int64_t> g_stop_at{0};
 std::atomic<int> g_stop_sig{0};
-std::atomic<int64_t> g_loop_at{0};
 int64_t MonoNs() {
     timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);  // async-signal-safe
     return int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
@@ -180,6 +252,7 @@ void CrashHandler(int sig, siginfo_t* info, void* uc) {
     std::raise(sig);
     _exit(128 + sig);
 }
+#endif  // defined(_WIN32)
 
 // Window thread only: put the settings' display mode on the SDL window.
 // Visibility is preserved: a window held back for a splash or handover
@@ -322,10 +395,16 @@ bool HandleEvent(const SDL_Event& e) {  // window thread; true: quit
 }  // namespace
 
 std::filesystem::path ExeDir() {
+#if defined(_WIN32)
+    wchar_t p[MAX_PATH];
+    GetModuleFileNameW(nullptr, p, MAX_PATH);
+    return std::filesystem::path(p).parent_path();
+#else
     char self[4096] = {};
     ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
     if (n <= 0) return std::filesystem::current_path();
     return std::filesystem::path(std::string(self, size_t(n))).parent_path();
+#endif
 }
 
 int Instance() {
@@ -453,12 +532,18 @@ HdrInfo QueryHdr() {
 int main(int argc, char** argv) {
     app::g_argc = argc;
     app::g_argv = argv;
+#if defined(_WIN32)
+    SetUnhandledExceptionFilter(app::CrashFilter);
+    std::signal(SIGABRT, [](int) { app::CrashFilter(nullptr); });
+    timeBeginPeriod(1);  // Pace sleeps in 1 ms steps
+#else
     // SA_SIGINFO so CrashHandler receives the fault address (see above); sigaction rather than
     // std::signal, because only the former can ask for it.
     struct sigaction crash{};
     crash.sa_sigaction = &app::CrashHandler;
     crash.sa_flags = SA_SIGINFO;
     for (int sig : {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(sig, &crash, nullptr);
+#endif
     // One log a session: a relaunch into another image carries on its predecessor's.
     bool relaunched = app::Relaunched();
     std::string log = app::kGame.log;

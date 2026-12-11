@@ -9,28 +9,46 @@
 // Both are asked for the one descriptor layout vulkan.cpp binds: cbuffers b0/b1 at bindings
 // 0/1, textures t0..t3 at 2..5, samplers s0..s3 at 6..9, descriptor set 0. DXC gets it from
 // -fvk-b/t/s-shift; glslang from setShiftBinding with HLSL IO mapping on.
-#if !defined(_WIN32)
+#if !defined(_WIN32) || defined(XBE_HOST_SDL)
 
 #include "gpu/spirv.h"
 
 #include <cstring>
-#include <dlfcn.h>
 #include <fstream>
 #include <mutex>
 #include <system_error>
-#include <unistd.h>
 #include <unordered_map>
+#if defined(_WIN32)
+// Windows with the SDL host (XBE_HOST_SDL): dxcompiler.dll, from the Vulkan SDK, through LoadLibrary
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 #include "core/log.h"
 #include "gpu/shaders.h"  // Hash
 
 #if defined(XBE_HAVE_DXC) && __has_include(<dxc/dxcapi.h>)
 #define XBE_SPIRV_DXC 1
+#if defined(_WIN32)
+#include <unknwn.h>  // IUnknown, IStream: WIN32_LEAN_AND_MEAN leaves the COM headers out
+#include <objidl.h>
+#else
 #include "dxc/WinAdapter.h"
+#endif
 #include "dxc/dxcapi.h"
 #endif
 
-#if __has_include(<glslang/Public/ShaderLang.h>)
+// On Windows the Vulkan SDK puts glslang's headers on the include path without its libraries:
+// there the headers alone are not enough, CMake must have found the libraries too.
+#if __has_include(<glslang/Public/ShaderLang.h>) && (!defined(_WIN32) || defined(XBE_HAVE_GLSLANG))
 #define XBE_SPIRV_GLSLANG 1
 #ifndef ENABLE_HLSL
 #define ENABLE_HLSL 1  // the distro libglslang is built with its HLSL front end; the headers gate its API on this
@@ -100,7 +118,11 @@ void WriteWords(const std::filesystem::path& path, const std::vector<uint32_t>& 
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
     std::filesystem::path tmp = path;
+#if defined(_WIN32)
+    tmp += ".tmp." + std::to_string(static_cast<long long>(GetCurrentProcessId()));
+#else
     tmp += ".tmp." + std::to_string(static_cast<long long>(getpid()));
+#endif
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) return;
@@ -120,10 +142,17 @@ using DxcCreateInstanceFn = HRESULT (*)(REFCLSID rclsid, REFIID riid, LPVOID* pp
 // libdxcompiler's handle and entry point, taken once; null when the library is not there
 DxcCreateInstanceFn DxcEntry() {
     static DxcCreateInstanceFn fn = [] {
+#if defined(_WIN32)
+        // beside the exe (the build copies the Vulkan SDK's there), else the DLL search path
+        HMODULE lib = LoadLibraryW(L"dxcompiler.dll");
+        return lib ? reinterpret_cast<DxcCreateInstanceFn>(reinterpret_cast<void*>(GetProcAddress(lib, "DxcCreateInstance")))
+                   : nullptr;
+#else
         void* lib = dlopen("libdxcompiler.so", RTLD_NOW | RTLD_LOCAL);
         if (!lib) lib = dlopen("/opt/dxc/lib/libdxcompiler.so", RTLD_NOW | RTLD_LOCAL);
         if (!lib) lib = dlopen("/usr/local/lib/libdxcompiler.so", RTLD_NOW | RTLD_LOCAL);
         return lib ? reinterpret_cast<DxcCreateInstanceFn>(dlsym(lib, "DxcCreateInstance")) : nullptr;
+#endif
     }();
     return fn;
 }

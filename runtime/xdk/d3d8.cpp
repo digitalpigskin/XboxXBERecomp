@@ -16,7 +16,7 @@
 #include <functional>
 
 #include "app/app.h"
-#if !defined(_WIN32)
+#if !defined(_WIN32) || defined(XBE_HOST_SDL)
 #include "app/platform.h"  // app::HostAspect (Linux Hor+ widening)
 #endif
 #include "core/diag.h"
@@ -360,7 +360,7 @@ float ZScale(const gpu::Surface& zs) {
 // Windows keeps its AspectWiden-based width in its own backend and its own
 // numbers below, unchanged.
 uint32_t WidenedFrameWidth() {
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(XBE_HOST_SDL)
     return 0;
 #else
     float aspect = app::HostAspect();
@@ -378,7 +378,7 @@ uint32_t WidenedFrameWidth() {
 // 16:9, with ultrawide off, or when the backend draws the console's width (gpu::Backend::WidensFrame), and
 // then nothing below it runs.
 float FrameCentreShift() {
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(XBE_HOST_SDL)
     if (!g_frame_widened) return 0;
     float dx = float(std::lround(g_frame_w * app::AspectWiden()) - long(g_frame_w)) * 0.5f;
 #else
@@ -398,7 +398,7 @@ float FrameCentreShift() {
 // console's columns. 1 when widening is off or the current target is not the
 // frame (an off-screen pass keeps its own fold, scale 1 offset 0 included).
 float FrameFoldScale() {
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(XBE_HOST_SDL)
     return 1.0f;
 #else
     uint32_t wide_w = WidenedFrameWidth();

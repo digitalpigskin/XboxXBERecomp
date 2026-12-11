@@ -1,5 +1,5 @@
 // the settings file beside the exe
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(XBE_HOST_SDL)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -21,7 +21,7 @@
 #include <toml++/toml.hpp>
 
 #include "app/app.h"
-#if !defined(_WIN32)
+#if !defined(_WIN32) || defined(XBE_HOST_SDL)
 #include "app/platform.h"
 #endif
 #include "core/log.h"
@@ -136,7 +136,7 @@ void LogSettings() {
 }
 
 Mode Desktop() {
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(XBE_HOST_SDL)
     HMONITOR mon = MonitorFromWindow(static_cast<HWND>(Window()), MONITOR_DEFAULTTOPRIMARY);
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
@@ -190,7 +190,7 @@ Shape Shaped() {
     static std::atomic<float> target{16.0f / 9.0f};
     const Settings& s = Get();
     uint64_t mode = uint64_t(s.width) << 32 | s.height;
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(XBE_HOST_SDL)
     // Windows has no platform::ClientSize(); its shape follows the settings mode as before.
     uint64_t draw = mode;
 #else

@@ -3,7 +3,7 @@
 // d3d12.cpp owns the Windows side; this header is what the SDL3 app layer (runtime/app/main_sdl.cpp)
 // uses to hand the Vulkan instance/surface it made to the backend in vulkan.cpp, and to get the
 // handles it needs for ImGui_ImplVulkan_Init back out. Nothing here is visible on Windows.
-#if !defined(_WIN32)
+#if !defined(_WIN32) || defined(XBE_HOST_SDL)
 
 #include <cstdint>
 

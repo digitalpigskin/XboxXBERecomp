@@ -2,7 +2,7 @@
 // gpu::Backend, matching d3d12.cpp's observable behaviour (same surfaces, read-back rules,
 // clear mask, gamma at present, internal-resolution scaling) on the Vulkan API instead.
 // The whole file is the non-Windows CreateBackend; d3d12.cpp keeps the Windows one.
-#if !defined(_WIN32)
+#if !defined(_WIN32) || defined(XBE_HOST_SDL)
 
 #include "gpu/vulkan.h"
 #include "xdk/hle.h"

@@ -1,5 +1,5 @@
 // mixer output through SDL3 audio (non-Windows counterpart of xaudio2.cpp)
-#if !defined(_WIN32)
+#if !defined(_WIN32) || defined(XBE_HOST_SDL)
 
 #include <SDL3/SDL_audio.h>
 #include <SDL3/SDL_error.h>
