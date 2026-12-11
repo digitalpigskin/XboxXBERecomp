@@ -1348,7 +1348,14 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
     rs.cullMode = k.cull ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
     rs.frontFace = k.ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE; rs.lineWidth = 1.0f;
     rs.depthClampEnable = VK_FALSE;
-    if (k.zbias || k.zslope != 0) { rs.depthBiasEnable = VK_TRUE; rs.depthBiasConstantFactor = float(k.zbias) / 16777215.0f; rs.depthBiasSlopeFactor = k.zslope; }
+    // k.zbias is the title's constant offset in 24-bit depth steps. Vulkan scales depthBiasConstantFactor
+    // by the attachment's minimum resolvable difference r, which is one such step for D24 (2^-24) and for
+    // D32F at the depths a scene uses (z in [0.5, 1): r = 2^-24), and 256 of them for a D16 fallback.
+    if (k.zbias || k.zslope != 0) {
+        rs.depthBiasEnable = VK_TRUE;
+        rs.depthBiasConstantFactor = float(k.zbias) / (depthFormat_ == VK_FORMAT_D16_UNORM ? 256.0f : 1.0f);
+        rs.depthBiasSlopeFactor = k.zslope;
+    }
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO}; ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     dss.depthTestEnable = k.zen; dss.depthWriteEnable = k.zwrite; dss.depthCompareOp = CmpOp(k.zfunc); dss.stencilTestEnable = k.sten;
