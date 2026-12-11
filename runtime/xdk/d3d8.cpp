@@ -20,6 +20,7 @@
 #include "app/platform.h"  // app::HostAspect (Linux Hor+ widening)
 #endif
 #include "core/diag.h"
+#include "core/env.h"
 #include "gpu/backend.h"
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
@@ -444,9 +445,9 @@ std::atomic<uint32_t> g_presents{0};
 // This is the API/inline-push boundary; a present number is a correlation aid,
 // not an asynchronous renderer draw ID.
 void TraceVsc78(uint32_t reg, uint32_t src, uint32_t caller, const char* path) {
-    static const bool enabled = std::getenv("XBE_TRACE_VSC78") != nullptr;
+    static const bool enabled = xbe::Getenv("XBE_TRACE_VSC78") != nullptr;
     static const uint32_t from = [] {
-        const char* s = std::getenv("XBE_TRACE_VSC_FROM");
+        const char* s = xbe::Getenv("XBE_TRACE_VSC_FROM");
         return s ? uint32_t(std::strtoul(s, nullptr, 0)) : 0u;
     }();
     if (!enabled || reg != 174 || g_presents.load() < from) return;
@@ -466,7 +467,7 @@ void TraceVsc78(uint32_t reg, uint32_t src, uint32_t caller, const char* path) {
 // and c187-c190 (lights). Trace the stores to these registers so the field's
 // transform provenance is visible at draw time (log-only, env-gated).
 void TraceVscKey(uint32_t reg, uint32_t src, uint32_t caller, const char* path) {
-    static const bool enabled = std::getenv("XBE_TRACE_VSCKEY") != nullptr;
+    static const bool enabled = xbe::Getenv("XBE_TRACE_VSCKEY") != nullptr;
     if (!enabled) return;
     const bool key = (reg >= 96 && reg <= 99) || (reg >= 173 && reg <= 176) ||
                      (reg >= 187 && reg <= 190);
@@ -1157,7 +1158,7 @@ HLE_STDCALL(D3DDevice_SetTextureStageStateNotInline, 3) {
 HLE_STDCALL(D3DDevice_SetTransform, 2) {
     uint32_t t = a[0];
     if (t >= 10) return 0;
-    if (std::getenv("XBE_TRACE_TRANSFORM") && g_presents > 4000) {
+    if (xbe::Getenv("XBE_TRACE_TRANSFORM") && g_presents > 4000) {
         LOGE("XFORM type=%u caller=%08X m0=%g m1=%g m2=%g m3=%g m12=%g m13=%g m14=%g",
              t, R32(ctx.esp), GF(a[1]), GF(a[1] + 4), GF(a[1] + 8), GF(a[1] + 12),
              GF(a[1] + 48), GF(a[1] + 52), GF(a[1] + 56));
@@ -1305,7 +1306,7 @@ HLE_STDCALL(D3DDevice_CreateVertexShader, 4) {
     W32(out, vs->handle);
     LOG_FIRST(64, "d3d: vertex shader %08X, %zu decl tokens, %zu instructions, type %X", vs->handle, vs->decl.size(),
               vs->program.size() / 4, vs->program_type);
-    if (std::getenv("XBE_DEBUG_VS")) {
+    if (xbe::Getenv("XBE_DEBUG_VS")) {
         std::string decl, prog, inputs;
         char b[64];
         for (uint32_t t : vs->decl) { std::snprintf(b, sizeof b, " %08X", t); decl += b; }
@@ -1554,7 +1555,7 @@ HLE_STDCALL(D3DDevice_SetPixelShaderConstant, 3) {
 void TracePanelDraw(uint32_t caller, const char* name, uint32_t prim, uint32_t count);
 
 HLE_STDCALL(D3DDevice_DrawVertices, 3) {
-    if (std::getenv("XBE_TRACE_TIMELINE"))
+    if (xbe::Getenv("XBE_TRACE_TIMELINE"))
         LOGI("TIMELINE draw fn=D3DDevice_DrawVertices prim=%u count=%u src=%s active=%d base=%08X caller=%08X",
              a[0], a[1], ::hle::rec::SourceTag(),
              int(::hle::rec::Active()), ::hle::rec::Base(), R32(ctx.esp));
@@ -1568,7 +1569,7 @@ HLE_STDCALL(D3DDevice_DrawVertices, 3) {
 }
 
 HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
-    if (std::getenv("XBE_TRACE_TIMELINE"))
+    if (xbe::Getenv("XBE_TRACE_TIMELINE"))
         LOGI("TIMELINE draw fn=D3DDevice_DrawIndexedVertices prim=%u count=%u src=%s active=%d base=%08X caller=%08X",
              a[0], a[1], ::hle::rec::SourceTag(),
              int(::hle::rec::Active()), ::hle::rec::Base(), R32(ctx.esp));
@@ -1579,7 +1580,7 @@ HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
     uint32_t caller = R32(ctx.esp);
     uint32_t saved_zen = g_state.rs[gpu::kRsZEnable];
-    bool no_depth_3d = std::getenv("XBE_NO_DEPTH_3D") && caller == 0x222D61u;
+    bool no_depth_3d = xbe::Getenv("XBE_NO_DEPTH_3D") && caller == 0x222D61u;
     if (no_depth_3d) Set(g_state.rs[gpu::kRsZEnable], 0);
     TracePanelDraw(caller, "DrawIndexedVertices", a[0], a[1]);
     if (g_backend) g_backend->Draw(g_state, a[0], 0, a[1], indices);
@@ -1655,7 +1656,7 @@ void EndPrimitive() {
     uint32_t prim = g_im_prim, count = uint32_t(g_im_vertices.size() / 64), handle = g_state.vs_handle;
     g_im_prim = 0;
     if (!prim || !count) return;
-    if (std::getenv("XBE_TRACE_VISIBILITY") && !(handle & 1) && (handle & 0xE) == 4) {
+    if (xbe::Getenv("XBE_TRACE_VISIBILITY") && !(handle & 1) && (handle & 0xE) == 4) {
         static uint64_t calls = 0;
         ++calls;
         if (calls <= 8 || calls % 500 == 0)
@@ -1729,23 +1730,23 @@ void Walk(uint32_t end) {
             std::memcpy(&f, &v, 4);
             // XBE_VIS_DROP=1 (diagnostic) drops the visibility methods entirely,
             // the pre-2026-11-13 build's behaviour, for an exact A/B.
-            static const bool visDrop = std::getenv("XBE_VIS_DROP") != nullptr;
+            static const bool visDrop = xbe::Getenv("XBE_VIS_DROP") != nullptr;
             if (visDrop && (m == 0x17C8 || m == 0x17CC || m == 0x17D0)) {
                 continue;
             }
             if (m == 0x17C8) {  // ClearReport: forget the draws counted since the last clear
                 if (g_backend) g_backend->VisibilityClear();
-                if (std::getenv("XBE_TRACE_VISIBILITY")) LOGI("visibility clear value %08X", v);
+                if (xbe::Getenv("XBE_TRACE_VISIBILITY")) LOGI("visibility clear value %08X", v);
                 continue;
             } else if (m == 0x17CC) {  // count-enable state: draws count passing pixels while set
                 Set(g_state.simple[m >> 2], v);
-                if (std::getenv("XBE_TRACE_VISIBILITY")) LOGI("visibility count %u", v);
+                if (xbe::Getenv("XBE_TRACE_VISIBILITY")) LOGI("visibility count %u", v);
                 continue;
             } else if (m == 0x17D0) {  // report: the value is the physical address of the 16-byte report
                 const uint32_t phys = v & 0xFFFFFFu;
                 const uint32_t report_va = mem::VirtualFromPhysical(phys);
                 if (report_va && g_backend) g_backend->VisibilityReport(report_va, 0);
-                if (std::getenv("XBE_TRACE_VIS_LAYOUT")) {
+                if (xbe::Getenv("XBE_TRACE_VIS_LAYOUT")) {
                     uint32_t dump[4] = {};
                     if (report_va) std::memcpy(dump, HostPtr(report_va), sizeof(dump));
                     LOGI("visibility layout arg=%08X phys=%06X report_va=%08X bytes=%08X %08X %08X %08X",
@@ -1798,7 +1799,7 @@ void Walk(uint32_t end) {
 }  // namespace d3d
 
 HLE_STDCALL(D3DDevice_DrawVerticesUP, 4) {
-    if (std::getenv("XBE_TRACE_TIMELINE"))
+    if (xbe::Getenv("XBE_TRACE_TIMELINE"))
         LOGI("TIMELINE draw fn=D3DDevice_DrawVerticesUP prim=%u count=%u src=%s active=%d base=%08X caller=%08X",
              a[0], a[1], ::hle::rec::SourceTag(),
              int(::hle::rec::Active()), ::hle::rec::Base(), R32(ctx.esp));
@@ -1810,14 +1811,14 @@ HLE_STDCALL(D3DDevice_DrawVerticesUP, 4) {
 
 static uint32_t TraceFrom() {
     static const uint32_t from = [] {
-        const char* v = std::getenv("XBE_TRACE_UI_PANELS_FROM");
+        const char* v = xbe::Getenv("XBE_TRACE_UI_PANELS_FROM");
         return v && *v ? uint32_t(std::strtoul(v, nullptr, 0)) : 4900u;
     }();
     return from;
 }
 
 void TracePanelDraw(uint32_t caller, const char* name, uint32_t prim, uint32_t count) {
-    if (std::getenv("XBE_FONT_WORLD") && caller == 0x22A990u && g_presents > 4000) {
+    if (xbe::Getenv("XBE_FONT_WORLD") && caller == 0x22A990u && g_presents > 4000) {
         static int n = 0;
         if (n++ < 20)
             LOGE("FONTWORLD world=(%g,%g) view=(%g,%g) proj=(%g,%g) vp=(%u,%u,%u,%u)",
@@ -1826,14 +1827,14 @@ void TracePanelDraw(uint32_t caller, const char* name, uint32_t prim, uint32_t c
                  g_state.transforms[3][12], g_state.transforms[3][13],
                  g_state.viewport.x, g_state.viewport.y, g_state.viewport.w, g_state.viewport.h);
     }
-    if (const char* f = std::getenv("XBE_TRACE_UI_FRAME")) {
+    if (const char* f = xbe::Getenv("XBE_TRACE_UI_FRAME")) {
         if (g_presents == uint32_t(std::strtoul(f, nullptr, 0)))
             LOGE("UFRAME3D caller=%08X %s prim=%u count=%u tex=%08X rt=%08X zen=%u zwrite=%u zfunc=%u vp=%u,%u,%u,%u", caller, name, prim, count,
                  g_state.textures[0], g_state.rt.header, g_state.rs[gpu::kRsZEnable],
                  g_state.simple[gpu::kMZWriteEnable >> 2], g_state.simple[gpu::kMZFunc >> 2],
                  g_state.viewport.x, g_state.viewport.y, g_state.viewport.w, g_state.viewport.h);
     }
-    if (!std::getenv("XBE_TRACE_UI_PANELS") || g_presents <= TraceFrom()) return;
+    if (!xbe::Getenv("XBE_TRACE_UI_PANELS") || g_presents <= TraceFrom()) return;
     static std::unordered_set<uint64_t> seen;
     gpu::TextureDesc d{};
     bool ok = gpu::Describe(g_state.textures[0], d);
@@ -1851,7 +1852,7 @@ void TracePanelDraw(uint32_t caller, const char* name, uint32_t prim, uint32_t c
 HLE_STDCALL(D3DDevice_BeginPush, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     g_push_begin = ScratchPush(a[0] * 4);
-    if (std::getenv("XBE_TRACE_PUSHREC"))
+    if (xbe::Getenv("XBE_TRACE_PUSHREC"))
         LOGI("d3d: BeginPush dwords=%u -> %08X caller=%08X", a[0], g_push_begin, R32(ctx.esp));
     return g_push_begin;
 }
@@ -1863,7 +1864,7 @@ HLE_STDCALL(D3DDevice_EndPush, 1) {
     static std::vector<uint32_t> vertices;
     uint32_t prim = 0;
     uint32_t words = 0, draws = 0;
-    const bool pushTrace = std::getenv("XBE_TRACE_PUSHREC") != nullptr;
+    const bool pushTrace = xbe::Getenv("XBE_TRACE_PUSHREC") != nullptr;
     for (uint32_t p = g_push_begin, end = a[0]; g_push_begin && p + 4 <= end;) {
         // vertex shader constants, same packet as in Walk (see there)
         if (R32(p) == kVscPush && p + 12 <= end) {
@@ -1936,12 +1937,12 @@ HLE_STDCALL(D3DDevice_End, 0) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     HleScope hle;
     Walk(Dev(kDevPush));
-    if (std::getenv("XBE_SKIP_UI_SPRITES") && R32(ctx.esp) == 0x2E74BEu) {
+    if (xbe::Getenv("XBE_SKIP_UI_SPRITES") && R32(ctx.esp) == 0x2E74BEu) {
         g_im_prim = 0; g_im_mask = 0; g_im_vertices.clear();
         SetDev(XDK_CDevice_Flags, Dev(XDK_CDevice_Flags) & ~0x1800u);
         return 0;
     }
-    if (const char* f = std::getenv("XBE_TRACE_UI_FRAME")) {
+    if (const char* f = xbe::Getenv("XBE_TRACE_UI_FRAME")) {
         if (g_presents == uint32_t(std::strtoul(f, nullptr, 0))) {
             uint32_t n = uint32_t(g_im_vertices.size() / 64);
             gpu::TextureDesc d{};
@@ -1954,19 +1955,19 @@ HLE_STDCALL(D3DDevice_End, 0) {
                  g_im_vertices.size() >= 2 ? g_im_vertices[1] : 0.0f);
         }
     }
-    if (std::getenv("XBE_SKIP_UI_PANEL") && R32(ctx.esp) == 0x2E74E6u) {
+    if (xbe::Getenv("XBE_SKIP_UI_PANEL") && R32(ctx.esp) == 0x2E74E6u) {
         g_im_prim = 0; g_im_mask = 0; g_im_vertices.clear();
         SetDev(XDK_CDevice_Flags, Dev(XDK_CDevice_Flags) & ~0x1800u);
         return 0;
     }
-    if (std::getenv("XBE_TRACE_UI_ORDER")) {
+    if (xbe::Getenv("XBE_TRACE_UI_ORDER")) {
         uint32_t ret = R32(ctx.esp);
         if ((ret == 0x22A990u || ret == 0x2E74BEu) && g_presents > 4900)
             LOGE("UORDER caller=%08X prim=%u count=%u texobj=%08X rt=%08X v0=(%.1f,%.1f)", ret, g_im_prim,
                  uint32_t(g_im_vertices.size() / 64), g_state.textures[0], g_state.rt.header,
                  g_im_vertices.size() >= 2 ? g_im_vertices[0] : 0.0f, g_im_vertices.size() >= 2 ? g_im_vertices[1] : 0.0f);
     }
-    if (std::getenv("XBE_TRACE_UI_QUADS") && g_presents > 4200 && R32(ctx.esp) == 0x2E74BEu) {
+    if (xbe::Getenv("XBE_TRACE_UI_QUADS") && g_presents > 4200 && R32(ctx.esp) == 0x2E74BEu) {
         static std::unordered_set<uint64_t> seen;
         float x = g_im_vertices.size() >= 2 ? g_im_vertices[0] : 0;
         float y = g_im_vertices.size() >= 2 ? g_im_vertices[1] : 0;
@@ -1978,7 +1979,7 @@ HLE_STDCALL(D3DDevice_End, 0) {
                  uint32_t(g_im_vertices.size() / 64), ok ? d.width : 0, ok ? d.height : 0);
         }
     }
-    if (std::getenv("XBE_TRACE_UI_VERTS") && g_presents > TraceFrom()) {
+    if (xbe::Getenv("XBE_TRACE_UI_VERTS") && g_presents > TraceFrom()) {
         static std::unordered_set<uint64_t> seen;
         uint32_t ret = R32(ctx.esp), n = uint32_t(g_im_vertices.size() / 64);
         gpu::TextureDesc d{};
@@ -1995,7 +1996,7 @@ HLE_STDCALL(D3DDevice_End, 0) {
             }
         }
     }
-    if (std::getenv("XBE_TRACE_UI_PANELS") && g_presents > TraceFrom()) {
+    if (xbe::Getenv("XBE_TRACE_UI_PANELS") && g_presents > TraceFrom()) {
         uint32_t ret = R32(ctx.esp);
         if (ret != 0x22A990u) {
             static std::unordered_set<uint64_t> seen;
@@ -2011,11 +2012,11 @@ HLE_STDCALL(D3DDevice_End, 0) {
         }
     }
     uint32_t ui_caller = R32(ctx.esp);
-    bool no_ui_z = std::getenv("XBE_NO_UI_ZWRITE") &&
+    bool no_ui_z = xbe::Getenv("XBE_NO_UI_ZWRITE") &&
                    (ui_caller == 0x2E74BEu || ui_caller == 0x2E74E6u || ui_caller == 0x2E7721u);
     uint32_t saved_zwrite = g_state.simple[gpu::kMZWriteEnable >> 2];
     if (no_ui_z) Set(g_state.simple[gpu::kMZWriteEnable >> 2], 0);
-    if (std::getenv("XBE_FONT_WORLD") && ui_caller == 0x22A990u && g_presents > 4500) {
+    if (xbe::Getenv("XBE_FONT_WORLD") && ui_caller == 0x22A990u && g_presents > 4500) {
         static int n = 0;
         if (n++ < 20)
             LOGE("FONTWORLD world=(%g,%g) view=(%g,%g) proj=(%g,%g) vp=(%u,%u,%u,%u)",
@@ -2024,11 +2025,11 @@ HLE_STDCALL(D3DDevice_End, 0) {
                  g_state.transforms[3][12], g_state.transforms[3][13],
                  g_state.viewport.x, g_state.viewport.y, g_state.viewport.w, g_state.viewport.h);
     }
-    bool font_no_depth = std::getenv("XBE_FONT_NO_DEPTH") && ui_caller == 0x22A990u;
-    if (std::getenv("XBE_FONT_ALPHA") && ui_caller == 0x22A990u) {
+    bool font_no_depth = xbe::Getenv("XBE_FONT_NO_DEPTH") && ui_caller == 0x22A990u;
+    if (xbe::Getenv("XBE_FONT_ALPHA") && ui_caller == 0x22A990u) {
         for (size_t v = 0; v < g_im_vertices.size() / 64; v++) g_im_vertices[v * 64 + 3 * 4 + 3] = 1.0f;
     }
-    if (std::getenv("XBE_FONT_WHITE") && ui_caller == 0x22A990u) {
+    if (xbe::Getenv("XBE_FONT_WHITE") && ui_caller == 0x22A990u) {
         for (size_t v = 0; v < g_im_vertices.size() / 64; v++) {
             g_im_vertices[v * 64 + 3 * 4 + 0] = 1.0f;
             g_im_vertices[v * 64 + 3 * 4 + 1] = 1.0f;
@@ -2036,14 +2037,14 @@ HLE_STDCALL(D3DDevice_End, 0) {
             g_im_vertices[v * 64 + 3 * 4 + 3] = 1.0f;
         }
     }
-    bool font_sync_tr = std::getenv("XBE_FONT_SYNC_TRANSFORMS") && ui_caller == 0x22A990u;
+    bool font_sync_tr = xbe::Getenv("XBE_FONT_SYNC_TRANSFORMS") && ui_caller == 0x22A990u;
     if (font_sync_tr) {
         for (uint32_t t = 0; t < 10; t++) {
             uint32_t pc = t < 2 ? t + 2 : t < 6 ? t + 14 : t + 250;
             Load(g_state.transforms[pc], kDevice + kDevTransforms + t * 64);
         }
     }
-    bool font_screen = std::getenv("XBE_FONT_SCREEN") && ui_caller == 0x22A990u;
+    bool font_screen = xbe::Getenv("XBE_FONT_SCREEN") && ui_caller == 0x22A990u;
     std::array<float, 16> saved_view_screen{}, saved_proj_screen{};
     if (font_screen) {
         saved_view_screen = g_state.transforms[2];
@@ -2052,7 +2053,7 @@ HLE_STDCALL(D3DDevice_End, 0) {
         Set(g_state.transforms[2], ident);
         Set(g_state.transforms[3], ident);
     }
-    bool font_identity = std::getenv("XBE_FONT_IDENTITY") && ui_caller == 0x22A990u;
+    bool font_identity = xbe::Getenv("XBE_FONT_IDENTITY") && ui_caller == 0x22A990u;
     std::array<float, 16> saved_world{}, saved_view{}, saved_proj{};
     if (font_identity) {
         saved_world = g_state.transforms[256];
@@ -2063,7 +2064,7 @@ HLE_STDCALL(D3DDevice_End, 0) {
         Set(g_state.transforms[2], ident);
         Set(g_state.transforms[3], ident);
     }
-    bool font_atest = std::getenv("XBE_FONT_ATEST") && ui_caller == 0x22A990u;
+    bool font_atest = xbe::Getenv("XBE_FONT_ATEST") && ui_caller == 0x22A990u;
     uint32_t saved_atest = g_state.simple[gpu::kMAlphaTestEnable >> 2];
     uint32_t saved_afunc = g_state.simple[gpu::kMAlphaFunc >> 2];
     uint32_t saved_aref = g_state.simple[gpu::kMAlphaRef >> 2];

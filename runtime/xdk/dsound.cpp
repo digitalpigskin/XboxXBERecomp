@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "audio/audio.h"
+#include "core/env.h"
 #include "xbe/xbe.h"
 #include "xdk/hle.h"
 #include "xdk/layout.h"
@@ -169,7 +170,7 @@ float g_stat_peak = 0.0f;
 
 
 float Db(int32_t hundredths) { return hundredths <= -10000 ? 0.0f : std::pow(10.0f, hundredths / 2000.0f); }
-bool TraceCursor() { static const bool on = std::getenv("XBE_TRACE_DS_CURSOR") != nullptr; return on; }
+bool TraceCursor() { static const bool on = xbe::Getenv("XBE_TRACE_DS_CURSOR") != nullptr; return on; }
 
 uint32_t FramesOf(const Voice& v, uint32_t bytes) {
     if (v.tag == 0x69) return bytes / (36u * v.channels) * 64;  // WAVE_FORMAT_XBOX_ADPCM
@@ -300,7 +301,7 @@ void Deactivate(Voice& v) {
 // Diagnostic: pre-mute stereo float32 WAV dump of the mixed output.
 // Enable with XBE_DSOUND_DUMP=/path/file.wav (run with XBE_MUTE=1 to silence the host).
 static void DumpPcm(const float* out, uint32_t frames) {
-    const char* path = std::getenv("XBE_DSOUND_DUMP");
+    const char* path = xbe::Getenv("XBE_DSOUND_DUMP");
     if (!path || !*path) return;
     struct WavHdr { char riff[4]; uint32_t riffSize; char wave[4]; char fmt[4]; uint32_t fmtSize;
                     uint16_t format; uint16_t ch; uint32_t rate; uint32_t byteRate; uint16_t block;
@@ -337,7 +338,7 @@ static std::map<uint32_t, std::vector<float>> g_vdump;
 static uint64_t g_vdump_total = 0;
 static void DumpVoices(uint32_t frames) {
     if (!g_vdump_on) return;
-    static const char* dir = std::getenv("XBE_DSOUND_DUMP_VOICES");
+    static const char* dir = xbe::Getenv("XBE_DSOUND_DUMP_VOICES");
     static std::map<uint32_t, FILE*> files;
     for (auto& [obj, buf] : g_vdump) {
         FILE*& f = files[obj];
@@ -609,7 +610,7 @@ void SetBins(Voice& v, uint32_t mixbins) {
         v.bin_mb[v.bin[i]] = int32_t(R32(pairs + i * 8 + 4));
     }
     v.nbins = uint8_t(n);
-    if (std::getenv("XBE_TRACE_DSOUND_MIX")) {
+    if (xbe::Getenv("XBE_TRACE_DSOUND_MIX")) {
         static uint32_t logged = 0;
         if (logged++ < 32) {
             char buf[256] = {}; size_t off = 0;
@@ -625,7 +626,7 @@ void SetBinVolumes(Voice& v, uint32_t mixbins) {
     if (!mixbins) return;
     uint32_t n = std::min<uint32_t>(R32(mixbins), 32), pairs = R32(mixbins + 4);
     for (uint32_t i = 0; i < n; i++) v.bin_mb[R32(pairs + i * 8) & 31] = int32_t(R32(pairs + i * 8 + 4));
-    if (std::getenv("XBE_TRACE_DSOUND_MIX")) {
+    if (xbe::Getenv("XBE_TRACE_DSOUND_MIX")) {
         static uint32_t logged = 0;
         if (logged++ < 16) {
             char buf[256] = {}; size_t off = 0;
@@ -764,7 +765,7 @@ HLE_STDCALL(IDirectSound_SetEffectData, 6) { return 0; }
 HLE_STDCALL(IDirectSound_EnableHeadphones, 2) { return 0; }
 // (this, mix bin, headroom 0-7)
 HLE_STDCALL(IDirectSound_SetMixBinHeadroom, 3) {
-    if (std::getenv("XBE_TRACE_DSOUND_MIX")) LOGI("DSMIX MixBinHeadroom bin=%u headroom=%u", a[1], a[2]);
+    if (xbe::Getenv("XBE_TRACE_DSOUND_MIX")) LOGI("DSMIX MixBinHeadroom bin=%u headroom=%u", a[1], a[2]);
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     if (a[1] < 32) g_bin_headroom[a[1]] = uint8_t(a[2] & 7);
     return 0;
@@ -932,7 +933,7 @@ BUFFER(Play, 4) {
     v.looping = a[3] & 1;
     if (a[3] & 2) v.pos = 0;
     v.sync = a[3] & 4;
-    if (std::getenv("XBE_TRACE_DSOUND_MIX")) TracePlay(v, a[3]);
+    if (xbe::Getenv("XBE_TRACE_DSOUND_MIX")) TracePlay(v, a[3]);
     if (TraceCursor() && v.play_len <= 2048)
         LOGI("dsound: short play obj=%08X flags=%X len=%u loop=%u/%u tag=%X ch=%u rate=%u align=%u bits=%u freq=%u",
              v.obj, a[3], v.play_len, v.loop_start, v.loop_len, v.tag, v.channels, v.rate, v.align, v.bits, v.freq);
@@ -947,7 +948,7 @@ BUFFER(PlayEx, 4) {
     v.looping = a[3] & 1;
     if (a[3] & 2) v.pos = 0;
     v.sync = a[3] & 4;
-    if (std::getenv("XBE_TRACE_DSOUND_MIX")) TracePlay(v, a[3]);
+    if (xbe::Getenv("XBE_TRACE_DSOUND_MIX")) TracePlay(v, a[3]);
     return 0;
 }
 BUFFER(Stop, 1) {
@@ -1028,7 +1029,7 @@ BUFFER(Lock, 8) {
     return 0;
 }
 BUFFER(SetVolume, 2) {
-    if (std::getenv("XBE_TRACE_DSOUND_MIX")) LOGI("DSMIX buffer SetVolume %d mB", int32_t(a[1]));
+    if (xbe::Getenv("XBE_TRACE_DSOUND_MIX")) LOGI("DSMIX buffer SetVolume %d mB", int32_t(a[1]));
     v.volume = Db(int32_t(a[1]));
     return 0;
 }
@@ -1038,7 +1039,7 @@ BUFFER(SetFrequency, 2) {
 }
 BUFFER(SetFilter, 2) { return 0; }
 BUFFER(SetHeadroom, 2) {
-    if (std::getenv("XBE_TRACE_DSOUND_MIX")) LOGI("DSMIX buffer SetHeadroom %u", a[1]);
+    if (xbe::Getenv("XBE_TRACE_DSOUND_MIX")) LOGI("DSMIX buffer SetHeadroom %u", a[1]);
     v.headroom = Db(-int32_t(a[1]));
     return 0;
 }
@@ -1213,7 +1214,7 @@ STREAM(Pause, 2) {
     return 0;
 }
 STREAM(SetVolume, 2) {
-    if (std::getenv("XBE_TRACE_DSOUND_MIX") && v.volume != Db(int32_t(a[1]))) LOGI("DSMIX stream SetVolume %d mB", int32_t(a[1]));
+    if (xbe::Getenv("XBE_TRACE_DSOUND_MIX") && v.volume != Db(int32_t(a[1]))) LOGI("DSMIX stream SetVolume %d mB", int32_t(a[1]));
     v.volume = Db(int32_t(a[1]));
     return 0;
 }
@@ -1225,7 +1226,7 @@ STREAM(SetFilter, 2) { return 0; }
 // the library's own writes voice registers a host stream does not have; envelopes are not played
 HLE_STDCALL(IDirectSoundStream_SetEG, 2) { return 0; }
 STREAM(SetHeadroom, 2) {
-    if (std::getenv("XBE_TRACE_DSOUND_MIX")) LOGI("DSMIX stream SetHeadroom %u", a[1]);
+    if (xbe::Getenv("XBE_TRACE_DSOUND_MIX")) LOGI("DSMIX stream SetHeadroom %u", a[1]);
     v.headroom = Db(-int32_t(a[1]));
     return 0;
 }
