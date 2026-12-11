@@ -152,6 +152,16 @@ KERNEL_EXPORT(291, RtlInitializeCriticalSection, 1) {
 // touches LockCount otherwise, and on failure it falls through to the original code path
 // unchanged - so no lock invariant moves and a spin that never succeeds costs only the spin.
 //
+// The spin runs *before* this thread claims the section, never after. The first version
+// claimed (LockCount += 1), backed the claim out and then spun, which lost mutual exclusion:
+// if the owner left between the claim and the back-out, its LeaveCriticalSection saw the
+// claim and signalled the event; the spinner then took the free section by compare-exchange
+// and nobody consumed that signal, so the next thread to park woke at once and entered while
+// the spinner still held the section. NCAA Football 2004's job queue (section 0x483314) lost
+// jobs that way and the intro movie hung in about 1 boot in 5 on a 4-thread Windows machine;
+// with XBE_NO_CS_SPIN=1 none of 16 boots hung. A thread that spins without a claim cannot be
+// signalled, so only the original claim-then-wait path ever consumes the event.
+//
 // XBE_CS_SPIN sets the iteration count (0 restores the old behaviour exactly);
 // XBE_NO_CS_SPIN=1 disables it outright for an A/B without a rebuild.
 static int CsSpinCount() {
@@ -173,39 +183,35 @@ KERNEL_EXPORT(277, RtlEnterCriticalSection, 1) {
     uint32_t cs = a[0];
     uint32_t me = Current()->ethread;
     auto* lock_count = reinterpret_cast<int32_t*>(HostPtr(cs + 0x10));
-    if (__atomic_add_fetch(lock_count, 1, __ATOMIC_SEQ_CST) == 0) {
+    auto take_if_free = [&] {
+        int32_t idle = -1;
+        return __atomic_compare_exchange_n(lock_count, &idle, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    };
+    if (take_if_free()) {
         W32(cs + 0x18, me);
         W32(cs + 0x14, 1);
         return 0;
     }
+    // Only the owner writes OwningThread, so reading our own id here means we hold it.
     if (R32(cs + 0x18) == me) {
+        __atomic_add_fetch(lock_count, 1, __ATOMIC_SEQ_CST);
         W32(cs + 0x14, R32(cs + 0x14) + 1);
         return 0;
     }
-    // Contended by another thread. Give up our claim and retry the free->held acquire for a
-    // bounded spin before parking: a section held for a few hundred nanoseconds is far cheaper
-    // to wait out here than through the dispatcher. Backing the claim out is safe only in this
-    // order - decrement first, then re-CAS from free - because LeaveCriticalSection signals the
-    // event when its own decrement leaves LockCount >= 0, i.e. when a claim is still outstanding.
-    // Dropping ours before it leaves can only turn a signal into no signal, never the reverse,
-    // and if it already signalled we take the event on the Wait below exactly as before.
-    if (int spin = CsSpinCount(); spin > 0) {
-        __atomic_sub_fetch(lock_count, 1, __ATOMIC_SEQ_CST);
-        for (int i = 0; i < spin; ++i) {
-            int32_t idle = -1;
-            if (__atomic_compare_exchange_n(lock_count, &idle, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-                W32(cs + 0x18, me);
-                W32(cs + 0x14, 1);
-                return 0;
-            }
-            CpuRelax();
-        }
-        // the spin lost: take a claim again and park, as the original code did
-        if (__atomic_add_fetch(lock_count, 1, __ATOMIC_SEQ_CST) == 0) {
+    // Held by another thread: retry the free->held acquire for a bounded spin before claiming,
+    // without a claim outstanding (see above), then claim and park as the original code did.
+    for (int i = 0, spin = CsSpinCount(); i < spin; ++i) {
+        if (__atomic_load_n(lock_count, __ATOMIC_RELAXED) == -1 && take_if_free()) {
             W32(cs + 0x18, me);
             W32(cs + 0x14, 1);
             return 0;
         }
+        CpuRelax();
+    }
+    if (__atomic_add_fetch(lock_count, 1, __ATOMIC_SEQ_CST) == 0) {
+        W32(cs + 0x18, me);
+        W32(cs + 0x14, 1);
+        return 0;
     }
     ObjectRef ev = FromPointer(cs);
     Wait({ev}, false, INT64_MAX, false);
