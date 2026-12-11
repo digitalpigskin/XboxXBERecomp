@@ -276,10 +276,22 @@ LOGR("Exe: /proc/self/exe could not be read");
 
 uint64_t ThreadCpuNs() {
 #if defined(_WIN32)
-    FILETIME c, e, k, u;
-    if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) return 0;
-    auto ft = [](const FILETIME& f) { return (uint64_t(f.dwHighDateTime) << 32 | f.dwLowDateTime) * 100; };
-    return ft(k) + ft(u);
+    // GetThreadTimes counts in scheduler ticks (15.625 ms by default), too coarse for one frame. The thread's
+    // cycle count is exact; it counts TSC ticks, turned into ns by the TSC rate measured once against the
+    // performance counter (the first call sleeps 20 ms for it; diagnostics only).
+    static const double ns_per_cycle = [] {
+        LARGE_INTEGER f, q0, q1;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&q0);
+        const uint64_t t0 = __rdtsc();
+        Sleep(20);
+        QueryPerformanceCounter(&q1);
+        const uint64_t t1 = __rdtsc();
+        return t1 > t0 ? double(q1.QuadPart - q0.QuadPart) * 1e9 / double(f.QuadPart) / double(t1 - t0) : 0.0;
+    }();
+    ULONG64 cycles = 0;
+    if (!QueryThreadCycleTime(GetCurrentThread(), &cycles)) return 0;
+    return uint64_t(double(cycles) * ns_per_cycle);
 #else
     timespec ts{};
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);

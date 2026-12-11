@@ -974,24 +974,33 @@ void TraceTitleFrame(uint64_t paceNs) {
     static const bool on = xbe::Getenv("XBE_VK_TRACE_PACING") != nullptr;
     if (!on) return;
     static uint64_t lastWall = 0, lastCpu = 0, lastWait = 0;
+    static std::thread::id lastThread;
     const uint64_t wall = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                        std::chrono::steady_clock::now().time_since_epoch()).count());
     const uint64_t cpu = app::ThreadCpuNs(), wait = gpu::g_perf_wait_ns.load(std::memory_order_relaxed);
+    // The CPU time is the calling thread's, and the title presents from more than one thread (around loads):
+    // after a change of thread the difference would be between two threads' totals, so there is none.
+    const std::thread::id thread = std::this_thread::get_id();
+    const bool sameThread = lastWall && thread == lastThread && cpu >= lastCpu;
     // the pace sleep that ended this present belongs to the frame just finished
-    if (lastWall && wall - lastWall > 20000000)
-        LOGI("vk-pacing: title frame %u: %.2f ms | title thread cpu %.2f ms, waited on render thread %.2f ms, paced %.2f ms",
-             g_presents.load(), (wall - lastWall) / 1e6, (cpu - lastCpu) / 1e6,
+    if (lastWall && wall - lastWall > 20000000) {
+        char cpuText[32];
+        if (sameThread) std::snprintf(cpuText, sizeof cpuText, "%.2f ms", (cpu - lastCpu) / 1e6);
+        else std::snprintf(cpuText, sizeof cpuText, "n/a (thread changed)");
+        LOGI("vk-pacing: title frame %u: %.2f ms | title thread cpu %s, waited on render thread %.2f ms, paced %.2f ms",
+             g_presents.load(), (wall - lastWall) / 1e6, cpuText,
              wait >= lastWait ? (wait - lastWait) / 1e6 : wait / 1e6, paceNs / 1e6);
+    }
     // and once a second, the title thread's mean CPU per frame, the baseline for the slow ones
     static uint64_t secStart = 0, secCpu = 0, secN = 0, secMaxCpu = 0;
-    if (lastWall) { const uint64_t c = cpu - lastCpu; secCpu += c; secN++; secMaxCpu = std::max(secMaxCpu, c); }
+    if (sameThread) { const uint64_t c = cpu - lastCpu; secCpu += c; secN++; secMaxCpu = std::max(secMaxCpu, c); }
     if (!secStart) secStart = wall;
     if (wall - secStart >= 1000000000 && secN) {
         LOGI("vk-pacing: title %u: %llu frames, cpu mean %.2f ms, max %.2f ms", g_presents.load(),
              (unsigned long long)secN, secCpu / 1e6 / double(secN), secMaxCpu / 1e6);
         secStart = wall; secCpu = secN = secMaxCpu = 0;
     }
-    lastWall = wall; lastCpu = cpu; lastWait = wait;
+    lastWall = wall; lastCpu = cpu; lastWait = wait; lastThread = thread;
 }
 // One frame to the window, shared by D3DDevice_Swap and XDK 3925's D3DDevice_Present (name, for the log): the gamma
 // ramp left pending, the back buffer shown, the frame buffers' memory rotated, the swap count incremented and returned.
