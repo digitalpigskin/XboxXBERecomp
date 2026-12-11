@@ -1935,6 +1935,31 @@ void BuildPsoKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, T
             k.zbias = int32_t(std::lround(BitsF(SimpleState(s, kMDepthOffset)) * 16777215.0f / s.zscale));
             k.zslope = BitsF(SimpleState(s, kMSlopeScale)) * (ds ? float(ds->w) / ds->gw : 1.0f);
         }
+        // XBE_VK_ZBIAS_INDEXED=<index count>:<steps>[,...]: push a triangle draw with exactly that many
+        // indices back by <steps> depth steps (the units of k.zbias) when it tests LESS or LEQUAL and
+        // writes depth. This is for a base layer that later coplanar layers must cover: different
+        // meshes on one plane round to different depths on a host GPU, and the base can win by under a
+        // step. Off unless set; a title may set it as a default for one known mesh.
+        static const std::vector<std::pair<uint32_t, int32_t>> indexedBias = [] {
+            std::vector<std::pair<uint32_t, int32_t>> v;
+            for (const char* p = std::getenv("XBE_VK_ZBIAS_INDEXED"); p && *p;) {
+                char* end = nullptr;
+                const unsigned long n = std::strtoul(p, &end, 0);
+                if (end == p || *end != ':') break;
+                p = end + 1;
+                const long steps = std::strtol(p, &end, 0);
+                if (end == p) break;
+                v.emplace_back(uint32_t(n), int32_t(steps));
+                LOGI("vulkan: depth bias %ld steps on %lu-index triangle draws (XBE_VK_ZBIAS_INDEXED)", steps, n);
+                p = *end == ',' ? end + 1 : end;
+                if (end == p) break;
+            }
+            return v;
+        }();
+        if (!indexedBias.empty() && k.zen && k.zwrite && (k.zfunc == 0x201 || k.zfunc == 0x203) &&
+            a.topology == Topology::Triangles)
+            for (const auto& [n, steps] : indexedBias)
+                if (a.index_count == n) { k.zbias += steps; break; }
     }
     uint32_t cull = s.rs[kRsCullMode]; k.cull = cull != 0 && a.topology == Topology::Triangles; k.ccw = cull == 0x900; k.fill = s.rs[kRsFillMode];
 }
