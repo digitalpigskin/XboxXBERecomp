@@ -787,6 +787,12 @@ void VulkanBackend::Submit(bool wait, VkSemaphore waitSem, VkSemaphore signalSem
     // on a fence that was reset but never submitted; the failure is logged loudly
     // here, once, at its cause (the backend interface returns void).
     VkResult endR = vkEndCommandBuffer(f.cmd); recording_ = false;
+    // The ended segment's descriptor sets and upload allocations die with it: the next
+    // EnsureRecording resets the pool and ring. Forget them now, or a draw whose state
+    // matches the last one reuses the cached set and binds it after that reset (a freed
+    // set: VUID "Invalid VkDescriptorSet"; what it reads depends on the driver).
+    vscValid_ = dcValid_ = setValid_ = false;
+    InvalidateBinds();
     if (endR != VK_SUCCESS) {
         LOGE("vulkan: vkEndCommandBuffer failed %d; segment dropped, fence not marked pending", int(endR));
         DiscardRecordedLate();
