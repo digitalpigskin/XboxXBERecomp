@@ -3332,6 +3332,29 @@ void VulkanBackend::PeriodicCapture(Target* front) {
 }
 void VulkanBackend::Present(const Surface& front) {
     VkPerfScope perfPresent{g_vkPerf.present};
+    // Diagnostic: XBE_VK_TRACE_PACING=1 logs, about once a second, the host time between presents:
+    // how many, their mean and longest, and how many took over 20 ms (a missed 60 Hz frame).
+    // Off by default.
+    if (static const bool pacing = xbe::Getenv("XBE_VK_TRACE_PACING") != nullptr; pacing) {
+        static int64_t last = 0, windowStart = 0;
+        static int count = 0, slow = 0;
+        static double sumMs = 0.0, maxMs = 0.0;
+        const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (last) {
+            const double ms = double(now - last) / 1e6;
+            sumMs += ms; maxMs = std::max(maxMs, ms); count++;
+            if (ms > 20.0) slow++;
+        } else {
+            windowStart = now;
+        }
+        last = now;
+        if (now - windowStart >= 1000000000 && count) {
+            LOGI("vk-pacing: present %llu: %d frames, mean %.2f ms, max %.2f ms, %d over 20 ms",
+                 (unsigned long long)presents_, count, sumMs / count, maxMs, slow);
+            windowStart = now; count = slow = 0; sumMs = maxMs = 0.0;
+        }
+    }
     // Diagnostic: XBE_DUMP_RAM_PATH=<file> + XBE_DUMP_RAM_PRESENT=<n> writes the
     // 64 MiB guest physical RAM (VA 0x80000000) once at that present for offline
     // texture/asset scanning. Off by default, log-only.
