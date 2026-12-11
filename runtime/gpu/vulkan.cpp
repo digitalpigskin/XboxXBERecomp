@@ -1043,7 +1043,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
         g_handles.minImageCount = std::max<uint32_t>(uint32_t(swapImages_.size()), 2);
         g_handles.imageCount = uint32_t(swapImages_.size()); g_handles.msaaSamples = VK_SAMPLE_COUNT_1_BIT; g_handles.surface = surface_;
     }
-    LOGI("vulkan: %ux%u guest, %ux%u window, render scale %.3f, HLSL->SPIR-V by DXC (libdxcompiler) with glslang fallback", width, height, bbW_, bbH_, scale_);
+    LOGI("vulkan: %ux%u guest, %ux%u window, render scale %.3f, HLSL->SPIR-V by %s", width, height, bbW_, bbH_, scale_, SpirvBackendName());
     return true;
 }
 bool VulkanBackend::CreateDeviceAndSwap() {

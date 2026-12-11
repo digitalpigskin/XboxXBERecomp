@@ -230,7 +230,9 @@ bool CompileGlslang(const std::string& hlsl, const char* entry, bool fragment, s
     shader.setEnvInput(glslang::EShSourceHlsl, stage, glslang::EShClientVulkan, 120);
     shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_2);
     shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_5);
-    shader.setEnvTargetHlslFunctionality1();
+    // No setEnvTargetHlslFunctionality1(): it only adds semantic-string decorations (and counter
+    // buffers, unused here) under SPV_GOOGLE_hlsl_functionality1, which the device does not enable
+    // (validation: VUID-VkShaderModuleCreateInfo-pCode-08742).
     shader.setHlslIoMapping(true);
     // HLSL register numbers become bindings, shifted into the layout of the header comment
     shader.setShiftBinding(glslang::EResUbo, 0);
@@ -280,7 +282,9 @@ void SetSpirvCacheDir(std::filesystem::path dir, std::string device_key) {
             c = '_';
     // Old modules were emitted before the glslang descriptor IO mapping was
     // applied. Keep them on disk but never load them under the corrected ABI.
-    g_dir = dir / device_key / "bindings-v2";
+    // bindings-v3: glslang modules no longer declare SPV_GOOGLE_hlsl_functionality1; the key is the
+    // HLSL alone, so the v2 modules that do would otherwise keep loading.
+    g_dir = dir / device_key / "bindings-v3";
 }
 
 void DiscardCachedSpirv(const std::string& hlsl, const char* entry, bool fragment) {
@@ -346,6 +350,18 @@ bool CompileHlslToSpirv(const std::string& hlsl, const char* entry, bool fragmen
     }
     if (!file.empty()) WriteWords(file, words);
     return true;
+}
+
+// the compiler shaders will go to: DXC when its library loads, else glslang
+const char* SpirvBackendName() {
+#ifdef XBE_SPIRV_DXC
+    if (DxcEntry()) return "DXC (libdxcompiler)";
+#endif
+#ifdef XBE_SPIRV_GLSLANG
+    return "glslang (no libdxcompiler found)";
+#else
+    return "none";
+#endif
 }
 
 const char* SpirvCompilerName() {

@@ -31,6 +31,7 @@ void SetSpirvCacheDir(std::filesystem::path dir, std::string device_key);
 
 // "dxc", "glslang", or "none": the compiler the last CompileHlslToSpirv call used (the one the
 // first call picked, after that). For the backend's init log line.
+const char* SpirvBackendName();  // what new shaders compile with: DXC if its library loads, else glslang
 const char* SpirvCompilerName();
 
 }  // namespace gpu
