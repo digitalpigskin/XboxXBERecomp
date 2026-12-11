@@ -72,7 +72,7 @@ VulkanHandles g_handles;
 using VkPerfClock = std::chrono::steady_clock;
 double VkPerfMs(VkPerfClock::time_point t) { return std::chrono::duration<double, std::milli>(VkPerfClock::now() - t).count(); }
 struct VkPerf {
-    double draw = 0, present = 0, clear = 0, copy = 0;
+    double draw = 0, present = 0, clear = 0, copy = 0, texDecode = 0;
     uint64_t draws = 0, skipped = 0, nopipeline = 0, nopipeShader = 0, nopipePso = 0, nopipeSet = 0, staleAlloc = 0, verts = 0, raw = 0;
     uint64_t upload = 0, overflow = 0, texups = 0, texupBytes = 0, newtex = 0;
     uint64_t targets = 0, rtups = 0, syncs = 0, shaders = 0, psos = 0, clears = 0, copies = 0;
@@ -1446,7 +1446,8 @@ void VulkanBackend::UploadTexImage(Tex& tx, const TextureDesc& d, const FormatIn
     Transition(tx.res, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     uint32_t faces = d.cube ? 6 : 1; std::vector<uint8_t> px;
     for (uint32_t f = 0; f < faces; f++) for (uint32_t l = 0; l < tx.levels; l++) {
-        uint32_t pitch = 0; DecodeLevel(d, l, f, p, colours, px, pitch);
+        uint32_t pitch = 0;
+        { VkPerfScope ps{g_vkPerf.texDecode}; DecodeLevel(d, l, f, p, colours, px, pitch); }
         if (px.empty()) continue;
         g_vkPerf.texups++; g_vkPerf.texupBytes += px.size();
         uint32_t lw = std::max(1u, d.width >> l), lh = std::max(1u, d.height >> l);
@@ -3338,22 +3339,42 @@ void VulkanBackend::PeriodicCapture(Target* front) {
 void VulkanBackend::Present(const Surface& front) {
     VkPerfScope perfPresent{g_vkPerf.present};
     // Diagnostic: XBE_VK_TRACE_PACING=1 logs, about once a second, the host time between presents:
-    // how many, their mean and longest, and how many took over 20 ms (a missed 60 Hz frame).
+    // how many, their mean and longest, and how many took over 20 ms (a missed 60 Hz frame), and
+    // each interval over 20 ms on its own line.
     // Off by default.
     if (static const bool pacing = xbe::Getenv("XBE_VK_TRACE_PACING") != nullptr; pacing) {
         static int64_t last = 0, windowStart = 0;
         static int count = 0, slow = 0;
         static double sumMs = 0.0, maxMs = 0.0;
+        static VkPerf prevPerf; static uint64_t prevWait = 0;
         const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch()).count();
         if (last) {
             const double ms = double(now - last) / 1e6;
             sumMs += ms; maxMs = std::max(maxMs, ms); count++;
-            if (ms > 20.0) slow++;
+            // each slow one is logged too, with the log's timestamp, to line it up with what the game did
+            // each slow one is logged too, with the log's timestamp and what that frame did (counter
+            // deltas since the previous present), to line it up with what the game did
+            if (ms > 20.0) {
+                slow++;
+                const VkPerf& p = g_vkPerf;
+                // LogPerf (XBE_PERF) zeroes the counters once a second: a counter below its last
+                // value has been reset, so its delta is the counter itself
+                auto d = [](auto cur, auto prev) { return cur >= prev ? cur - prev : cur; };
+                const uint64_t wait = g_perf_wait_ns.load(std::memory_order_relaxed);
+                LOGI("vk-pacing: slow present %llu: %.2f ms | this frame: %llu draws, %llu shaders, %llu psos, "
+                     "%llu tex uploads (%llu new, decode %.2f ms), %.2f MB upload, host draw %.2f ms, present %.2f ms, title waited %.2f ms",
+                     (unsigned long long)presents_, ms, (unsigned long long)d(p.draws, prevPerf.draws),
+                     (unsigned long long)d(p.shaders, prevPerf.shaders), (unsigned long long)d(p.psos, prevPerf.psos),
+                     (unsigned long long)d(p.texups, prevPerf.texups), (unsigned long long)d(p.newtex, prevPerf.newtex), d(p.texDecode, prevPerf.texDecode),
+                     double(d(p.upload, prevPerf.upload)) / 1048576.0, d(p.draw, prevPerf.draw),
+                     d(p.present, prevPerf.present), double(d(wait, prevWait)) / 1e6);
+            }
         } else {
             windowStart = now;
         }
         last = now;
+        prevPerf = g_vkPerf; prevWait = g_perf_wait_ns.load(std::memory_order_relaxed);
         if (now - windowStart >= 1000000000 && count) {
             LOGI("vk-pacing: present %llu: %d frames, mean %.2f ms, max %.2f ms, %d over 20 ms",
                  (unsigned long long)presents_, count, sumMs / count, maxMs, slow);

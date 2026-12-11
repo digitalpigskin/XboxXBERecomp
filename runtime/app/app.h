@@ -37,6 +37,7 @@ void Load();
 void Save();
 void LogSettings();  // every setting, as the settings file has them
 void LogSystem();    // the machine and the settings, at a run's start
+uint64_t ThreadCpuNs();  // CPU time the calling thread has used, in ns (diagnostics)
 void ApplyDisplay();  // any thread
 struct Mode {
     uint32_t width, height;

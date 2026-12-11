@@ -967,6 +967,32 @@ HLE_STDCALL(D3DDevice_GetDepthStencilSurface, 1) {
 }
 
 namespace {
+// Diagnostic, with XBE_VK_TRACE_PACING: a title frame (present to present) over 20 ms is logged with how it
+// was spent on the title's thread: its own CPU time, waits for the render thread, and the frame limiter's
+// sleep. CPU near the whole interval means the title's own work (the recompiled game code) made it long.
+void TraceTitleFrame(uint64_t paceNs) {
+    static const bool on = xbe::Getenv("XBE_VK_TRACE_PACING") != nullptr;
+    if (!on) return;
+    static uint64_t lastWall = 0, lastCpu = 0, lastWait = 0;
+    const uint64_t wall = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch()).count());
+    const uint64_t cpu = app::ThreadCpuNs(), wait = gpu::g_perf_wait_ns.load(std::memory_order_relaxed);
+    // the pace sleep that ended this present belongs to the frame just finished
+    if (lastWall && wall - lastWall > 20000000)
+        LOGI("vk-pacing: title frame %u: %.2f ms | title thread cpu %.2f ms, waited on render thread %.2f ms, paced %.2f ms",
+             g_presents.load(), (wall - lastWall) / 1e6, (cpu - lastCpu) / 1e6,
+             wait >= lastWait ? (wait - lastWait) / 1e6 : wait / 1e6, paceNs / 1e6);
+    // and once a second, the title thread's mean CPU per frame, the baseline for the slow ones
+    static uint64_t secStart = 0, secCpu = 0, secN = 0, secMaxCpu = 0;
+    if (lastWall) { const uint64_t c = cpu - lastCpu; secCpu += c; secN++; secMaxCpu = std::max(secMaxCpu, c); }
+    if (!secStart) secStart = wall;
+    if (wall - secStart >= 1000000000 && secN) {
+        LOGI("vk-pacing: title %u: %llu frames, cpu mean %.2f ms, max %.2f ms", g_presents.load(),
+             (unsigned long long)secN, secCpu / 1e6 / double(secN), secMaxCpu / 1e6);
+        secStart = wall; secCpu = secN = secMaxCpu = 0;
+    }
+    lastWall = wall; lastCpu = cpu; lastWait = wait;
+}
 // One frame to the window, shared by D3DDevice_Swap and XDK 3925's D3DDevice_Present (name, for the log): the gamma
 // ramp left pending, the back buffer shown, the frame buffers' memory rotated, the swap count incremented and returned.
 uint32_t PresentFrame(const char* name) {
@@ -999,7 +1025,9 @@ uint32_t PresentFrame(const char* name) {
         }
     }
     if (g_backend) g_backend->Present(SurfaceOf(g_buffers[1]));
+    const auto paceStart = std::chrono::steady_clock::now();
     app::Pace();
+    TraceTitleFrame(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - paceStart).count()));
     // like the XDK, the surfaces stay put and their memory rotates: titles keep back buffer pointers and copy its data
     uint32_t last = g_buffers[g_buffer_count - 1], data = R32(last + 4), lk = R32(last + 8);
     for (uint32_t i = g_buffer_count - 1; i > 0; i--) {
