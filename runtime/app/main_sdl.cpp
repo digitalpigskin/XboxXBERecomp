@@ -35,6 +35,7 @@
 #include <cwchar>
 #include <SDL3/SDL_main.h>
 #else
+#include <sys/prctl.h>
 #include <unistd.h>
 #include <ucontext.h>
 #endif
@@ -543,6 +544,11 @@ int main(int argc, char** argv) {
     crash.sa_sigaction = &app::CrashHandler;
     crash.sa_flags = SA_SIGINFO;
     for (int sig : {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(sig, &crash, nullptr);
+    // XBE_ALLOW_PTRACE=1 (diagnostic, off by default): let any process of this user attach
+    // (eu-stack, gdb, perf with call stacks) under Yama ptrace_scope 1, which otherwise allows
+    // only an ancestor. For sampling where the time goes without running as root.
+    if (const char* v = std::getenv("XBE_ALLOW_PTRACE"); v && *v == '1')
+        prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
 #endif
     // One log a session: a relaunch into another image carries on its predecessor's.
     bool relaunched = app::Relaunched();
