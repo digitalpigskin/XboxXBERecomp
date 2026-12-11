@@ -665,18 +665,13 @@ int main(int argc, char** argv) {
         app::CacheMouseState();  // D11: sample SDL mouse state here, on the window thread
         app::TryInitImGuiVulkan();
     }
-    // Vulkan teardown handshake (the one main_sdl change in the present fix): the
-    // render thread records ImGui draw data into the backend's command buffers, so
-    // ImGui's pipeline can still be in flight here. Wait for the device to go idle
-    // before ImGui destroys it - validation otherwise reports vkDestroyPipeline
-    // on a pipeline still in use by a command buffer at shutdown.
-    if (app::g_imgui_vulkan.load(std::memory_order_relaxed)) {
-        const gpu::VulkanHandles& vh = gpu::GetVulkanHandles();
-        if (vh.device != VK_NULL_HANDLE) vkDeviceWaitIdle(vh.device);
-        ImGui_ImplVulkan_Shutdown();
-    }
-    if (app::g_imgui_sdl.load(std::memory_order_relaxed)) ImGui_ImplSDL3_Shutdown();
-    ImGui::DestroyContext();
+    // No ImGui teardown here: the render thread keeps presenting, and draws the
+    // UI under UiLock, until kernel::Shutdown's _Exit below ends the process.
+    // Shutting ImGui down from this thread (as an earlier version did, to keep
+    // vkDestroyPipeline off in-flight command buffers) freed the context and
+    // ImGui's Vulkan objects while the render thread could still be using them,
+    // and about one windowed quit in four logged a segfault on the render
+    // thread. Nothing destroyed, nothing to race; the OS reclaims it all.
     // The instance and surface belong to the Vulkan backend and die with it
     // in kernel::Shutdown; the window is the process's, exiting with it.
     logx::Flush();
