@@ -232,7 +232,13 @@ const char* kVsEpilogue = R"(
     if (abs(p.y - (surf.y - 0.5)) < 1e-3) p.y = surf.y;
     q.x = p.x * 2 / surf.x - 1;
     q.y = 1 - p.y * 2 / surf.y;
+#ifdef XBE_VS_REVERSED_DEPTH
+    // reversed depth (near 1, far 0): zscale - z is exact for the console's integer depths, and float32 keeps
+    // its precision near 0, so coplanar layers a step or two apart near the far plane keep their order (#81)
+    q.z = (surf.w - p.z) * surf.z;
+#else
     q.z = p.z * surf.z;
+#endif
     q.xyz *= p.w;
     q.w = p.w;
     o.pos = q;
@@ -811,6 +817,9 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     if (pretransformed) return s + kVsEpilogue;
     s += R"(
     VOut o;
+#ifdef XBE_VS_REVERSED_DEPTH
+    cp.z = cp.w - cp.z;
+#endif
     // like the pretransformed ones, target sized passes end half a console pixel short of the far edges
     float2 sp = (float2(cp.x, -cp.y) / cp.w + 1) * 0.5 * surf.xy;
     if (abs(sp.x - (surf.x - 0.5)) < 1e-3) cp.x = cp.w;
