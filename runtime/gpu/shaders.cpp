@@ -555,7 +555,11 @@ std::string ShaderHooks::Shadow() const {
     return R"(// the sampler compares, a linear filter blends the four results like the console does
 float4 shadow(Texture2D<float> t, SamplerComparisonState s, float2 uv, float z, int fmt, float2 px, float2 size) {
     float mx = fmt == 2 ? 65535.0 : 16777215.0;
+#ifdef XBE_PS_REVERSED_DEPTH
+    return t.SampleCmpLevelZero(s, uv, 1 - clamp(z, 0, mx) / mx).xxxx;  // the host buffer holds 1 - z
+#else
     return t.SampleCmpLevelZero(s, uv, clamp(z, 0, mx) / mx).xxxx;
+#endif
 }
 )";
 }

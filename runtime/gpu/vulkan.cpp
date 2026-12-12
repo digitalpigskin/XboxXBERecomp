@@ -178,7 +178,8 @@ VkCompareOp CmpOp(uint32_t v) { return VkCompareOp(v >= 0x200 && v <= 0x207 ? v 
 // their depths a few 24-bit steps from the far plane, where a float32 step is as large as a console one, so the
 // clip and divide arithmetic flipped coplanar layers drawn 2 steps apart (#81); near 0 float32 has precision to
 // spare. Vertex shaders write the reversed depth (XBE_VS_REVERSED_DEPTH), ordered depth tests swap direction,
-// depth clears store 1 - z and depth bias changes sign.
+// depth clears store 1 - z, depth bias changes sign, and shadow compares flip their reference
+// (XBE_PS_REVERSED_DEPTH) and swap direction. Depth is never read back to guest memory.
 bool ReversedDepth() {
     static const bool on = [] { const char* v = XBE_GETENV("XBE_VK_REVERSED_Z"); return !(v && *v == '0'); }();
     return on;
@@ -1278,7 +1279,7 @@ bool VulkanBackend::BindTargets(const State& s) {
 VkShaderModule VulkanBackend::CompileModule(const std::string& hlsl, const char* entry, bool fragment, uint64_t& hash) {
     // A vertex shader drawn as a point list must write PointSize (VUID-VkGraphicsPipelineCreateInfo-topology-08773).
     // 1 pixel, as on the D3D12 path; shaders.cpp adds the output under this define, so pixel shaders are unchanged.
-    const std::string src = fragment ? hlsl
+    const std::string src = fragment ? (ReversedDepth() ? "#define XBE_PS_REVERSED_DEPTH 1\n" + hlsl : hlsl)
                                      : std::string("#define XBE_VS_POINTSIZE 1\n") +
                                            (ReversedDepth() ? "#define XBE_VS_REVERSED_DEPTH 1\n" : "") + hlsl;
     uint64_t seed = Hash(entry, std::strlen(entry), fragment ? 0x7073ull : 0x7673ull);
@@ -1663,7 +1664,7 @@ VkSampler VulkanBackend::StageSamplerFor(const State& s, int i, const DrawTextur
     if (an > 1 && anisotropy_) { ci.anisotropyEnable = VK_TRUE; ci.maxAnisotropy = std::min<uint32_t>(an, 16); }
     if (stages.info[i].shadow) {
         static const uint8_t swap[8] = {0, 4, 2, 6, 1, 5, 3, 7};
-        ci.compareEnable = VK_TRUE; ci.compareOp = VkCompareOp(swap[CmpIndex(s.rs[kRsShadowFunc])]);
+        ci.compareEnable = VK_TRUE; ci.compareOp = DepthCmpOp(0x200 + swap[CmpIndex(s.rs[kRsShadowFunc])]);  // reference and stored value are both 1 - z
         ci.magFilter = ci.minFilter = (lin(t[kTssMinFilter]) || lin(t[kTssMagFilter])) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
         ci.anisotropyEnable = VK_FALSE;
     }
