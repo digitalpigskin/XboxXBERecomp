@@ -3,7 +3,8 @@
 #pragma once
 #include <atomic>
 namespace gpu {
-extern std::atomic<bool> g_gateShot;
+// inline, so every host has it: only vulkan.cpp acts on it, but the game can ask from any host
+inline std::atomic<bool> g_gateShot{false};
 inline void RequestGateShot() { g_gateShot.store(true, std::memory_order_release); }
 inline bool TakeGateShot() { return g_gateShot.exchange(false, std::memory_order_acq_rel); }
 inline bool PeekGateShot() { return g_gateShot.load(std::memory_order_acquire); }

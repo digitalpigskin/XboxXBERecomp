@@ -49,7 +49,6 @@
 #include "kernel/memory.h"
 
 namespace gpu {
-std::atomic<bool> g_gateShot{false};
 namespace {
 
 constexpr int kFrames = 3;
