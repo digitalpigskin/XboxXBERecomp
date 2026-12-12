@@ -225,6 +225,10 @@ bool RunLauncher() {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             ImGui_ImplSDL3_ProcessEvent(&e);
+            if (e.type == SDL_EVENT_GAMEPAD_ADDED) {
+                const char* name = SDL_GetGamepadNameForID(e.gdevice.which);
+                LOGR("launcher: pad %u: %s", unsigned(e.gdevice.which), name ? name : "(unnamed)");
+            }
             if (e.type == SDL_EVENT_QUIT || (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == SDL_GetWindowID(window)))
                 launcher.state = 2;
         }
