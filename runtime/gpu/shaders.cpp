@@ -232,7 +232,13 @@ const char* kVsEpilogue = R"(
     if (abs(p.y - (surf.y - 0.5)) < 1e-3) p.y = surf.y;
     q.x = p.x * 2 / surf.x - 1;
     q.y = 1 - p.y * 2 / surf.y;
+#ifdef XBE_VS_REVERSED_DEPTH
+    // reversed depth (near 1, far 0): zscale - z is exact for the console's integer depths, and float32 keeps
+    // its precision near 0, so coplanar layers a step or two apart near the far plane keep their order (#81)
+    q.z = (surf.w - p.z) * surf.z;
+#else
     q.z = p.z * surf.z;
+#endif
     q.xyz *= p.w;
     q.w = p.w;
     o.pos = q;
@@ -549,7 +555,11 @@ std::string ShaderHooks::Shadow() const {
     return R"(// the sampler compares, a linear filter blends the four results like the console does
 float4 shadow(Texture2D<float> t, SamplerComparisonState s, float2 uv, float z, int fmt, float2 px, float2 size) {
     float mx = fmt == 2 ? 65535.0 : 16777215.0;
+#ifdef XBE_PS_REVERSED_DEPTH
+    return t.SampleCmpLevelZero(s, uv, 1 - clamp(z, 0, mx) / mx).xxxx;  // the host buffer holds 1 - z
+#else
     return t.SampleCmpLevelZero(s, uv, clamp(z, 0, mx) / mx).xxxx;
+#endif
 }
 )";
 }
@@ -811,6 +821,10 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     if (pretransformed) return s + kVsEpilogue;
     s += R"(
     VOut o;
+    const float fogz = abs(cp.z);  // fixed-function fog reads the console's eye depth, before any reversal
+#ifdef XBE_VS_REVERSED_DEPTH
+    cp.z = cp.w - cp.z;
+#endif
     // like the pretransformed ones, target sized passes end half a console pixel short of the far edges
     float2 sp = (float2(cp.x, -cp.y) / cp.w + 1) * 0.5 * surf.xy;
     if (abs(sp.x - (surf.x - 0.5)) < 1e-3) cp.x = cp.w;
@@ -824,7 +838,7 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     o.tc1 = oT1;
     o.tc2 = oT2;
     o.tc3 = oT3;
-    o.fogamt = fogfactor(abs(cp.z));
+    o.fogamt = fogfactor(fogz);
 #ifdef XBE_VS_POINTSIZE
     o.psize = 1;
 #endif

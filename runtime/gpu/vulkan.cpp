@@ -174,6 +174,29 @@ VkBlendOp BlendOpVk(uint32_t v) {
     }
 }
 VkCompareOp CmpOp(uint32_t v) { return VkCompareOp(v >= 0x200 && v <= 0x207 ? v - 0x200 : 7); }
+// XBE_VK_REVERSED_Z=0 turns off reversed depth (Vulkan backend only; on by default; D3D12 keeps normal depth):
+// the host depth buffer holds 1 - z (near 1, far 0). Titles keep
+// their depths a few 24-bit steps from the far plane, where a float32 step is as large as a console one, so the
+// clip and divide arithmetic flipped coplanar layers drawn 2 steps apart (#81); near 0 float32 has precision to
+// spare. Vertex shaders write the reversed depth (XBE_VS_REVERSED_DEPTH), ordered depth tests swap direction,
+// depth clears store 1 - z, depth bias changes sign, and shadow compares flip their reference
+// (XBE_PS_REVERSED_DEPTH) and swap direction. Depth is never read back to guest memory.
+bool ReversedDepth() {
+    static const bool on = [] { const char* v = XBE_GETENV("XBE_VK_REVERSED_Z"); return !(v && *v == '0'); }();  // XBE_VK_REVERSED_Z=0: normal depth; Vulkan only, reversed by default (#81)
+    return on;
+}
+VkCompareOp DepthCmpOp(uint32_t v) {
+    const VkCompareOp op = CmpOp(v);
+    if (!ReversedDepth()) return op;
+    switch (op) {
+    case VK_COMPARE_OP_LESS: return VK_COMPARE_OP_GREATER;
+    case VK_COMPARE_OP_LESS_OR_EQUAL: return VK_COMPARE_OP_GREATER_OR_EQUAL;
+    case VK_COMPARE_OP_GREATER: return VK_COMPARE_OP_LESS;
+    case VK_COMPARE_OP_GREATER_OR_EQUAL: return VK_COMPARE_OP_LESS_OR_EQUAL;
+    default: return op;
+    }
+}
+float HostDepth(float z) { return ReversedDepth() ? 1.0f - z : z; }
 uint32_t CmpIndex(uint32_t v) { return v >= 0x200 && v <= 0x207 ? v - 0x200 : 7; }
 VkStencilOp StencilOpVk(uint32_t v) {
     switch (v) {
@@ -1227,7 +1250,7 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     t.data = slot.data; t.bytes = depth ? slot.gw * slot.gh * 4 : GuestPitch(slot.gw) * slot.gh;
     if (depth) {
         Transition(t.res, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkImageSubresourceRange range{VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT), 0, 1, 0, 1}; VkClearDepthStencilValue v{1.0f, 0};
+        VkImageSubresourceRange range{VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT), 0, 1, 0, 1}; VkClearDepthStencilValue v{HostDepth(1.0f), 0};
         vkCmdClearDepthStencilImage(Cmd(), t.res.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &range);
         Transition(t.res, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     } else {
@@ -1257,7 +1280,9 @@ bool VulkanBackend::BindTargets(const State& s) {
 VkShaderModule VulkanBackend::CompileModule(const std::string& hlsl, const char* entry, bool fragment, uint64_t& hash) {
     // A vertex shader drawn as a point list must write PointSize (VUID-VkGraphicsPipelineCreateInfo-topology-08773).
     // 1 pixel, as on the D3D12 path; shaders.cpp adds the output under this define, so pixel shaders are unchanged.
-    const std::string src = fragment ? hlsl : "#define XBE_VS_POINTSIZE 1\n" + hlsl;
+    const std::string src = fragment ? (ReversedDepth() ? "#define XBE_PS_REVERSED_DEPTH 1\n" + hlsl : hlsl)
+                                     : std::string("#define XBE_VS_POINTSIZE 1\n") +
+                                           (ReversedDepth() ? "#define XBE_VS_REVERSED_DEPTH 1\n" : "") + hlsl;
     uint64_t seed = Hash(entry, std::strlen(entry), fragment ? 0x7073ull : 0x7673ull);
     hash = Hash(src.data(), src.size(), seed);
     auto it = modules_.find(hash); if (it != modules_.end()) return it->second;
@@ -1348,12 +1373,13 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
     // D32F at the depths a scene uses (z in [0.5, 1): r = 2^-24), and 256 of them for a D16 fallback.
     if (k.zbias || k.zslope != 0) {
         rs.depthBiasEnable = VK_TRUE;
-        rs.depthBiasConstantFactor = float(k.zbias) / (depthFormat_ == VK_FORMAT_D16_UNORM ? 256.0f : 1.0f);
-        rs.depthBiasSlopeFactor = k.zslope;
+        const float sign = ReversedDepth() ? -1.0f : 1.0f;  // a push back is toward 0 in reversed depth
+        rs.depthBiasConstantFactor = sign * float(k.zbias) / (depthFormat_ == VK_FORMAT_D16_UNORM ? 256.0f : 1.0f);
+        rs.depthBiasSlopeFactor = sign * k.zslope;
     }
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO}; ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    dss.depthTestEnable = k.zen; dss.depthWriteEnable = k.zwrite; dss.depthCompareOp = CmpOp(k.zfunc); dss.stencilTestEnable = k.sten;
+    dss.depthTestEnable = k.zen; dss.depthWriteEnable = k.zwrite; dss.depthCompareOp = DepthCmpOp(k.zfunc); dss.stencilTestEnable = k.sten;
     VkStencilOpState sop{}; sop.failOp = StencilOpVk(k.sfail); sop.depthFailOp = StencilOpVk(k.szfail); sop.passOp = StencilOpVk(k.spass);
     sop.compareOp = CmpOp(k.sfunc); sop.compareMask = k.smask; sop.writeMask = k.swmask; sop.reference = k.sref;
     dss.front = dss.back = sop;
@@ -1639,7 +1665,7 @@ VkSampler VulkanBackend::StageSamplerFor(const State& s, int i, const DrawTextur
     if (an > 1 && anisotropy_) { ci.anisotropyEnable = VK_TRUE; ci.maxAnisotropy = std::min<uint32_t>(an, 16); }
     if (stages.info[i].shadow) {
         static const uint8_t swap[8] = {0, 4, 2, 6, 1, 5, 3, 7};
-        ci.compareEnable = VK_TRUE; ci.compareOp = VkCompareOp(swap[CmpIndex(s.rs[kRsShadowFunc])]);
+        ci.compareEnable = VK_TRUE; ci.compareOp = DepthCmpOp(0x200 + swap[CmpIndex(s.rs[kRsShadowFunc])]);  // reference and stored value are both 1 - z
         ci.magFilter = ci.minFilter = (lin(t[kTssMinFilter]) || lin(t[kTssMagFilter])) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
         ci.anisotropyEnable = VK_FALSE;
     }
@@ -1658,7 +1684,7 @@ void TransposeC(const float* m, float* o) { for (int r = 0; r < 4; r++) for (int
 void VulkanBackend::FillConstants(const State& s, const DrawShaders& sh, const DrawTextures& stages, GuestExtent size, DrawConstants& c) {
     // a vertex program's screen space positions are the render target's pixels, SuperSampleScale of them to each of
     // the frame's on a supersampled back buffer; fixed function and pretransformed positions stay in the frame's
-    c.surf[0] = float(size.w) * (sh.prog ? s.super_x : 1.0f); c.surf[1] = float(size.h) * (sh.prog ? s.super_y : 1.0f); c.surf[2] = 1.0f / s.zscale;
+    c.surf[0] = float(size.w) * (sh.prog ? s.super_x : 1.0f); c.surf[1] = float(size.h) * (sh.prog ? s.super_y : 1.0f); c.surf[2] = 1.0f / s.zscale; c.surf[3] = s.zscale;
     for (int i = 0; i < 4; i++) c.texscale[i][0] = c.texscale[i][1] = c.texscale[i][2] = c.texscale[i][3] = 1.0f;
     ColorF(s.rs[kRsFogColor], c.fog_color);
     c.misc[0] = float(SimpleState(s, kMAlphaRef) & 0xFF);
@@ -2928,7 +2954,7 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
             if (t->depth) {
                 if (flags & kClearZ) a.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
                 if (flags & kClearStencil) a.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
-                a.clearValue.depthStencil = {std::clamp(z, 0.0f, 1.0f), stencil & 0xFF};
+                a.clearValue.depthStencil = {HostDepth(std::clamp(z, 0.0f, 1.0f)), stencil & 0xFF};
             } else {
                 // kClearTarget (0xF0) is the full ARGB mask; a partial mask clear is done as a
                 // full clear here (ClearAttachments has no channel mask) - the full mask is
