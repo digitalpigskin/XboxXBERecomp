@@ -585,6 +585,28 @@ uint64_t Hash(const void* p, size_t n, uint64_t h) {
     return mix(seed ^ k0, uint64_t(n) ^ k1);
 }
 
+uint64_t HashBulk(const void* p, size_t n, uint64_t h) {
+    // Hash's one chain waits on each multiply; four chains keep the multiplier busy
+    constexpr uint64_t k0 = 0x9E3779B97F4A7C15ull, k1 = 0xE7037ED1A0B428DBull;
+    auto mix = [](uint64_t a, uint64_t b) {
+        unsigned __int128 r = static_cast<unsigned __int128>(a) * b;
+        return uint64_t(r) ^ uint64_t(r >> 64);
+    };
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    uint64_t s0 = h ^ k0, s1 = h ^ k1, s2 = ~h ^ k0, s3 = ~h ^ k1;
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        uint64_t x[8];
+        std::memcpy(x, b + i, sizeof(x));
+        s0 = mix(x[0] ^ k1, x[1] ^ s0);
+        s1 = mix(x[2] ^ k1, x[3] ^ s1);
+        s2 = mix(x[4] ^ k1, x[5] ^ s2);
+        s3 = mix(x[6] ^ k1, x[7] ^ s3);
+    }
+    // h again here: below 64 bytes no lane runs, s0 ^ s2 and s1 ^ s3 are both ~0, and h would drop out
+    return Hash(b + i, n - i, mix(s0 ^ s2 ^ h, s1 ^ s3 ^ uint64_t(n)));
+}
+
 PixelKey MakePixelKey(const State& s, const TexInfo tex[4]) {
     PixelKey k;
     std::memset(&k, 0, sizeof(k));

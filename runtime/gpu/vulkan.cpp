@@ -221,7 +221,7 @@ bool LowPhysical(uint32_t data) { return data >= mem::kContiguousBase && data < 
 uint64_t MemSig(uint32_t data, uint32_t total) {
     const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(data));
     uint64_t sig = Hash(&total, sizeof(total));
-    if (total <= 65536) return Hash(p, total, sig);
+    if (total <= 65536) return HashBulk(p, total, sig);
     for (uint32_t i = 0; i < 64; i++) sig = Hash(p + uint64_t(total - 64) * i / 63, 64, sig);
     return sig;
 }
@@ -1461,7 +1461,7 @@ void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePale
     uint32_t sizeCode = kernel::R32(header) >> 30;
     size_t bytes = (std::size(palette.colours) >> sizeCode) * sizeof(uint32_t);
     std::memcpy(palette.colours, kernel::HostPtr(palette.va), bytes);
-    palette.hash = Hash(palette.colours, sizeof(palette.colours));
+    palette.hash = HashBulk(palette.colours, sizeof(palette.colours));
     if (xbe::Getenv("XBE_VK_DEBUG_TEX")) {
         static int n = 0;
         if (n++ < 8)

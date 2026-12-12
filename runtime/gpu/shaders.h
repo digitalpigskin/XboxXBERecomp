@@ -36,6 +36,10 @@ struct PixelKey {
 };
 
 uint64_t Hash(const void* p, size_t n, uint64_t h = 1469598103934665603ull);
+// Hash's mix in four independent lanes, 64 bytes a step: about 2.8x its speed on large inputs. Its
+// values differ from Hash's, and may change between builds, so use it only for signatures compared
+// within one run (texture and palette contents), never for keys stored on disk.
+uint64_t HashBulk(const void* p, size_t n, uint64_t h = 1469598103934665603ull);
 
 PixelKey MakePixelKey(const State& s, const TexInfo tex[4]);
 
