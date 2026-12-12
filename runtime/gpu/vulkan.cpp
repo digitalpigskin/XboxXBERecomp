@@ -182,7 +182,7 @@ VkCompareOp CmpOp(uint32_t v) { return VkCompareOp(v >= 0x200 && v <= 0x207 ? v 
 // depth clears store 1 - z, depth bias changes sign, and shadow compares flip their reference
 // (XBE_PS_REVERSED_DEPTH) and swap direction. Depth is never read back to guest memory.
 bool ReversedDepth() {
-    static const bool on = [] { const char* v = XBE_GETENV("XBE_VK_REVERSED_Z"); return !(v && *v == '0'); }();
+    static const bool on = [] { const char* v = XBE_GETENV("XBE_VK_REVERSED_Z"); return !(v && *v == '0'); }();  // XBE_VK_REVERSED_Z=0: normal depth; Vulkan only, reversed by default (#81)
     return on;
 }
 VkCompareOp DepthCmpOp(uint32_t v) {
