@@ -482,7 +482,10 @@ private:
     VkViewport boundViewport_{}; VkRect2D boundScissor_{}; bool boundVpValid_ = false, boundScValid_ = false;
     // The geometry the last draw uploaded. The arena's draws are a few vertices each and runs of them
     // repeat one buffer, so re-uploading and re-binding it per draw cost 5 ms a frame.
-    struct VbCache { const void* src = nullptr; uint32_t bytes = 0; Alloc alloc{}; };
+    // The comparison reads a CPU copy of what was uploaded, not the upload ring: the ring is host-visible
+    // memory, write-combined and uncached on AMD, where reading it back cost ~3 ms a field frame on a
+    // Ryzen 2200G (Vega 8).
+    struct VbCache { const void* src = nullptr; uint32_t bytes = 0; Alloc alloc{}; std::vector<uint8_t> copy; };
     std::array<VbCache, 16> vbLast_{}; uint32_t vbCount_ = 0; bool vbValid_ = false;
     void InvalidateBinds() {
         boundPipeline_ = VK_NULL_HANDLE; boundSet_ = VK_NULL_HANDLE;
@@ -1869,13 +1872,15 @@ void VulkanBackend::DrawGeometry(const Assembled& a) {
     bool sameVb = vbValid_ && vbCount_ == a.buffer_count;
     for (uint32_t i = 0; sameVb && i < a.buffer_count; i++)
         sameVb = vbLast_[i].src == a.buffers[i].src && vbLast_[i].bytes == a.buffers[i].bytes &&
-                 std::memcmp(vbLast_[i].alloc.cpu, a.buffers[i].src, a.buffers[i].bytes) == 0;
+                 std::memcmp(vbLast_[i].copy.data(), a.buffers[i].src, a.buffers[i].bytes) == 0;
     if (!sameVb) {
         VkBuffer bufs[16]; VkDeviceSize offs[16]{};
         for (uint32_t i = 0; i < a.buffer_count; i++) {
             Alloc vb = UploadAlloc(a.buffers[i].bytes, 16); if (!vb.cpu) { vbValid_ = false; return; }
             std::memcpy(vb.cpu, a.buffers[i].src, a.buffers[i].bytes); bufs[i] = vb.buffer; offs[i] = vb.off;
-            vbLast_[i] = {a.buffers[i].src, a.buffers[i].bytes, vb};
+            VbCache& c = vbLast_[i];
+            c.src = a.buffers[i].src; c.bytes = a.buffers[i].bytes; c.alloc = vb;
+            c.copy.assign(static_cast<const uint8_t*>(a.buffers[i].src), static_cast<const uint8_t*>(a.buffers[i].src) + a.buffers[i].bytes);
         }
         if (a.buffer_count) vkCmdBindVertexBuffers(Cmd(), 0, a.buffer_count, bufs, offs);
         vbCount_ = a.buffer_count; vbValid_ = true;
