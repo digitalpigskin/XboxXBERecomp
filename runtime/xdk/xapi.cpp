@@ -94,24 +94,6 @@ HLE_STDCALL(XInputClose, 1) {
     return 0;
 }
 
-#include <atomic>
-#include <chrono>
-static std::atomic<bool> g_pad_suppress{false};
-static std::atomic<int64_t> g_suppress_start_ms{0};
-void PadSuppressSet(bool on) {
-    using namespace std::chrono;
-    g_pad_suppress = on;
-    g_suppress_start_ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-}
-int g_teamsel_stage2 = 0;
-bool PadSuppressActive() {
-    if (!g_pad_suppress) return false;
-    using namespace std::chrono;
-    const int64_t now = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-    if (now - g_suppress_start_ms.load() > 70000) { g_pad_suppress = false; return false; }
-    return true;
-}
-
 HLE_STDCALL(XInputGetState, 2) {
     uint32_t port;
     {
@@ -121,52 +103,6 @@ HLE_STDCALL(XInputGetState, 2) {
         port = it->second.port;
     }
     input::Pad p = input::Poll(int(port));
-    {
-        // Guest-side armed A: once the away-team value (set at stage one) is
-        // non-zero, fire A for 2 polls the first time it reads the target.
-        static const char* armEnv = std::getenv("XBE_ARM_A_TEAM");
-        static unsigned lastTeam = 0, transitions = 0, neutralPolls = 0;
-        static int aHold = 0, aAttempts = 0, aCooldown = 0;
-        static bool aStarted = false, scrollStarted = false;
-        if (armEnv && port == 0) {
-            const unsigned target = (unsigned)std::strtoul(armEnv, nullptr, 0);
-            const unsigned team = R32(0x466640u);
-            if (team != 0) {
-                if (!aStarted) { aStarted = true; PadSuppressSet(true); LOGE("SUPPRESS_START team=%u", team); }
-            } else if (aStarted) {
-                PadSuppressSet(false); LOGE("SUPPRESS_END reason=screen_exit");
-                aStarted = false;
-            }
-            if (aStarted && team != lastTeam) {
-                if (lastTeam == 51u && team != 51u) scrollStarted = true;
-                lastTeam = team;
-                transitions++;
-            }
-            const bool neutral = p.buttons == 0 && p.analog[0] == 0 && p.analog[1] == 0 &&
-                                 p.analog[2] == 0 && p.analog[3] == 0 && p.lx == 0 && p.ly == 0 &&
-                                 p.rx == 0 && p.ry == 0;
-            neutralPolls = neutral ? neutralPolls + 1 : 0;
-            if (aCooldown > 0) aCooldown--;
-            // Arm only once the stage-one press is released (>=4 neutral polls)
-            // and the scroll has produced at least one value transition.
-            if (aHold == 0 && aCooldown == 0 && aAttempts < 3 && scrollStarted &&
-                g_teamsel_stage2 == 0 && team == target) {
-                aHold = 9;
-                aAttempts++;
-                LOGE("A_FIRED attempt=%d poll team=%u transitions=%u neutral=%u src=arm",
-                     aAttempts, team, transitions, neutralPolls);
-            }
-            if (aHold > 0) {
-                LOGE("A_HOLD team=%u left=%d", team, aHold);
-                p.buttons = uint16_t(p.buttons | 0x1000);
-                p.analog[0] = 0xFF;
-                if (--aHold == 0) {
-                    aCooldown = 30;
-                    LOGE("A_RELEASED attempt=%d team=%u src=arm", aAttempts, team);
-                }
-            }
-        }
-    }
     if (!p.connected) {
         LOG_FIRST(4, "xapi: XInputGetState port=%u not connected", port);
         // A handle can outlive its controller's removal. Some titles copy the state without checking

@@ -873,25 +873,13 @@ void VulkanBackend::VisibilityReport(uint32_t guest_addr, uint32_t test_index) {
         spp = double(boundRt_->w) * double(boundRt_->h) / (double(boundRt_->gw) * double(boundRt_->gh));
     if (!(spp > 0.0)) spp = 1.0;
     uint32_t count = uint32_t(double(total) / spp + 0.5);
-    static const bool visForce = xbe::Getenv("XBE_VIS_FORCE") != nullptr;
-    if (visForce && count == 0) {
-        count = 1;
-        if (xbe::Getenv("XBE_TRACE_VISIBILITY")) LOGI("visibility force report=%08X zero->one", guest_addr);
-    }
-    static const bool oldMode = xbe::Getenv("XBE_VIS_OLD") != nullptr;
     if (guest_addr) {
         uint32_t* rp = static_cast<uint32_t*>(kernel::HostPtr(guest_addr));
-        if (oldMode) {
-            // XBE_VIS_OLD=1: the pre-2026-11-25 behaviour, the raw count written
-            // into the status field (+0x0C) with the real count word left at 0.
-            rp[3] = count;
-        } else {
-            rp[0] = uint32_t(presents_);
-            rp[1] = 0;
-            rp[2] = count;
-            std::atomic_thread_fence(std::memory_order_release);
-            rp[3] = 0;
-        }
+        rp[0] = uint32_t(presents_);
+        rp[1] = 0;
+        rp[2] = count;
+        std::atomic_thread_fence(std::memory_order_release);
+        rp[3] = 0;
     }
     if (xbe::Getenv("XBE_TRACE_VISIBILITY"))
         LOGI("visibility report test=%u report=%08X counted=%zu ready=%u pixels=%llu spp=%.3f count=%u",
@@ -2516,31 +2504,6 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         uint32_t want = uint32_t(std::strtoul(fontAddr, nullptr, 16));
         if (!sh.prog && stages.hasDesc[0] && stages.desc[0].data == want) {
             c.wvp[2] = c.wvp[6] = c.wvp[10] = c.wvp[14] = 0;
-        }
-    }
-    // XBE_DIAG_MAGENTA=1: one-shot visual diagnostic (not a fix). Paint the
-    // fixed-function 0x2D3 noise patch cyan and the 060D family magenta by
-    // rewriting the guest vertex colour stream, so a captured frame shows which
-    // surface is the white ground under the players. Diagnostic only.
-    static const bool diagMagenta = xbe::Getenv("XBE_DIAG_MAGENTA") != nullptr;
-    if (diagMagenta && (s.vs_handle == 0x252u || s.vs_handle == 0x2D3u)) {
-        const VertexElement& e = a.elements[3];
-        VertexBuffer& vb = a.buffers[e.buffer];
-        if (vb.src && vb.stride) {
-            const uint32_t n = std::min<uint32_t>(vb.bytes / vb.stride,
-                                                  a.vertex_count ? a.vertex_count : 1);
-            for (uint32_t vtx = 0; vtx < n; vtx++) {
-                uint8_t* p = const_cast<uint8_t*>(vb.src) + size_t(vtx) * vb.stride + e.offset;
-                if (e.format == kDxgiBgra8) {
-                    const uint32_t c = s.vs_handle == 0x2D3u ? 0xFF00FFFFu : 0xFFFF00FFu;
-                    std::memcpy(p, &c, 4);
-                } else {
-                    const float c[4] = {0, 1, 1, 1};
-                    std::memcpy(p, c, sizeof(c));
-                }
-            }
-            LOG_FIRST(4, "diag magenta: vs %08X regs %04X count %u cr-format %u verts %u",
-                      s.vs_handle, a.regs, a.index_count, uint32_t(e.format), n);
         }
     }
     // Field-surface detector (log-only): the 2026-11-02 proof turf blob has a

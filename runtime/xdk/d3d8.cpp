@@ -1974,11 +1974,6 @@ HLE_STDCALL(D3DDevice_End, 0) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     HleScope hle;
     Walk(Dev(kDevPush));
-    if (xbe::Getenv("XBE_SKIP_UI_SPRITES") && R32(ctx.esp) == 0x2E74BEu) {
-        g_im_prim = 0; g_im_mask = 0; g_im_vertices.clear();
-        SetDev(XDK_CDevice_Flags, Dev(XDK_CDevice_Flags) & ~0x1800u);
-        return 0;
-    }
     if (const char* f = xbe::Getenv("XBE_TRACE_UI_FRAME")) {
         if (g_presents == uint32_t(std::strtoul(f, nullptr, 0))) {
             uint32_t n = uint32_t(g_im_vertices.size() / 64);
@@ -1991,11 +1986,6 @@ HLE_STDCALL(D3DDevice_End, 0) {
                  g_im_vertices.size() >= 2 ? g_im_vertices[0] : 0.0f,
                  g_im_vertices.size() >= 2 ? g_im_vertices[1] : 0.0f);
         }
-    }
-    if (xbe::Getenv("XBE_SKIP_UI_PANEL") && R32(ctx.esp) == 0x2E74E6u) {
-        g_im_prim = 0; g_im_mask = 0; g_im_vertices.clear();
-        SetDev(XDK_CDevice_Flags, Dev(XDK_CDevice_Flags) & ~0x1800u);
-        return 0;
     }
     if (xbe::Getenv("XBE_TRACE_UI_ORDER")) {
         uint32_t ret = R32(ctx.esp);
