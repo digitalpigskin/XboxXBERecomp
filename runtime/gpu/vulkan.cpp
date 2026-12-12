@@ -174,7 +174,8 @@ VkBlendOp BlendOpVk(uint32_t v) {
     }
 }
 VkCompareOp CmpOp(uint32_t v) { return VkCompareOp(v >= 0x200 && v <= 0x207 ? v - 0x200 : 7); }
-// Reversed depth, on unless XBE_VK_REVERSED_Z=0: the host depth buffer holds 1 - z (near 1, far 0). Titles keep
+// XBE_VK_REVERSED_Z=0 turns off reversed depth (Vulkan backend only; on by default; D3D12 keeps normal depth):
+// the host depth buffer holds 1 - z (near 1, far 0). Titles keep
 // their depths a few 24-bit steps from the far plane, where a float32 step is as large as a console one, so the
 // clip and divide arithmetic flipped coplanar layers drawn 2 steps apart (#81); near 0 float32 has precision to
 // spare. Vertex shaders write the reversed depth (XBE_VS_REVERSED_DEPTH), ordered depth tests swap direction,
