@@ -545,8 +545,8 @@ private:
     std::unique_ptr<Backend> inner_;
     // XBE_STATE_VERIFY: every state piece compared, and a change no mark covered logged; XBE_NO_STATE_DIRTY: every
     // piece compared, as before the marks
-    const bool verify_ = xbe::Getenv("XBE_STATE_VERIFY") != nullptr;
-    const bool all_ = verify_ || xbe::Getenv("XBE_NO_STATE_DIRTY") != nullptr;
+    const bool verify_ = XBE_GETENV("XBE_STATE_VERIFY") != nullptr;
+    const bool all_ = verify_ || XBE_GETENV("XBE_NO_STATE_DIRTY") != nullptr;
     std::vector<Range> pieces_;
     std::array<std::pair<uint16_t, uint16_t>, State::kDirtyWords * 64> block_pieces_{};  // a block's pieces, [from, end)
     std::vector<uint8_t> reported_;  // XBE_STATE_VERIFY: pieces named

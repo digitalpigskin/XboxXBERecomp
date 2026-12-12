@@ -79,3 +79,8 @@ inline const char* Getenv(const char* name) {
 }
 
 }  // namespace xbe
+
+// XBE_GETENV("NAME"): xbe::Getenv read once per call site into a function-local static, so a switch
+// checked on every draw costs one load. Getenv's snapshot is fixed after its first use anyway, so the
+// answer is the same; like Getenv, don't use it at namespace scope (see above). NAME must be a literal.
+#define XBE_GETENV(name) ([]() -> const char* { static const char* const xbe_env_value = ::xbe::Getenv(name); return xbe_env_value; }())

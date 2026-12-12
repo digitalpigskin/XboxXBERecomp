@@ -84,7 +84,7 @@ struct VkPerfScope {
     ~VkPerfScope() { acc += VkPerfMs(t); }
 };
 // ---- XBE_VK_DEBUG: validation layer + debug-utils messenger (mirrors XBE_D3D12_DEBUG) ----
-bool VkDebugEnabled() { static const bool on = xbe::Getenv("XBE_VK_DEBUG") != nullptr; return on; }
+bool VkDebugEnabled() { static const bool on = XBE_GETENV("XBE_VK_DEBUG") != nullptr; return on; }
 VkDebugUtilsMessengerEXT g_vkMessenger = VK_NULL_HANDLE;
 VKAPI_ATTR VkBool32 VKAPI_CALL VkDebugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                                                VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* data, void*) {
@@ -849,15 +849,15 @@ void VulkanBackend::VisibilityClear() {
     visNext_ = 0;
     visDraws_ = 0;
     visVerts_ = 0;
-    if (xbe::Getenv("XBE_TRACE_VISIBILITY")) LOGI("visibility clear");
+    if (XBE_GETENV("XBE_TRACE_VISIBILITY")) LOGI("visibility clear");
 }
 void VulkanBackend::VisibilityReport(uint32_t guest_addr, uint32_t test_index) {
     if (!visPool_) return;
     // XBE_VIS_LEGACY=1 (diagnostic) leaves every report pending, the pre-fix
     // behaviour, to A/B whether delivered counts changed the title's decisions.
-    static const bool legacyPending = xbe::Getenv("XBE_VIS_LEGACY") != nullptr;
+    static const bool legacyPending = XBE_GETENV("XBE_VIS_LEGACY") != nullptr;
     if (legacyPending) {
-        if (xbe::Getenv("XBE_TRACE_VISIBILITY")) LOGI("visibility report legacy pending report=%08X", guest_addr);
+        if (XBE_GETENV("XBE_TRACE_VISIBILITY")) LOGI("visibility report legacy pending report=%08X", guest_addr);
         return;
     }
     Flush();  // submit and wait: the counted draws have executed
@@ -868,7 +868,7 @@ void VulkanBackend::VisibilityReport(uint32_t guest_addr, uint32_t test_index) {
         const VkResult r = vkGetQueryPoolResults(device_, visPool_, slot, 1, sizeof(value), &value,
                                                  sizeof(value), 0);
         if (r == VK_SUCCESS) { total += value; ++ready; }
-        else if (xbe::Getenv("XBE_TRACE_VISIBILITY"))
+        else if (XBE_GETENV("XBE_TRACE_VISIBILITY"))
             LOGI("visibility report query %u not ready r=%d", slot, int(r));
     }
     double spp = 1.0;
@@ -884,7 +884,7 @@ void VulkanBackend::VisibilityReport(uint32_t guest_addr, uint32_t test_index) {
         std::atomic_thread_fence(std::memory_order_release);
         rp[3] = 0;
     }
-    if (xbe::Getenv("XBE_TRACE_VISIBILITY"))
+    if (XBE_GETENV("XBE_TRACE_VISIBILITY"))
         LOGI("visibility report test=%u report=%08X counted=%zu ready=%u pixels=%llu spp=%.3f count=%u",
              test_index, guest_addr, visCounted_.size(), ready, (unsigned long long)total, spp, count);
 }
@@ -1462,7 +1462,7 @@ void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePale
     size_t bytes = (std::size(palette.colours) >> sizeCode) * sizeof(uint32_t);
     std::memcpy(palette.colours, kernel::HostPtr(palette.va), bytes);
     palette.hash = HashBulk(palette.colours, sizeof(palette.colours));
-    if (xbe::Getenv("XBE_VK_DEBUG_TEX")) {
+    if (XBE_GETENV("XBE_VK_DEBUG_TEX")) {
         static int n = 0;
         if (n++ < 8)
             LOGI("vulkan: palette stage %d header %08X va %08X sizeCode %u c0 %08X c1 %08X c2 %08X c3 %08X", stage, header,
@@ -1472,7 +1472,7 @@ void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePale
 VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi, DrawTextures& stages) {
     TexInfo& info = stages.info[stage];
     StagePalette palette; ReadStagePalette(s, stage, d, palette);
-    if (const char* fa = xbe::Getenv("XBE_TRACE_FONT_PALETTE")) {
+    if (const char* fa = XBE_GETENV("XBE_TRACE_FONT_PALETTE")) {
         uint32_t want = uint32_t(std::strtoul(fa, nullptr, 16));
         if (d.data == want)
             LOGI("font-palette tex %08X fmt %02X %ux%u palVA %08X h %08llX c0 %08X c1 %08X c2 %08X c3 %08X c4 %08X c5 %08X c15 %08X",
@@ -1489,17 +1489,17 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
         uint64_t sig = MemSig(d.data, total) ^ DirtyEpoch(d.data) ^ palette.hash;
         if (sig != tx.sig || !same) { tx.sig = sig; UploadTexImage(tx, d, fi, p, palette.va ? palette.colours : nullptr); }
-        if (xbe::Getenv("XBE_VK_DUMP_TEX") && !fi.depth && !fi.compressed && d.depth >= 1) {
+        if (XBE_GETENV("XBE_VK_DUMP_TEX") && !fi.depth && !fi.compressed && d.depth >= 1) {
             uint32_t fw = 0, fh = 0;
-            if (const char* f = xbe::Getenv("XBE_DUMP_TEX_SIZE")) std::sscanf(f, "%ux%u", &fw, &fh);
+            if (const char* f = XBE_GETENV("XBE_DUMP_TEX_SIZE")) std::sscanf(f, "%ux%u", &fw, &fh);
             if ((fw && (d.width != fw || d.height != fh))) goto skip_dump;
-            if (const char* a = xbe::Getenv("XBE_DUMP_TEX_ADDR")) {
+            if (const char* a = XBE_GETENV("XBE_DUMP_TEX_ADDR")) {
                 if (d.data != uint32_t(std::strtoul(a, nullptr, 0))) goto skip_dump;
             }
             {
             static std::unordered_set<uint32_t> dumped;
             uint32_t dump_limit = 200;
-            if (const char* l = xbe::Getenv("XBE_DUMP_TEX_LIMIT")) dump_limit = uint32_t(std::strtoul(l, nullptr, 0));
+            if (const char* l = XBE_GETENV("XBE_DUMP_TEX_LIMIT")) dump_limit = uint32_t(std::strtoul(l, nullptr, 0));
             if (dumped.size() < dump_limit && dumped.insert(d.data).second) {
                 LOGI("tex-dump %zu %08X fmt=%02X %s %ux%u pal=%08X",
                      dumped.size() - 1, d.data, d.format, Format(d.format).name,
@@ -1521,7 +1521,7 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
                     }
                     std::snprintf(path, sizeof path, "/tmp/ncaa_tex_%02zu_%08X.raw", dumped.size() - 1, d.data);
                     if (FILE* f = std::fopen(path, "wb")) { std::fwrite(p, 1, total, f); std::fclose(f); }
-                    if (xbe::Getenv("XBE_DUMP_TEX_ALPHA")) {
+                    if (XBE_GETENV("XBE_DUMP_TEX_ALPHA")) {
                         std::snprintf(path, sizeof path, "/tmp/ncaa_tex_%02zu_%08X.alpha.pgm", dumped.size() - 1, d.data);
                         if (FILE* f = std::fopen(path, "wb")) {
                             std::fprintf(f, "P5\n%u %u\n255\n", d.width, d.height);
@@ -1583,8 +1583,8 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     const FormatInfo& fi = Format(d.format);
     info.kind = TextureKindOf(d); info.rect = d.linear;
     auto tit = targets_.find(SizedTargetKey(d.data, fi.depth, d.width, d.height));
-    static const bool noSurfaceCache = xbe::Getenv("XBE_NO_SURFACE_CACHE") != nullptr;
-    static const bool traceSurfaceCache = xbe::Getenv("XBE_TRACE_SURFACE_CACHE") != nullptr;
+    static const bool noSurfaceCache = XBE_GETENV("XBE_NO_SURFACE_CACHE") != nullptr;
+    static const bool traceSurfaceCache = XBE_GETENV("XBE_TRACE_SURFACE_CACHE") != nullptr;
     const bool surfaceHit = tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed;
     if (surfaceHit) {
         if (traceSurfaceCache) {
@@ -1687,13 +1687,13 @@ void VulkanBackend::FillConstants(const State& s, const DrawShaders& sh, const D
         float wv[16], wvp[16], full[16];
         MatMulC(s.transforms[kTsWorld].data(), s.transforms[kTsView].data(), wv);
         MatMulC(wv, s.transforms[kTsProj].data(), wvp);
-        if (xbe::Getenv("XBE_FONT_SCREEN_LOCAL") && stages.hasDesc[0] &&
+        if (XBE_GETENV("XBE_FONT_SCREEN_LOCAL") && stages.hasDesc[0] &&
             (stages.desc[0].data == 0x80A6E000u || stages.desc[0].data == 0x80A56000u)) {
             static const float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
             MatMulC(s.transforms[kTsWorld].data(), ident, wv);
             MatMulC(wv, ident, wvp);
         }
-        if (xbe::Getenv("XBE_FONT_SCREEN_OFFSET") && stages.hasDesc[0] &&
+        if (XBE_GETENV("XBE_FONT_SCREEN_OFFSET") && stages.hasDesc[0] &&
             (stages.desc[0].data == 0x80A6E000u || stages.desc[0].data == 0x80A56000u)) {
             static const float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
             float wo[16]; std::memcpy(wo, s.transforms[kTsWorld].data(), sizeof(wo));
@@ -1740,7 +1740,7 @@ bool TexcoordRectOf(const Assembled& a, int reg, float lo[2], float hi[2]) {
     return hi[0] > lo[0] && hi[1] > lo[1];
 }
 void FillUvRect(const State& s, uint32_t prim, uint32_t count, const Assembled& a, const DrawShaders& sh, const DrawTextures& stages, DrawConstants& c) {
-    static const bool kOff = xbe::Getenv("XBE_NO_UVRECT") != nullptr;
+    static const bool kOff = XBE_GETENV("XBE_NO_UVRECT") != nullptr;
     if (kOff || prim != 8 || count != 4 || a.vertex_count != 4) return;
     int candidate = -1;
     if (!sh.prog) candidate = -2;
@@ -1780,7 +1780,7 @@ int TexcoordInputOf(const VertexShader& vs, int stage) {
     return -1;
 }
 void FillUvScale(const State& s, const Assembled& a, const DrawShaders& sh, const DrawTextures& stages, DrawConstants& c) {
-    static const bool enabled = xbe::Getenv("XBE_UV_TEXEL_SCALE") != nullptr;
+    static const bool enabled = XBE_GETENV("XBE_UV_TEXEL_SCALE") != nullptr;
     if (!enabled || !sh.prog || !s.vs) return;
     for (int i = 0; i < 4; i++) {
         if (!stages.hasDesc[i] || stages.rt[i] || stages.desc[i].width <= 16 || stages.desc[i].height <= 16) continue;
@@ -1895,7 +1895,7 @@ void VulkanBackend::DrawGeometry(const Assembled& a) {
 }
 DrawShaders ClassifyShaders(const State& s, const Assembled& a, uint32_t count) {
     DrawShaders sh; sh.prog = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
-    sh.quad = count <= 6 && !s.rs[kRsZEnable]; if (xbe::Getenv("XBE_NO_QUAD")) sh.quad = false;
+    sh.quad = count <= 6 && !s.rs[kRsZEnable]; if (XBE_GETENV("XBE_NO_QUAD")) sh.quad = false;
     sh.fixed_transform = !sh.prog && !a.pretransformed;
     if (!sh.prog) sh.fk = MakeFixedKey(s); return sh;
 }
@@ -1924,7 +1924,7 @@ void BuildPsoKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, T
         k.zen = s.rs[kRsZEnable] != 0;
         if (k.zen) { k.zwrite = SimpleState(s, kMZWriteEnable) != 0; k.zfunc = SimpleState(s, kMZFunc); }
         // XBE_VK_ZLESS_AS_LEQUAL=1 (experiment): ties pass, to test coplanar z-fighting.
-        static const bool lessAsLequal = [] { const char* v = xbe::Getenv("XBE_VK_ZLESS_AS_LEQUAL"); return v && *v == '1'; }();
+        static const bool lessAsLequal = [] { const char* v = XBE_GETENV("XBE_VK_ZLESS_AS_LEQUAL"); return v && *v == '1'; }();
         if (lessAsLequal && k.zen && k.zfunc == 0x201) k.zfunc = 0x203;
         k.sten = s.rs[kRsStencilEnable] != 0;
         if (k.sten) { k.sfunc = SimpleState(s, kMStencilFunc); k.smask = SimpleState(s, kMStencilMask) & 0xFF; k.swmask = SimpleState(s, kMStencilWriteMask) & 0xFF; k.sfail = s.rs[kRsStencilFail]; k.szfail = SimpleState(s, kMStencilZFail); k.spass = SimpleState(s, kMStencilPass); }
@@ -2098,7 +2098,7 @@ void VulkanBackend::LogDraw(const State& s, uint32_t prim, uint32_t count, const
     }
     {
         static int st = 0;
-        const char* frame = xbe::Getenv("XBE_VK_DEBUG_PRESENT");
+        const char* frame = XBE_GETENV("XBE_VK_DEBUG_PRESENT");
         if ((frame && *frame && presents_ == std::strtoull(frame, nullptr, 0)) || presents_ == stepTarget_ || st++ < 24)
             LOGI("vk-draw:  states alpha_test %u func %u ref %u blend %u src %u dst %u op %u | colorop %u args %u/%u/%u alphaop %u args %u/%u/%u result %u | cull %u zen %u zfunc %u zwrite %u",
                  SimpleState(s, kMAlphaTestEnable), SimpleState(s, kMAlphaFunc), SimpleState(s, kMAlphaRef),
@@ -2126,7 +2126,7 @@ void VulkanBackend::LogDraw(const State& s, uint32_t prim, uint32_t count, const
     // XBE_VK_DRAW_BBOX=1: one host-pixel bbox over every vertex in the draw.
     // Log-only diagnostic; the sampled vertex lines below only cover the first four.
     {
-        static const bool drawBBox = xbe::Getenv("XBE_VK_DRAW_BBOX") != nullptr;
+        static const bool drawBBox = XBE_GETENV("XBE_VK_DRAW_BBOX") != nullptr;
         if (drawBBox && a.vertex_count) {
             float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
             float nz0 = 1e30f, nz1 = -1e30f;
@@ -2186,7 +2186,7 @@ void VulkanBackend::LogDraw(const State& s, uint32_t prim, uint32_t count, const
             p[0] = (cp[0] / cp[3] + 1) * 0.5f * c.surf[0]; p[1] = (1 - cp[1] / cp[3]) * 0.5f * c.surf[1]; p[2] = cp[2] / cp[3] / c.surf[2]; p[3] = cp[3];
             std::memcpy(out[9], in[9], sizeof(out[9]));
         }
-        if (sh.prog && (xbe::Getenv("XBE_VK_DEBUG_PRESENT") || presents_ == stepTarget_))
+        if (sh.prog && (XBE_GETENV("XBE_VK_DEBUG_PRESENT") || presents_ == stepTarget_))
             LOGI("vk-draw:  vertex %u: oD0 (%.4f, %.4f, %.4f, %.4f) oD1 (%.4f, %.4f, %.4f, %.4f)",
                  vtx, double(out[3][0]), double(out[3][1]), double(out[3][2]), double(out[3][3]),
                  double(out[4][0]), double(out[4][1]), double(out[4][2]), double(out[4][3]));
@@ -2212,7 +2212,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // cut boot/menu wall time; the tiny visibility-test draws are still
     // executed so the title's visibility-gated UI/object logic stays intact.
     static const uint64_t fastUntil = [] {
-        const char* v = xbe::Getenv("XBE_FAST_UNTIL");
+        const char* v = XBE_GETENV("XBE_FAST_UNTIL");
         return v ? std::strtoull(v, nullptr, 10) : 0ull;
     }();
     if (fastUntil && presents_ < fastUntil && s.simple[kMCountEnable >> 2] == 0) return;
@@ -2223,13 +2223,13 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // presents. The same VAs are the xbased oracle manifest (tools/tandem.py), so
     // a retail savestate and a recomp run answer the same questions.
     {
-        static const char* spec = xbe::Getenv("XBE_PROBE_READS");
+        static const char* spec = XBE_GETENV("XBE_PROBE_READS");
         static const uint32_t every = [] {
-            const char* v = xbe::Getenv("XBE_PROBE_EVERY");
+            const char* v = XBE_GETENV("XBE_PROBE_EVERY");
             return v ? uint32_t(std::strtoul(v, nullptr, 0)) : 60u;
         }();
         static const uint64_t at = [] {
-            const char* v = xbe::Getenv("XBE_PROBE_AT");
+            const char* v = XBE_GETENV("XBE_PROBE_AT");
             return v ? std::strtoull(v, nullptr, 0) : 0ull;
         }();
         static uint64_t lastProbe = ~0ull;
@@ -2264,9 +2264,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     const int d192 = (last192Present == presents_) ? int(thisDraw) - int(last192Draw) : -1;
     // Optional draw-prefix captures for a single present. The numbers in the
     // comma-separated list are zero-based Draw calls, captured before the call.
-    static const char* stepPresent = xbe::Getenv("XBE_VK_STEP_PRESENT");
-    static const char* stepList = xbe::Getenv("XBE_VK_STEP_DRAWS");
-    static const char* stepOnCount = xbe::Getenv("XBE_VK_STEP_ON_COUNT");
+    static const char* stepPresent = XBE_GETENV("XBE_VK_STEP_PRESENT");
+    static const char* stepList = XBE_GETENV("XBE_VK_STEP_DRAWS");
+    static const char* stepOnCount = XBE_GETENV("XBE_VK_STEP_ON_COUNT");
     if (stepOnCount && *stepOnCount && count == std::strtoul(stepOnCount, nullptr, 0)) {
         stepTarget_ = presents_;
         LOGI("vk-step: count %u armed present %llu", count, (unsigned long long)stepTarget_);
@@ -2312,11 +2312,11 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     PixelKey pk = MakePixelKey(s, stages.info); pk.quad = sh.quad; sh.pkey = Hash(&pk, sizeof(pk)); EnsurePixelShader(pk, sh);
     if (!sh.vs || !sh.ps) { g_vkPerf.skipped++; g_vkPerf.nopipeline++; g_vkPerf.nopipeShader++; LOG_FIRST(16, "vulkan: draw skipped, no shader: rt %08X", s.rt.data); return; }
     PsoKey k; BuildPsoKey(s, a, sh.vh, sh.ph, boundRt_, boundDs_, k);
-    if (const char* fontAddr = xbe::Getenv("XBE_FONT_ZALWAYS")) {
+    if (const char* fontAddr = XBE_GETENV("XBE_FONT_ZALWAYS")) {
         uint32_t want = uint32_t(std::strtoul(fontAddr, nullptr, 16));
         if (stages.hasDesc[0] && stages.desc[0].data == want) { k.zen = 1; k.zfunc = 0x207; }
     }
-    if (xbe::Getenv("XBE_VK_TRACE_PSO_STRIDES")) {
+    if (XBE_GETENV("XBE_VK_TRACE_PSO_STRIDES")) {
         // Compare the old key (which omitted strides) throughout a run. Report
         // actual conflicting draws, rather than inferring them from a sample.
         struct Seen { PsoKey key; uint64_t present; };
@@ -2363,7 +2363,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     // XBE_VK_DUMP_POS_COUNTS=3526,190: once per listed index count, write each vertex's input
     // position and vertex-program output to pos_count_<n>.txt in the capture directory.
-    if (static const char* posCounts = xbe::Getenv("XBE_VK_DUMP_POS_COUNTS"); posCounts && *posCounts && sh.prog && s.vs &&
+    if (static const char* posCounts = XBE_GETENV("XBE_VK_DUMP_POS_COUNTS"); posCounts && *posCounts && sh.prog && s.vs &&
         !diag::CaptureDir().empty()) {
         static std::unordered_set<uint32_t> done;
         bool want = false;
@@ -2393,7 +2393,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     // Optional deeper diagnostics for individual zero-based draw prefixes. The
     // ordinary step log only samples four vertices and omits shader source.
-    if (const char* details = xbe::Getenv("XBE_VK_STEP_DETAIL_DRAWS"); stepFrame && stepIndex_ && details && *details) {
+    if (const char* details = XBE_GETENV("XBE_VK_STEP_DETAIL_DRAWS"); stepFrame && stepIndex_ && details && *details) {
         const uint32_t current = stepIndex_ - 1;
         bool selected = false;
         for (const char* p = details; *p;) {
@@ -2505,7 +2505,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             }
         }
     }
-    if (const char* fontAddr = xbe::Getenv("XBE_FONT_Z0")) {
+    if (const char* fontAddr = XBE_GETENV("XBE_FONT_Z0")) {
         uint32_t want = uint32_t(std::strtoul(fontAddr, nullptr, 16));
         if (!sh.prog && stages.hasDesc[0] && stages.desc[0].data == want) {
             c.wvp[2] = c.wvp[6] = c.wvp[10] = c.wvp[14] = 0;
@@ -2517,8 +2517,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // board texture (1611e4ec...) shares the format and dimensions but not the
     // hash. Its stage-0 palette and first colours are logged with the draw.
     // Off by default: XBE_TRACE_FIELD_MESH=1 logs the field-family draws and the ground material.
-    static const bool traceField = xbe::Getenv("XBE_TRACE_FIELD_MESH") != nullptr;
-    static const bool traceFieldTex = xbe::Getenv("XBE_TRACE_FIELD_TEX") != nullptr;
+    static const bool traceField = XBE_GETENV("XBE_TRACE_FIELD_MESH") != nullptr;
+    static const bool traceFieldTex = XBE_GETENV("XBE_TRACE_FIELD_TEX") != nullptr;
     bool fieldTex = false;
     if ((traceField || traceFieldTex) && stages.hasDesc[0] && stages.desc[0].format == 0x0B &&
         stages.desc[0].width == 64 && stages.desc[0].height == 64) {
@@ -2681,7 +2681,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                 }
             }
             {
-                static const bool kh = xbe::Getenv("XBE_TRACE_FIELDGATE") != nullptr;
+                static const bool kh = XBE_GETENV("XBE_TRACE_FIELDGATE") != nullptr;
                 if (kh) {
                     auto fnv = [](const uint8_t* p, size_t n) {
                         uint32_t h = 2166136261u;
@@ -2700,7 +2700,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                 float o0[4] = {};
                 static FILE* vertFile = nullptr;
                 static bool vertDone = false;
-                const char* vertPath = xbe::Getenv("XBE_VK_DUMP_FIELD_VERTS");
+                const char* vertPath = XBE_GETENV("XBE_VK_DUMP_FIELD_VERTS");
                 const bool wantVerts = !vertDone && vertPath && a.index_count == 3526;
                 for (uint32_t vtx = 0; vtx < a.vertex_count; vtx++) {
                     float in[16][4] = {}, out[16][4] = {};
@@ -2772,20 +2772,20 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     if (gpu::PeekGateShot() && stepTarget_ == UINT64_MAX) {
         static const uint64_t gateDelay = [] {
-            const char* v = xbe::Getenv("XBE_VK_GATE_DELAY");
+            const char* v = XBE_GETENV("XBE_VK_GATE_DELAY");
             return v ? std::strtoull(v, nullptr, 0) : 0ull;
         }();
         stepTarget_ = presents_ + gateDelay;
     }
-    static const bool debugDraw = xbe::Getenv("XBE_VK_DEBUG_DRAW") != nullptr;
-    static const char* debugPresent = xbe::Getenv("XBE_VK_DEBUG_PRESENT");
+    static const bool debugDraw = XBE_GETENV("XBE_VK_DEBUG_DRAW") != nullptr;
+    static const char* debugPresent = XBE_GETENV("XBE_VK_DEBUG_PRESENT");
     if ((debugDraw && presents_ % 60 == 0) || presents_ == stepTarget_ ||
         (debugPresent && *debugPresent && presents_ == std::strtoull(debugPresent, nullptr, 0)))
         LogDraw(s, prim, count, a, sh, stages, c, size);
     // Diagnostic: log every draw with at least N vertices (large meshes; field,
     // stands) to test per-frame submission. Log-only, off by default.
-    static const char* minVerts = xbe::Getenv("XBE_VK_TRACE_DRAW_MINVERTS");
-    static const char* minVertsPresent = xbe::Getenv("XBE_VK_TRACE_MIN_PRESENT");
+    static const char* minVerts = XBE_GETENV("XBE_VK_TRACE_DRAW_MINVERTS");
+    static const char* minVertsPresent = XBE_GETENV("XBE_VK_TRACE_MIN_PRESENT");
     static uint32_t minVertsHits = 0;
     if (minVerts && *minVerts && minVertsHits < 3000 &&
         presents_ >= (minVertsPresent ? std::strtoull(minVertsPresent, nullptr, 0) : 0) &&
@@ -2798,7 +2798,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     // Diagnostic: log every draw with a given index count (e.g. the proof field
     // mesh, 1464 indices) to test per-frame submission. Log-only, off by default.
-    static const char* traceCount = xbe::Getenv("XBE_VK_TRACE_DRAW_COUNT");
+    static const char* traceCount = XBE_GETENV("XBE_VK_TRACE_DRAW_COUNT");
     static uint32_t traceCountHits = 0;
     // XBE_VK_TRACE_DRAW_COUNT accepts a comma-separated list of index counts
     // Per draw: a match before XBE_VK_TRACE_MIN_PRESENT must not carry over to a later draw.
@@ -2821,7 +2821,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
              a.vertex_count, a.index_count, ::hle::rec::SourceTag());
         LogDraw(s, prim, count, a, sh, stages, c, size);
     }
-    if (const char* fd = xbe::Getenv("XBE_TRACE_FONT_DRAW")) {
+    if (const char* fd = XBE_GETENV("XBE_TRACE_FONT_DRAW")) {
         uint32_t want = uint32_t(std::strtoul(fd, nullptr, 16));
         static int shown = 0;
         if (shown < 1 && presents_ > 5000 && stages.hasDesc[0] && stages.desc[0].data == want) {
@@ -2829,7 +2829,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             LogDraw(s, prim, count, a, sh, stages, c, size);
         }
     }
-    if (const char* fontAddr = xbe::Getenv("XBE_TRACE_FONT")) {
+    if (const char* fontAddr = XBE_GETENV("XBE_TRACE_FONT")) {
         uint32_t want = uint32_t(std::strtoul(fontAddr, nullptr, 16));
         if (stages.hasDesc[0] && stages.desc[0].data == want)
             LOGI("font-draw prim %u count %u vt %u rt %08X | colorop %u args %u/%u/%u alphaop %u args %u/%u/%u result %u | test %u func %u ref %u | blend %u src %u dst %u op %u | zen %u zfunc %u zwrite %u",
@@ -2891,7 +2891,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         vkCmdEndQuery(Cmd(), visPool_, visQuery);
         visCounted_.push_back(visQuery);
     }
-    if (xbe::Getenv("XBE_TRACE_VISIBILITY") && s.vs && s.vs->pretransformed) {
+    if (XBE_GETENV("XBE_TRACE_VISIBILITY") && s.vs && s.vs->pretransformed) {
         static uint64_t immediate = 0;
         ++immediate;
         if (immediate <= 8 || immediate % 500 == 0)
@@ -3278,7 +3278,7 @@ void VulkanBackend::LogPerf() {
     perfFrames_ = 0;
 }
 void VulkanBackend::PeriodicCapture(Target* front) {
-    static const uint32_t every = [] { const char* v = xbe::Getenv("XBE_VK_CAPTURE_EVERY"); return v ? uint32_t(std::strtoul(v, nullptr, 10)) : 0u; }();
+    static const uint32_t every = [] { const char* v = XBE_GETENV("XBE_VK_CAPTURE_EVERY"); return v ? uint32_t(std::strtoul(v, nullptr, 10)) : 0u; }();
     if (!every || diag::CaptureDir().empty() || !front) return;
     if (presents_ % every != 0) return;
     std::error_code ec;
@@ -3310,7 +3310,7 @@ void VulkanBackend::Present(const Surface& front) {
     // how many, their mean and longest, and how many took over 20 ms (a missed 60 Hz frame), and
     // each interval over 20 ms on its own line.
     // Off by default.
-    if (static const bool pacing = xbe::Getenv("XBE_VK_TRACE_PACING") != nullptr; pacing) {
+    if (static const bool pacing = XBE_GETENV("XBE_VK_TRACE_PACING") != nullptr; pacing) {
         static int64_t last = 0, windowStart = 0;
         static int count = 0, slow = 0;
         static double sumMs = 0.0, maxMs = 0.0;
@@ -3352,8 +3352,8 @@ void VulkanBackend::Present(const Surface& front) {
     // Diagnostic: XBE_DUMP_RAM_PATH=<file> + XBE_DUMP_RAM_PRESENT=<n> writes the
     // 64 MiB guest physical RAM (VA 0x80000000) once at that present for offline
     // texture/asset scanning. Off by default, log-only.
-    if (const char* rp = xbe::Getenv("XBE_DUMP_RAM_PATH")) {
-        static const char* ra = xbe::Getenv("XBE_DUMP_RAM_PRESENT");
+    if (const char* rp = XBE_GETENV("XBE_DUMP_RAM_PATH")) {
+        static const char* ra = XBE_GETENV("XBE_DUMP_RAM_PRESENT");
         static bool dumped = false;
         if (!dumped && ra && presents_ == std::strtoull(ra, nullptr, 0)) {
             dumped = true;
@@ -3369,7 +3369,7 @@ void VulkanBackend::Present(const Surface& front) {
     // all captures before the target present. Nothing normal was recorded (Draw
     // skipped); close any tiny segment and keep the guest frame count.
     static const uint64_t fastUntilP = [] {
-        const char* v = xbe::Getenv("XBE_FAST_UNTIL");
+        const char* v = XBE_GETENV("XBE_FAST_UNTIL");
         return v ? std::strtoull(v, nullptr, 10) : 0ull;
     }();
     if (fastUntilP && presents_ < fastUntilP) {
@@ -3400,7 +3400,7 @@ void VulkanBackend::Present(const Surface& front) {
         std::filesystem::create_directories(dir, ec);
         char name[64];
         std::snprintf(name, sizeof(name), "step_present_%05llu.bmp", (unsigned long long)presents_);
-        if (const char* ram = xbe::Getenv("XBE_DUMP_RAM_ON_STEP")) {
+        if (const char* ram = XBE_GETENV("XBE_DUMP_RAM_ON_STEP")) {
             if (FILE* f = std::fopen(ram, "wb")) {
                 std::fwrite(kernel::HostPtr(0x80000000u), 1, 64u << 20, f);
                 std::fclose(f);
@@ -3412,7 +3412,7 @@ void VulkanBackend::Present(const Surface& front) {
         else LOGW("vk-step: failed to capture completed present %llu", (unsigned long long)presents_);
         // XBE_VK_SHOT_TARGETS=1: also save every offscreen color target drawn this
         // frame (the 3D field-detail scene lives there, not in the UI front).
-        if (xbe::Getenv("XBE_VK_SHOT_TARGETS")) {
+        if (XBE_GETENV("XBE_VK_SHOT_TARGETS")) {
             for (auto& kv : targets_) {
                 Target& tt = kv.second;
                 if (!tt.drawn || tt.depth || !tt.data || !tt.gw || !tt.gh) continue;
@@ -3423,7 +3423,7 @@ void VulkanBackend::Present(const Surface& front) {
             }
         }
         // XBE_VK_GATE_CAPTURE: arm the next gate flash capture after a completed one.
-        if (xbe::Getenv("XBE_VK_GATE_CAPTURE")) { gpu::TakeGateShot(); stepTarget_ = UINT64_MAX; }
+        if (XBE_GETENV("XBE_VK_GATE_CAPTURE")) { gpu::TakeGateShot(); stepTarget_ = UINT64_MAX; }
     }
     if (rampDirty_) UploadGammaRamp();
     uint32_t imageIndex = 0; VkSemaphore waitSem = VK_NULL_HANDLE; bool haveSwap = swapchain_ != VK_NULL_HANDLE;
@@ -3489,7 +3489,7 @@ void VulkanBackend::Present(const Surface& front) {
              (unsigned long long)presents_, imageIndex, t->data, t->gw, t->gh, t->w, t->h, scale_, widen_, app::TargetAspect(), aspect, bbW_, bbH_, sx, sy, sw, sh, v0, dv, (float(bbW_) - vw) / 2, (float(bbH_) - vh) / 2, vw, vh, int(gamma_));
     }
     if (stepTarget_ == UINT64_MAX) {
-        if (const char* trigger = xbe::Getenv("XBE_VK_STEP_TRIGGER")) {
+        if (const char* trigger = XBE_GETENV("XBE_VK_STEP_TRIGGER")) {
             std::error_code ec;
             if (*trigger && std::filesystem::exists(trigger, ec)) {
                 stepTarget_ = presents_ + 1;
