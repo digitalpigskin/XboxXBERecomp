@@ -41,7 +41,8 @@ void SDLCALL OnPicked(void*, const char* const* files, int) {
 }
 
 // XBE_LAUNCHER_KEYS (diagnostic, off by default): a comma list of keys (up, down, left, right, a, b) or pad buttons
-// (pad_up, pad_down, pad_left, pad_right, pad_a, pad_b, pad_x, pad_y, pad_lb, pad_rb) pressed one each 20 frames
+// (pad_up, pad_down, pad_left, pad_right, pad_a, pad_b, pad_x, pad_y, pad_lb, pad_rb) or click:X:Y (window units)
+// pressed one each 20 frames
 // from frame 60, to drive the launcher without a desktop
 void ScriptedKeys(int frame) {
     static std::vector<std::string> keys = [] {
@@ -71,6 +72,19 @@ void ScriptedKeys(int frame) {
         {"pad_left", ImGuiKey_GamepadDpadLeft}, {"pad_right", ImGuiKey_GamepadDpadRight}, {"pad_a", ImGuiKey_GamepadFaceDown},
         {"pad_b", ImGuiKey_GamepadFaceRight}, {"pad_x", ImGuiKey_GamepadFaceLeft}, {"pad_y", ImGuiKey_GamepadFaceUp},
         {"pad_lb", ImGuiKey_GamepadL1}, {"pad_rb", ImGuiKey_GamepadR1}};
+    // click:X:Y, a left click at X,Y in window units
+    if (k.rfind("click:", 0) == 0) {
+        float x = 0, y = 0;
+        if (std::sscanf(k.c_str() + 6, "%f:%f", &x, &y) == 2) {
+            // the backend sends the real pointer each frame; this comes after it, and with the queue not
+            // trickled the move and the press land in the same frame
+            ImGuiIO& io = ImGui::GetIO();
+            io.ConfigInputTrickleEventQueue = false;
+            io.AddMousePosEvent(x, y);
+            io.AddMouseButtonEvent(0, (frame - 60) % 20 == 0);
+        }
+        return;
+    }
     ImGuiKey key = ImGuiKey_None;
     for (const auto& [name, k2] : kNames)
         if (k == name) key = k2;
