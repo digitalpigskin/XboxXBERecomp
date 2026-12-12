@@ -81,6 +81,7 @@ void Load() {
         if (aspect == a.key) s.aspect_ratio = aspect;
     s.ultrawide = t["ultrawide"].value_or(s.ultrawide);
     s.join_ip = t["join_ip"].value_or(s.join_ip);
+    s.game = t["game"].value_or(s.game);
     // a file from before HDR has none of these: off, and the rest as they default
     std::string hdr = t["hdr"].value_or(s.hdr);
     for (const char* m : kHdrModes)
@@ -108,6 +109,7 @@ toml::table Table() {
                   {"aspect_ratio", s.aspect_ratio},
                   {"ultrawide", s.ultrawide},
                   {"join_ip", s.join_ip},
+                  {"game", s.game},
                   {"hdr", s.hdr},
                   {"hdr_paper_white", int64_t(s.hdr_paper_white)},
                   {"hdr_peak", int64_t(s.hdr_peak)}};
@@ -124,6 +126,10 @@ toml::table Table() {
 void Save() {
     std::ofstream f(File());
     f << Table() << "\n";
+}
+
+std::filesystem::path HddDir() {
+    return ExeDir() / (Instance() > 1 ? "hdd" + std::to_string(Instance()) : std::string("hdd"));
 }
 
 void LogSettings() {

@@ -30,6 +30,7 @@ struct Settings {
     std::string hdr = "off";
     uint32_t hdr_paper_white = 200;  // nits the game's white is shown at in HDR
     uint32_t hdr_peak = 0;           // nits nothing goes past in HDR, 0 the display's own maximum
+    std::string game;  // UTF-8: the game chosen in the launcher (a disc image, a folder or an xbe); "" looks in assets
 };
 
 Settings& Get();
@@ -78,7 +79,41 @@ struct GameFiles {
     std::filesystem::path dir;
     std::vector<uint8_t> xbe;
 };
+// where: --game on the command line, else Settings::game, else the assets folder found beside the executable
 bool FindGame(GameFiles& game);
+// what a disc image, folder or xbe holds, without mounting it or asking anything (the launcher's check)
+enum class GameMatch { None, This, Incomplete, Other };  // This: the release this build was made from
+struct GameProbe {
+    GameMatch match;
+    std::filesystem::path name;  // the image or folder the answer is about
+    std::string what;            // a few words for the player
+};
+GameProbe ProbeGame(const std::filesystem::path& where);
+std::filesystem::path AssetsDir();  // the assets folder beside the executable or above it, empty without one
+std::string GameArgument();  // --game <path> or --game=<path> on the command line, UTF-8; "" without
+// paths as UTF-8 text and back, the same on every platform (a narrow std::string is the ANSI code page on Windows)
+std::filesystem::path PathFromUtf8(const std::string& utf8);
+std::string Utf8(const std::filesystem::path& path);
+std::filesystem::path HddDir();  // the emulated hard disk: hdd beside the executable, hddN for --instance N
+
+// The launcher (launcher_sdl.cpp, the SDL host only): a window before the game's, where the game's own UI
+// (GameInfo::launcher, drawn with ImGui) picks the game and anything else to settle before boot.
+struct Launcher {
+    bool setup = false;  // the first call, before any frame: add fonts and style; draw nothing
+    float width = 0, height = 0;  // the window's size in pixels, each frame
+    // a file or folder dialog; the choice, UTF-8, comes back in a later frame through Picked. filters: "iso;xiso"
+    void PickFile(const char* filter_name, const char* filters);
+    void PickSaveFile(const char* filter_name, const char* filters);  // a file to write, its name chosen
+    void PickFolder();
+    bool Picked(std::string& path);  // true once with the choice (also "" when the dialog was cancelled)
+    void Play();  // leave the launcher and boot the game, from Settings::game when set
+    void Quit();  // leave without starting the game
+    // the host's side
+    int state = 0;  // 0 running, 1 play, 2 quit
+};
+// false: quit. Not shown when GameInfo::launcher is null, launcher_wanted says no, --game is on the command line,
+// XBE_NO_LAUNCHER=1, or SDL's video driver is dummy or offscreen; main does not call it for a relaunch
+bool RunLauncher();
 int Instance();  // --instance N on the command line, 0 without: a second copy on this PC for system link tests
 void* Window();  // HWND
 // boot splash: GameInfo::splash .bmp or .png beside the exe, up before the game window
@@ -114,6 +149,8 @@ struct GameInfo {
     void (*load)(const void* table);
     void (*save)(void* table);
     void (*init)();                // after the settings load, before the window and boot
+    void (*launcher)(Launcher&);   // each launcher frame inside an ImGui frame (see Launcher); null: no launcher
+    bool (*launcher_wanted)();     // checked before the launcher opens, null means yes (automation says no)
     void (*loaded)();              // image in memory, before its entry runs
     void (*window)(void* hwnd);    // the game window is up, before boot
     // window thread, each message after ImGui's; true returns result instead of the host's handling

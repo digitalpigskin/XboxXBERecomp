@@ -189,6 +189,24 @@ int Instance() {
     return n;
 }
 
+std::string GameArgument() {
+    // --game <path> or --game=<path>, the path quoted when it has spaces; the command line is UTF-16
+    std::wstring line = GetCommandLineW();
+    size_t at = line.find(L"--game");
+    if (at == std::wstring::npos) return {};
+    at += 6;
+    if (at < line.size() && (line[at] == L'=' || line[at] == L' ')) at++;
+    while (at < line.size() && line[at] == L' ') at++;
+    std::wstring path;
+    if (at < line.size() && line[at] == L'"') {
+        size_t end = line.find(L'"', at + 1);
+        path = line.substr(at + 1, end == std::wstring::npos ? std::wstring::npos : end - at - 1);
+    } else {
+        path = line.substr(at, line.find(L' ', at) == std::wstring::npos ? std::wstring::npos : line.find(L' ', at) - at);
+    }
+    return Utf8(std::filesystem::path(path));
+}
+
 void* Window() { return g_hwnd; }
 
 std::recursive_mutex& UiLock() {
@@ -270,7 +288,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     std::wstring hdd = app::Instance() > 1 ? L"hdd" + std::to_wstring(app::Instance()) : L"hdd";
     if (app::Instance())
         SetWindowTextW(app::g_hwnd, (std::wstring(app::kGame.title) + L" [" + std::to_wstring(app::Instance()) + L"]").c_str());
-    if (!kernel::Boot(std::move(game.xbe), IMAGE_XBE, game.dir.string(), (app::ExeDir() / hdd).string())) {
+    if (!kernel::Boot(std::move(game.xbe), IMAGE_XBE, app::Utf8(game.dir), app::Utf8(app::ExeDir() / hdd))) {
         MessageBoxW(app::g_hwnd, L"The game failed to start, see the log in the logs folder.", app::kGame.short_title,
                     MB_ICONERROR);
         return 1;

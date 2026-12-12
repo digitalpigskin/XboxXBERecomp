@@ -104,7 +104,7 @@ fs::path FindAssets() {
         // On a case-sensitive file system the folder may be spelled Assets or ASSETS; on
         // Windows the check above has already matched it whatever its case.
         for (const auto& e : fs::directory_iterator(dir, ec))
-            if (e.is_directory(ec) && FoldEqual(e.path().filename().string(), "assets")) return e.path();
+            if (e.is_directory(ec) && FoldEqual(Utf8(e.path().filename()), "assets")) return e.path();
         if (!dir.has_parent_path() || dir.parent_path() == dir) break;
         dir = dir.parent_path();
     }
@@ -115,7 +115,7 @@ fs::path FindAssets() {
 fs::path FindXbe(const fs::path& assets) {
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(assets, ec))
-        if (e.is_regular_file(ec) && FoldEqual(e.path().filename().string(), IMAGE_XBE)) return e.path();
+        if (e.is_regular_file(ec) && FoldEqual(Utf8(e.path().filename()), IMAGE_XBE)) return e.path();
     return {};
 }
 
@@ -142,7 +142,7 @@ bool ReadHostFile(const fs::path& path, std::vector<uint8_t>& out) {
     uintmax_t size = fs::file_size(path, ec);
     if (ec) return false;
     if (size > kMaxHostXbe) {
-        LOGE("game: %s is %llu bytes, over the %llu-byte limit for an XBE; ignoring it", path.string().c_str(),
+        LOGE("game: %s is %llu bytes, over the %llu-byte limit for an XBE; ignoring it", Utf8(path).c_str(),
              (unsigned long long)size, (unsigned long long)kMaxHostXbe);
         return false;
     }
@@ -164,18 +164,18 @@ bool ReadHostFile(const fs::path& path, std::vector<uint8_t>& out) {
 // such a folder as D: leaves every game data open to fail, which the title reports as a dirty
 // or damaged disc.
 bool IsHostArtefactDir(const fs::path& part) {
-    std::string name = Fold(part.filename().string());
+    std::string name = Fold(Utf8(part.filename()));
     return name == "logs" || name == "log" || name == "shadercache" || name == "shader_cache" ||
            name == "hdd" || name == "crashdumps" || name == "settings";
 }
 
 bool IsHostArtefactFile(const fs::path& path) {
-    std::string name = Fold(path.filename().string());
-    std::string ext = Fold(path.extension().string());
+    std::string name = Fold(Utf8(path.filename()));
+    std::string ext = Fold(Utf8(path.extension()));
     if (ext == ".log" || ext == ".dmp") return true;
     if (kGame.settings && name == Fold(std::string(kGame.settings))) return true;
     if (name == "settings.toml") return true;
-    std::string stem = Fold(path.stem().string());
+    std::string stem = Fold(Utf8(path.stem()));
     if (stem == "splash") return true;
     if (kGame.splash && stem == Fold(WideToUtf8(kGame.splash))) return true;
     return false;
@@ -202,12 +202,12 @@ uint64_t CountGameFiles(const fs::path& assets) {
         for (const auto& part : e.path().lexically_relative(assets).parent_path())
             if (IsHostArtefactDir(part)) in_artefact = true;
         if (in_artefact || IsHostArtefactFile(e.path())) continue;
-        if (FoldEqual(e.path().filename().string(), IMAGE_XBE)) continue;
-        if (Fold(e.path().extension().string()) == ".iso") continue;
+        if (FoldEqual(Utf8(e.path().filename()), IMAGE_XBE)) continue;
+        if (Fold(Utf8(e.path().extension())) == ".iso") continue;
         count++;
     }
     // the count is advisory, but a walk cut short by an I/O error undercounts; say so
-    if (ec) LOGW("game: counting files in %s stopped early (%s)", assets.string().c_str(), ec.message().c_str());
+    if (ec) LOGW("game: counting files in %s stopped early (%s)", Utf8(assets).c_str(), ec.message().c_str());
     return count;
 }
 
@@ -250,7 +250,7 @@ bool ConfirmDifferentRelease(const fs::path& name) {
     return MessageBoxW(nullptr, text.c_str(), kGame.short_title, MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) == IDYES;
 #else
     std::string title = WideToUtf8(kGame.short_title);
-    std::string text = name.filename().string() +
+    std::string text = Utf8(name.filename()) +
                        " is a different release of the game than this build was made from, and will most likely "
                        "crash.\n\nStart it anyway?";
     if (SDL_InitSubSystem(SDL_INIT_VIDEO)) {
@@ -270,94 +270,159 @@ bool ConfirmDifferentRelease(const fs::path& name) {
 
 }  // namespace
 
-bool FindGame(GameFiles& game) {
-    fs::path assets = FindAssets();
-    std::vector<fs::path> isos;
-    std::error_code ec;
-    if (!assets.empty())
-        for (auto& e : fs::directory_iterator(assets, ec)) {
-            if (Fold(e.path().extension().string()) == ".iso" && e.is_regular_file(ec)) isos.push_back(e.path());
-        }
-    std::sort(isos.begin(), isos.end());
+namespace {
 
-    // The first copy with this xbe wins, a complete extracted folder before any image; an
-    // incomplete extracted folder (the XBE and nothing else game-shaped) loses to a disc image
-    // carrying the right XBE, because mounting it would leave the title with no data files.
-    // Another release is kept to offer, exactly as before.
-    GameFiles other;
-    std::unique_ptr<kernel::Disc> other_disc;
-    fs::path other_name;
-    GameFiles incomplete;
-    uint64_t incomplete_files = 0;
-    bool have_incomplete = false;
-    auto consider = [&](const fs::path& name, std::vector<uint8_t> xbe, std::unique_ptr<kernel::Disc> disc,
-                        bool defer_match) {
+// What one place holds: a folder (its xbe and the disc images in it), a disc image, or an xbe (its folder).
+// Nothing is mounted or asked here; FindGame and ProbeGame decide what to do with it.
+struct Search {
+    GameMatch match = GameMatch::None;
+    fs::path name;                       // the folder or image the match came from
+    GameFiles files;
+    std::unique_ptr<kernel::Disc> disc;  // the image to mount as D:, null for an extracted folder
+    uint64_t incomplete_files = 0;       // Incomplete: the game data files the folder holds besides its xbe
+};
+
+Search SearchFor(const fs::path& where) {
+    Search out;
+    std::error_code ec;
+    fs::path folder;
+    std::vector<fs::path> isos;
+    if (fs::is_directory(where, ec)) {
+        folder = where;
+        for (auto& e : fs::directory_iterator(where, ec))
+            if (Fold(Utf8(e.path().extension())) == ".iso" && e.is_regular_file(ec)) isos.push_back(e.path());
+        std::sort(isos.begin(), isos.end());
+    } else if (fs::is_regular_file(where, ec)) {
+        if (Fold(Utf8(where.extension())) == ".xbe") folder = where.parent_path();
+        else isos.push_back(where);  // any other file is tried as a disc image (.iso, .xiso, ...)
+    } else {
+        return out;
+    }
+
+    // The first copy with this xbe wins, a complete extracted folder before any image; an incomplete
+    // extracted folder (the XBE and nothing else game-shaped) loses to a disc image carrying the right
+    // XBE, because mounting it would leave the title with no data files. Another release is kept to offer.
+    Search other, incomplete;
+    auto consider = [&](const fs::path& name, const fs::path& dir, std::vector<uint8_t> xbe,
+                        std::unique_ptr<kernel::Disc> disc, bool defer_match) {
         std::string sha = Sha1(xbe);
         bool match = sha == kImageSha1;
-        LOGR("Game: %s in %s, sha1 %s%s", IMAGE_XBE, name.string().c_str(), sha.c_str(), match ? "" : ", another release");
+        LOGR("Game: %s in %s, sha1 %s%s", IMAGE_XBE, Utf8(name).c_str(), sha.c_str(), match ? "" : ", another release");
+        if (match && defer_match) {
+            incomplete.match = GameMatch::Incomplete;
+            incomplete.name = name;
+            incomplete.files = {dir, std::move(xbe)};
+            return false;
+        }
         if (match) {
-            if (defer_match) {
-                incomplete = {assets, std::move(xbe)};
-                have_incomplete = true;
-                return false;
-            }
-            if (have_incomplete)
+            if (incomplete.match == GameMatch::Incomplete)
                 LOGR("game: %s is incomplete: it holds %llu game data file(s) besides %s (disc images and host files not counted), so disc image %s is being used instead",
-                     assets.string().c_str(), (unsigned long long)incomplete_files, IMAGE_XBE, name.string().c_str());
-            game = {assets, std::move(xbe)};
-            kernel::MountDisc(std::move(disc));
+                     Utf8(incomplete.name).c_str(), (unsigned long long)incomplete.incomplete_files, IMAGE_XBE,
+                     Utf8(name).c_str());
+            out.match = GameMatch::This;
+            out.name = name;
+            out.files = {dir, std::move(xbe)};
+            out.disc = std::move(disc);
             return true;
         }
-        if (other_name.empty()) {
-            other = {assets, std::move(xbe)};
-            other_disc = std::move(disc);
-            other_name = name;
+        if (other.match == GameMatch::None) {
+            other.match = GameMatch::Other;
+            other.name = name;
+            other.files = {dir, std::move(xbe)};
+            other.disc = std::move(disc);
         }
         return false;
     };
 
     std::vector<uint8_t> xbe;
-    fs::path host_xbe = assets.empty() ? fs::path{} : FindXbe(assets);
-    uint64_t folder_files = host_xbe.empty() ? 0 : CountGameFiles(assets);
-    bool folder_complete = !host_xbe.empty() && folder_files > 0;
-    if (!host_xbe.empty()) incomplete_files = folder_files;
-    if (!host_xbe.empty() && ReadHostFile(host_xbe, xbe) &&
-        consider(assets, std::move(xbe), nullptr, !folder_complete))
-        return true;
+    fs::path host_xbe = folder.empty() ? fs::path{} : FindXbe(folder);
+    if (!host_xbe.empty()) {
+        uint64_t files = CountGameFiles(folder);
+        incomplete.incomplete_files = files;
+        if (ReadHostFile(host_xbe, xbe) && consider(folder, folder, std::move(xbe), nullptr, files == 0)) return out;
+    }
     for (const fs::path& iso : isos) {
         auto disc = std::make_unique<kernel::Disc>();
         std::string error;
         if (!disc->Open(iso, error)) {
-            LOGW("game: %s: %s", iso.string().c_str(), error.c_str());
+            LOGW("game: %s: %s", Utf8(iso).c_str(), error.c_str());
             continue;
         }
-        LOGR("game: %s holds %llu file(s)", iso.string().c_str(),
+        LOGR("game: %s holds %llu file(s)", Utf8(iso).c_str(),
              (unsigned long long)CountDiscFiles(disc->Find(std::vector<std::string>{})));
         if (!disc->Load(IMAGE_XBE, xbe)) {
-            LOGW("game: %s has no %s", iso.string().c_str(), IMAGE_XBE);
+            LOGW("game: %s has no %s", Utf8(iso).c_str(), IMAGE_XBE);
             continue;
         }
-        if (consider(iso, std::move(xbe), std::move(disc), false)) return true;
+        if (consider(iso, iso.parent_path(), std::move(xbe), std::move(disc), false)) return out;
+    }
+    if (incomplete.match == GameMatch::Incomplete) return incomplete;
+    return other;
+}
+
+}  // namespace
+
+std::filesystem::path PathFromUtf8(const std::string& utf8) {
+    return fs::path(std::u8string(utf8.begin(), utf8.end()));
+}
+
+std::string Utf8(const std::filesystem::path& path) {
+    std::u8string u = path.u8string();
+    return std::string(u.begin(), u.end());
+}
+
+std::filesystem::path AssetsDir() { return FindAssets(); }
+
+GameProbe ProbeGame(const std::filesystem::path& where) {
+    Search found = SearchFor(where);
+    GameProbe probe{found.match, found.name};
+    switch (found.match) {
+    case GameMatch::This: probe.what = found.disc ? "disc image" : "extracted game folder"; break;
+    case GameMatch::Incomplete: probe.what = "game folder without its data files"; break;
+    case GameMatch::Other: probe.what = "a different release of the game"; break;
+    case GameMatch::None: probe.what = "no game found here"; break;
+    }
+    return probe;
+}
+
+bool FindGame(GameFiles& game) {
+    // the command line's --game, else the game the launcher chose, else the assets folder beside the executable
+    std::vector<fs::path> places;
+    if (std::string arg = GameArgument(); !arg.empty()) places.push_back(PathFromUtf8(arg));
+    else if (!Get().game.empty()) places.push_back(PathFromUtf8(Get().game));
+    if (fs::path assets = FindAssets(); !assets.empty()) places.push_back(assets);
+
+    Search fallback;  // the first incomplete folder or other release, offered when nothing matches
+    for (const fs::path& place : places) {
+        Search found = SearchFor(place);
+        if (found.match == GameMatch::None && place != places.back())
+            LOGW("game: nothing usable at %s, looking further", Utf8(place).c_str());
+        if (found.match == GameMatch::This) {
+            game = std::move(found.files);
+            kernel::MountDisc(std::move(found.disc));
+            return true;
+        }
+        if (found.match == GameMatch::Incomplete && fallback.match != GameMatch::Incomplete) fallback = std::move(found);
+        else if (found.match == GameMatch::Other && fallback.match == GameMatch::None) fallback = std::move(found);
     }
 
-    if (have_incomplete) {
+    if (fallback.match == GameMatch::Incomplete) {
         LOGR("game: using incomplete extracted folder %s anyway: it holds %llu game data file(s) besides %s (disc images and host files not counted) and no disc image with this %s was found",
-             assets.string().c_str(), (unsigned long long)incomplete_files, IMAGE_XBE, IMAGE_XBE);
+             Utf8(fallback.name).c_str(), (unsigned long long)fallback.incomplete_files, IMAGE_XBE, IMAGE_XBE);
         LOGR("game: the game's data files are missing from %s, so the title will report a disc error (dirty or damaged disc)",
-             assets.string().c_str());
+             Utf8(fallback.name).c_str());
         LOGR("game: fix: run python3 tools/xiso_extract.py extract <image> assets, or put the .iso in assets/ and leave it there");
-        game = std::move(incomplete);
+        game = std::move(fallback.files);
         kernel::MountDisc(nullptr);
         return true;
     }
-
-    if (other_name.empty()) {
+    if (fallback.match == GameMatch::None) {
         ShowMissingGame();
         return false;
     }
-    if (!ConfirmDifferentRelease(other_name)) return false;
-    game = std::move(other);
-    kernel::MountDisc(std::move(other_disc));
+    if (!ConfirmDifferentRelease(fallback.name)) return false;
+    game = std::move(fallback.files);
+    kernel::MountDisc(std::move(fallback.disc));
     return true;
 }
 

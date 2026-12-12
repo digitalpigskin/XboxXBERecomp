@@ -190,7 +190,7 @@ void MountDefaults(const std::string& game_dir, const std::string& data_dir);
 bool CreateSymbolicLink(const std::string& link, const std::string& target);
 bool DeleteSymbolicLink(const std::string& link);
 std::string QuerySymbolicLink(const std::string& link);
-std::string ResolvePath(const std::string& xbox_path, uint32_t root_handle);  // host path or empty
+std::string ResolvePath(const std::string& xbox_path, uint32_t root_handle);  // host path, UTF-8, or empty
 bool ReadGameFile(const std::string& xbox_path, std::vector<uint8_t>& out);  // from a host folder or the disc image
 // io completion (iocp.cpp): queues one packet on a port made by NtCreateIoCompletion; a no-op for other objects
 void PostIoCompletion(const ObjectRef& port, uint32_t key, uint32_t apc_context, uint32_t status, uint32_t information);
@@ -198,6 +198,7 @@ void PostIoCompletion(const ObjectRef& port, uint32_t key, uint32_t apc_context,
 ObjectRef NewIoCompletion(uint32_t max_threads);
 
 // boot
+// game_dir and data_dir are UTF-8
 bool Boot(std::vector<uint8_t> xbe, const std::string& xbe_name, const std::string& game_dir, const std::string& data_dir);
 [[noreturn]] void Shutdown(int code);
 // the executable recompiled from an Xbox image path (D:\\default.xbe), null when there is none

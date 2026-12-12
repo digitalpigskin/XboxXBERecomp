@@ -399,6 +399,15 @@ bool HandleEvent(const SDL_Event& e) {  // window thread; true: quit
 
 }  // namespace
 
+std::string GameArgument() {
+    for (int i = 1; i < g_argc; i++) {
+        if (!g_argv[i]) continue;
+        if (std::strcmp(g_argv[i], "--game") == 0 && i + 1 < g_argc && g_argv[i + 1]) return g_argv[i + 1];
+        if (std::strncmp(g_argv[i], "--game=", 7) == 0) return g_argv[i] + 7;
+    }
+    return {};
+}
+
 std::filesystem::path ExeDir() {
 #if defined(_WIN32)
     wchar_t p[MAX_PATH];
@@ -564,6 +573,7 @@ int main(int argc, char** argv) {
     if (relaunched && !logx::kVerbose) LOGR("Relaunched: %s", IMAGE_XBE);
     else app::LogSystem();
 
+    if (!relaunched && !app::RunLauncher()) return 0;
     app::GameFiles game;
     if (!app::FindGame(game)) return 1;
 
@@ -647,7 +657,7 @@ int main(int argc, char** argv) {
         app::ApplyNow();
         SDL_ShowWindow(app::g_window);
     }
-    if (!kernel::Boot(std::move(game.xbe), IMAGE_XBE, game.dir.string(), (app::ExeDir() / hdd).string())) {
+    if (!kernel::Boot(std::move(game.xbe), IMAGE_XBE, app::Utf8(game.dir), app::Utf8(app::ExeDir() / hdd))) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, app::Narrow(app::kGame.short_title).c_str(),
                                  "The game failed to start, see the log in the logs folder.", app::g_window);
         return 1;

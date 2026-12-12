@@ -2,6 +2,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -19,6 +20,20 @@ namespace {
 std::mutex g_links_lock;
 std::map<std::string, std::string> g_links;    // upper case "\??\D:" -> "\Device\CdRom0"
 std::map<std::string, fs::path> g_devices;     // upper case device -> host directory
+
+// host paths as UTF-8 for the log, and opened wide on Windows: a narrow string is the ANSI code page there
+std::string U8(const fs::path& p) {
+    const std::u8string u = p.u8string();
+    return std::string(u.begin(), u.end());
+}
+FILE* OpenHost(const fs::path& p, const char* mode) {
+#if defined(_WIN32)
+    std::wstring m(mode, mode + std::strlen(mode));
+    return _wfopen(p.c_str(), m.c_str());
+#else
+    return std::fopen(p.c_str(), mode);
+#endif
+}
 constexpr char kCdRom[] = "\\DEVICE\\CDROM0";
 
 std::string Upper(std::string s) {
@@ -194,8 +209,9 @@ std::string ReadCString(uint32_t va, size_t max) {
 
 void MountDefaults(const std::string& game_dir, const std::string& data_dir) {
     std::lock_guard<std::mutex> lock(g_links_lock);
-    fs::path d = data_dir;
-    g_devices[kCdRom] = game_dir;
+    // UTF-8 (Boot): a narrow string would be the ANSI code page on Windows
+    fs::path d = fs::path(std::u8string(data_dir.begin(), data_dir.end()));
+    g_devices[kCdRom] = fs::path(std::u8string(game_dir.begin(), game_dir.end()));
     g_devices["\\DEVICE\\HARDDISK0\\PARTITION1"] = d / "E";
     g_devices["\\DEVICE\\HARDDISK0\\PARTITION2"] = d / "C";
     g_devices["\\DEVICE\\HARDDISK0\\PARTITION3"] = d / "X";
@@ -207,7 +223,8 @@ void MountDefaults(const std::string& game_dir, const std::string& data_dir) {
     }
     g_links["\\??\\D:"] = "\\Device\\CdRom0";
     const Disc* disc = MountedDisc();
-    LOGI("files: D: is %s, hard disk under %s", disc ? disc->Path().string().c_str() : game_dir.c_str(), data_dir.c_str());
+    std::u8string image = disc ? disc->Path().u8string() : std::u8string();
+    LOGI("files: D: is %s, hard disk under %s", disc ? reinterpret_cast<const char*>(image.c_str()) : game_dir.c_str(), data_dir.c_str());
 }
 
 bool CreateSymbolicLink(const std::string& link, const std::string& target) {
@@ -231,7 +248,7 @@ std::string QuerySymbolicLink(const std::string& link) {
 namespace {
 
 struct Target {
-    std::string host;                    // empty on the disc image or unmapped
+    fs::path host;                       // empty on the disc image or unmapped
     bool disc = false;                   // on the mounted disc image
     const Disc::Entry* entry = nullptr;  // there: the file or folder, null when missing
 };
@@ -275,7 +292,7 @@ Target Resolve(const std::string& xbox_path, uint32_t root_handle) {
         if (part.find(':') != std::string::npos) return {};
     if (best->first == kCdRom)
         if (const Disc* disc = MountedDisc()) return {{}, true, disc->Find(parts)};
-    return {MatchCase(best->second, parts).string()};
+    return {MatchCase(best->second, parts)};
 }
 
 // the disc image is read only: nothing on it is created, replaced or written
@@ -306,7 +323,7 @@ uint32_t OpenOnDisc(const Disc::Entry* e, const std::string& name, uint32_t hand
 
 }  // namespace
 
-std::string ResolvePath(const std::string& xbox_path, uint32_t root_handle) { return Resolve(xbox_path, root_handle).host; }
+std::string ResolvePath(const std::string& xbox_path, uint32_t root_handle) { return U8(Resolve(xbox_path, root_handle).host); }
 
 bool ReadGameFile(const std::string& xbox_path, std::vector<uint8_t>& out) {
     Target t = Resolve(xbox_path, 0);
@@ -330,7 +347,7 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
     std::string name = ObjectName(attrs, &root);
     Target t = Resolve(name, root);
     if (t.disc) return OpenOnDisc(t.entry, name, handle_out, iosb, disposition, options);
-    const std::string& host = t.host;
+    const fs::path& host = t.host;
     if (host.empty()) {
         LOGW("NtCreateFile: no mapping for %s", name.c_str());
         IoStatus(iosb, kObjectPathNotFound, 0);
@@ -408,10 +425,10 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
         IoStatus(iosb, kObjectPathNotFound, 0);
         return kObjectPathNotFound;
     }
-    FILE* fp = std::fopen(host.c_str(), mode);
-    if (!fp && std::string(mode) == "r+b") fp = std::fopen(host.c_str(), "rb");  // read only media
+    FILE* fp = OpenHost(host, mode);
+    if (!fp && std::string(mode) == "r+b") fp = OpenHost(host, "rb");  // read only media
     if (!fp) {
-        LOGW("NtCreateFile: cannot open %s", host.c_str());
+        LOGW("NtCreateFile: cannot open %s", U8(host).c_str());
         IoStatus(iosb, kAccessDenied, 0);
         return kAccessDenied;
     }
@@ -435,7 +452,7 @@ KERNEL_EXPORT(202, NtOpenFile, 6) {
     std::string name = ObjectName(attrs, &root);
     Target t = Resolve(name, root);
     if (t.disc) return OpenOnDisc(t.entry, name, handle_out, iosb, 1, options);
-    const std::string& host = t.host;
+    const fs::path& host = t.host;
     std::error_code ec;
     if (host.empty() || !fs::exists(host, ec)) {
         LOG_FIRST(200, "missing %s", name.c_str());
@@ -447,8 +464,8 @@ KERNEL_EXPORT(202, NtOpenFile, 6) {
     f->xbox = Normalize(name);
     f->dir = fs::is_directory(host, ec);
     if (!f->dir) {
-        f->fp = std::fopen(host.c_str(), "r+b");
-        if (!f->fp) f->fp = std::fopen(host.c_str(), "rb");
+        f->fp = OpenHost(host, "r+b");
+        if (!f->fp) f->fp = OpenHost(host, "rb");
         if (!f->fp) return kAccessDenied;
     }
     (void)options;
@@ -583,7 +600,7 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
         case 10: {  // rename: ReplaceIfExists, RootDirectory, FileName (ANSI_STRING inline)
             uint32_t root = R32(in + 4);
             std::string target = ReadAnsiString(in + 8);
-            std::string host = ResolvePath(target, root);
+            fs::path host = Resolve(target, root).host;
             if (host.empty()) return kObjectPathNotFound;
             if (f->fp) std::fflush(f->fp);
             fs::rename(f->host, host, ec);
@@ -724,7 +741,7 @@ KERNEL_EXPORT(210, NtQueryFullAttributesFile, 2) {
 }
 
 KERNEL_EXPORT(195, NtDeleteFile, 1) {
-    std::string host = ResolvePath(ReadAnsiString(R32(a[0] + 4)), R32(a[0]));
+    fs::path host = Resolve(ReadAnsiString(R32(a[0] + 4)), R32(a[0])).host;
     std::error_code ec;
     if (host.empty() || !fs::remove(host, ec)) return kObjectNameNotFound;
     return kSuccess;
@@ -960,7 +977,7 @@ KERNEL_EXPORT(243, ObOpenObjectByName, 4) {
     if (!TypeAllowsFile(object_type)) return kObjectTypeMismatch;
     Target t = Resolve(name, root);
     if (t.disc) return OpenOnDisc(t.entry, name, handle_out, 0, 1, 0);
-    const std::string& host = t.host;
+    const fs::path& host = t.host;
     if (host.empty()) return kObjectPathNotFound;
     std::error_code ec;
     if (!fs::exists(host, ec)) {
@@ -972,8 +989,8 @@ KERNEL_EXPORT(243, ObOpenObjectByName, 4) {
     f->xbox = Normalize(name);
     f->dir = fs::is_directory(host, ec);
     if (!f->dir) {
-        f->fp = std::fopen(host.c_str(), "r+b");
-        if (!f->fp) f->fp = std::fopen(host.c_str(), "rb");
+        f->fp = OpenHost(host, "r+b");
+        if (!f->fp) f->fp = OpenHost(host, "rb");
         if (!f->fp) return kAccessDenied;
     }
     W32(handle_out, NewHandle(f));

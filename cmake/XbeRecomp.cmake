@@ -44,7 +44,7 @@ FetchContent_Declare(imgui GIT_REPOSITORY https://github.com/ocornut/imgui.git G
 set(SDL_SHARED OFF CACHE BOOL "" FORCE)
 set(SDL_STATIC ON CACHE BOOL "" FORCE)
 set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
-set(SDL_RENDER OFF CACHE BOOL "" FORCE)
+set(SDL_RENDER ON CACHE BOOL "" FORCE)  # the launcher (app/launcher_sdl.cpp) draws with SDL's 2D renderer
 set(SDL_GPU OFF CACHE BOOL "" FORCE)
 set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git GIT_TAG release-3.4.16 GIT_SHALLOW TRUE)
@@ -115,6 +115,7 @@ set(XBE_IMGUI_SOURCES
     ${imgui_SOURCE_DIR}/imgui_tables.cpp
     ${imgui_SOURCE_DIR}/imgui_widgets.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp)
 endif()
 
@@ -123,6 +124,7 @@ if(NOT XBE_HOST_SDL)
 # the SDL app/GPU/audio counterparts stay out of the Win32-host link entirely
 list(REMOVE_ITEM XBE_RUNTIME_SOURCES
     ${XBE_SDK_DIR}/runtime/app/main_sdl.cpp
+    ${XBE_SDK_DIR}/runtime/app/launcher_sdl.cpp
     ${XBE_SDK_DIR}/runtime/app/image_decode.cpp
     ${XBE_SDK_DIR}/runtime/gpu/vulkan.cpp
     ${XBE_SDK_DIR}/runtime/gpu/spirv.cpp
@@ -136,6 +138,7 @@ list(REMOVE_ITEM XBE_RUNTIME_SOURCES
     ${XBE_SDK_DIR}/runtime/audio/xaudio2.cpp)
 list(APPEND XBE_RUNTIME_SOURCES
     ${XBE_SDK_DIR}/runtime/app/main_sdl.cpp
+    ${XBE_SDK_DIR}/runtime/app/launcher_sdl.cpp
     ${XBE_SDK_DIR}/runtime/gpu/vulkan.cpp
     ${XBE_SDK_DIR}/runtime/audio/sdl_audio.cpp)
 if(EXISTS ${XBE_SDK_DIR}/runtime/gpu/spirv.cpp)
