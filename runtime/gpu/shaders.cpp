@@ -821,6 +821,7 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     if (pretransformed) return s + kVsEpilogue;
     s += R"(
     VOut o;
+    const float fogz = abs(cp.z);  // fixed-function fog reads the console's eye depth, before any reversal
 #ifdef XBE_VS_REVERSED_DEPTH
     cp.z = cp.w - cp.z;
 #endif
@@ -837,7 +838,7 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     o.tc1 = oT1;
     o.tc2 = oT2;
     o.tc3 = oT3;
-    o.fogamt = fogfactor(abs(cp.z));
+    o.fogamt = fogfactor(fogz);
 #ifdef XBE_VS_POINTSIZE
     o.psize = 1;
 #endif
