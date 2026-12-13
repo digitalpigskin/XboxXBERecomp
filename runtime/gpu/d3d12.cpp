@@ -2332,7 +2332,6 @@ void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c) 
     InverseTranspose3x3(wv, n);
     Transpose(n, c.wvn);
     for (int t = 0; t < 4; t++) Transpose(s.transforms[kTsTexture0 + size_t(t)].data(), c.tm[t]);
-    for (int t = 0; t < 4; t++) c.texscale[t][0] = c.texscale[t][1] = c.texscale[t][2] = c.texscale[t][3] = 1.0f;
 }
 
 // D3DLIGHT8 as floats: Type, Diffuse[4], Specular[4], Ambient[4], Position[3], Direction[3], Range, Falloff,
@@ -2394,6 +2393,9 @@ void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
     FillSurfaceConstants(s, size, sh.prog, c);
     FillFogConstants(s, sh.prog, c);
     FillCombinerConstants(s, c);
+    // every draw, as on Vulkan: a stage's coordinates are scaled by 1 unless something sets otherwise. Set only with the
+    // fixed function transforms, a vertex program's draws sampled with texscale 0, every texel at its corner (#112)
+    for (int t = 0; t < 4; t++) c.texscale[t][0] = c.texscale[t][1] = c.texscale[t][2] = c.texscale[t][3] = 1.0f;
     if (ext_) ext_->Constants(reinterpret_cast<float(*)[4]>(vc.cpu), c.ext, bound_rt_, k.blend ? k.src : 1);
     FillTextureConstants(s, stages, c);
     if (sh.fixed_transform) {
