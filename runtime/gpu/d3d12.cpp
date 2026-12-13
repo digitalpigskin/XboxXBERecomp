@@ -2222,6 +2222,7 @@ void FillSurfaceConstants(const State& s, GuestExtent size, bool vertex_program,
     c.surf[0] = float(size.w) * (vertex_program ? s.super_x : 1.0f);
     c.surf[1] = float(size.h) * (vertex_program ? s.super_y : 1.0f);
     c.surf[2] = 1.0f / s.zscale;
+    c.surf[3] = s.zscale;  // a console_depth pixel shader rounds depth to zscale steps
     Color(s.rs[kRsFogColor], c.fog_color);
     c.misc[0] = float(SimpleState(s, kMAlphaRef) & 0xFF);
     c.misc[1] = SimpleState(s, kMAlphaTestEnable) ? float(Cmp(SimpleState(s, kMAlphaFunc)) - 1) : kAlphaTestAlways;
@@ -2811,6 +2812,12 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         PerfScope perf_pso{g_perf.pso};
         pk = MakePixelKey(s, stages.info);
         pk.quad = sh.quad;
+        // as on Vulkan: a blended draw that writes depth (the game's flattened shadow meshes, one plane at one
+        // depth) rounds its depth to the console's integer steps, so the LESS test rejects every later triangle
+        // over a shaded pixel and overlaps darken once. Interpolated depths otherwise land on different D24 steps
+        // and the overlaps darkened again in a speckle (#107)
+        pk.console_depth = bound_ds_ && s.rs[kRsZEnable] && SimpleState(s, kMZWriteEnable) &&
+                           SimpleState(s, kMBlendEnable) && s.zscale >= 1.0f && s.zscale <= 16777215.0f;
         sh.pkey = Hash(&pk, sizeof(pk));
         EnsurePixelShader(pk, sh);
         if (!sh.vs_code || !sh.ps_code) return SkippedDraw(s, prim, count, "no shader");
