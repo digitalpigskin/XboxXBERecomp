@@ -1082,7 +1082,28 @@ void D3D12Backend::Flush() { Submit(true); }
 
 void D3D12Backend::WaitFence(uint64_t value) {
     fence_->SetEventOnCompletion(value, event_);
-    WaitForSingleObject(event_, INFINITE);
+    // A vsynced flip swap chain covering the whole monitor can stop being taken by the compositor about 8 frames in
+    // (seen on Windows 11 with an AMD Vega 8, about half of all boots in borderless): the queue waits for a back buffer
+    // that never comes back, the GPU idles, and the game stands still until the window changes (#119). A frame not
+    // done after a second is that stall: the window is made a pixel shorter, which ends it, and set back once the
+    // frame is done. Moved to the same place, or shrunk and set back at once, it stays. Asynchronous, so this thread
+    // never waits on the window thread.
+    HWND hwnd = nullptr;
+    RECT r{};
+    bool shrunk = false;
+    const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+    while (WaitForSingleObject(event_, 1000) == WAIT_TIMEOUT) {
+        if (!hwnd) {
+            hwnd = static_cast<HWND>(app::Window());
+            GetWindowRect(hwnd, &r);
+        }
+        LOGW("d3d12: frame %llu not finished after 1 s (the GPU at %llu), the window is resized to restart presents",
+             (unsigned long long)value, (unsigned long long)fence_->GetCompletedValue());
+        if (!hwnd) continue;  // no window to resize (none made yet): only wait
+        shrunk = !shrunk;
+        SetWindowPos(hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top - (shrunk ? 1 : 0), flags);
+    }
+    if (shrunk) SetWindowPos(hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
 }
 
 void D3D12Backend::SetFullViewport(uint32_t w, uint32_t h) {
