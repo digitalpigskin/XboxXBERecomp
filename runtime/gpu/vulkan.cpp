@@ -898,6 +898,10 @@ void VulkanBackend::VisibilityReport(uint32_t guest_addr, uint32_t test_index) {
         spp = double(boundRt_->w) * double(boundRt_->h) / (double(boundRt_->gw) * double(boundRt_->gh));
     if (!(spp > 0.0)) spp = 1.0;
     uint32_t count = uint32_t(double(total) / spp + 0.5);
+    // A test that drew any host fragment was visible: a one-pixel probe (a sun or
+    // light flare test) covers fewer host fragments than spp, and rounding it to 0
+    // would report it hidden.
+    if (total && !count) count = 1;
     if (guest_addr) {
         uint32_t* rp = static_cast<uint32_t*>(kernel::HostPtr(guest_addr));
         rp[0] = uint32_t(presents_);
