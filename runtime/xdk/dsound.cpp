@@ -461,6 +461,23 @@ void Render(float* out, uint32_t frames) {
              (unsigned long long)g_stat_completed, (unsigned long long)g_stat_plays,
              (unsigned long long)g_stat_setdata, (unsigned long long)g_stat_getstatus, g_stat_peak);
         g_stat_peak = 0.0f;
+        // XBE_TRACE_DSOUND_VOICES=1: one line per sounding voice with each census, to tell a voice
+        // that stops getting data from one that plays at no level.
+        static const bool voices = XBE_GETENV("XBE_TRACE_DSOUND_VOICES") != nullptr;
+        if (voices) {
+            for (auto& [obj, v] : g_voices) {
+                if (!(v.stream ? !v.packets.empty() : v.playing)) continue;
+                char bins[160] = {}; size_t off = 0;
+                for (uint32_t i = 0; i < v.nbins && i < 8 && off + 16 < sizeof bins; i++)
+                    off += size_t(std::snprintf(bins + off, sizeof bins - off, "%s%u:%d", i ? "," : "",
+                                                v.bin[i], int(v.bin_mb[v.bin[i]])));
+                LOGI("dsound: voice obj=%08X %s tag=%u ch=%u rate=%u freq=%u vol=%.3f headroom=%.3f 3d=%d "
+                     "loop=%d paused=%d packets=%u pos=%.0f bins=%s",
+                     obj, v.stream ? "stream" : "buffer", v.tag, v.channels, v.rate, v.freq, v.volume,
+                     v.headroom, int(v.is3d), int(v.looping), int(v.paused), uint32_t(v.packets.size()),
+                     v.pos, bins);
+            }
+        }
     }
 }
 

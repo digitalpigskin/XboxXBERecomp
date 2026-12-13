@@ -505,6 +505,12 @@ static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
                  f->xbox.c_str(), (unsigned long long)Offset(*f, off), len);
         ++ioN;
     }
+    // XBE_TRACE_FILEIO_MATCH=<text>: every read or write of a file whose Xbox path contains <text>,
+    // unsampled (e.g. spchdata for the commentary stream).
+    static const char* const match = std::getenv("XBE_TRACE_FILEIO_MATCH");
+    if (match && *match && f->xbox.find(match) != std::string::npos)
+        LOGI("FILEIO-MATCH %s file=%s off=%llu len=%u", write ? "write" : "read", f->xbox.c_str(),
+             (unsigned long long)Offset(*f, off), len);
     std::lock_guard<std::mutex> lock(f->io);
     uint64_t pos = Offset(*f, off);
     if (f->fp) Seek(f->fp, pos);
