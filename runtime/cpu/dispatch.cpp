@@ -284,11 +284,7 @@ void x86_debug_service(X86Context& ctx, uint8_t* base, uint32_t va) {
 
 // the guest measured time against a 733.33 MHz time stamp counter
 uint64_t x86_rdtsc() {
-    using namespace std::chrono;
-    static const auto start = steady_clock::now();
-    const double scale = kernel::TimeScale();
-    auto host_ns = uint64_t(duration_cast<nanoseconds>(steady_clock::now() - start).count());
-    auto ns = scale == 1.0 ? host_ns : uint64_t(double(host_ns) * scale);
+    const uint64_t ns = uint64_t(kernel::VirtualNs());
     uint64_t sec = uint64_t(ns) / 1000000000ull, rem = uint64_t(ns) % 1000000000ull;
     return sec * 733333333ull + rem * 733333333ull / 1000000000ull;
 }

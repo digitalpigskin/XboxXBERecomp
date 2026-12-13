@@ -3465,6 +3465,13 @@ void VulkanBackend::Present(const Surface& front) {
     }
     if (rampDirty_) UploadGammaRamp();
     uint32_t imageIndex = 0; VkSemaphore waitSem = VK_NULL_HANDLE; bool haveSwap = swapchain_ != VK_NULL_HANDLE;
+    // While the game clock runs faster than real time (kernel::SetTimeScale above 1), frames aren't shown: a vsynced
+    // swapchain would hold the game to the display's rate, and waits counted in frames would take real time. The
+    // window keeps the last frame shown. The frame's work is submitted as when an acquire fails.
+    if (haveSwap && kernel::TimeScale() > 1.0) {
+        if (recording_) Submit(true);
+        presents_++; presentsSeen_.store(presents_); frame_++; if (diag::Perf()) LogPerf(); return;
+    }
     if (haveSwap) {
         VkResult r = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, Cur().imageAvailable, VK_NULL_HANDLE, &imageIndex);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) { ResizeSwapIfNeeded(true); if (swapchain_) r = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, Cur().imageAvailable, VK_NULL_HANDLE, &imageIndex); }

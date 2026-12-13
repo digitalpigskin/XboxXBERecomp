@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <queue>
 
@@ -251,14 +252,33 @@ static void Consume(Object& o, uint32_t me) {
 }
 
 namespace {
-double g_time_scale = [] {
+double BootScale() {
     const char* v = std::getenv("XBE_TIME_SCALE");
     double d = v ? std::atof(v) : 1.0;
     if (!(d > 0.0)) d = 1.0;
     if (d > 16.0) d = 16.0;
     return d;
-}();
-std::atomic<double> g_time_scale_ctl{g_time_scale};
+}
+// The virtual clock is piecewise linear in host time: a speed change starts a new piece at the
+// current virtual time, so every guest clock carries on from where it was instead of jumping
+// (time since boot times the new speed would leap forward, or back when slowing down).
+struct VirtualClock {
+    std::mutex lock;
+    int64_t anchor_host = 0, anchor_virt = 0;  // ns since boot
+    double scale = BootScale();
+};
+VirtualClock& Clock() { static VirtualClock c; return c; }
+std::atomic<double> g_time_scale_ctl{Clock().scale};
+std::atomic<bool> g_virtualized{Clock().scale != 1.0};  // the clock has run at another speed
+int64_t HostNsSinceBoot() {
+    using namespace std::chrono;
+    static const auto boot = steady_clock::now();
+    return duration_cast<nanoseconds>(steady_clock::now() - boot).count();
+}
+int64_t VirtualAt(const VirtualClock& c, int64_t host) {
+    const int64_t d = host - c.anchor_host;
+    return c.anchor_virt + (c.scale == 1.0 ? d : int64_t(double(d) * c.scale));
+}
 }
 
 double TimeScale() { return g_time_scale_ctl.load(std::memory_order_relaxed); }
@@ -266,23 +286,36 @@ double TimeScale() { return g_time_scale_ctl.load(std::memory_order_relaxed); }
 void SetTimeScale(double scale) {
     if (!(scale > 0.0)) scale = 1.0;
     if (scale > 16.0) scale = 16.0;
+    VirtualClock& c = Clock();
+    std::lock_guard<std::mutex> l(c.lock);
+    const int64_t host = HostNsSinceBoot();
+    c.anchor_virt = VirtualAt(c, host);
+    c.anchor_host = host;
+    c.scale = scale;
+    if (scale != 1.0) g_virtualized.store(true, std::memory_order_relaxed);
     g_time_scale_ctl.store(scale, std::memory_order_relaxed);
+}
+
+int64_t VirtualNs() {
+    VirtualClock& c = Clock();
+    std::lock_guard<std::mutex> l(c.lock);
+    return VirtualAt(c, HostNsSinceBoot());
 }
 
 int64_t Now100ns() {
     using namespace std::chrono;
-    const double scale = TimeScale();
-    if (scale == 1.0) {
+    if (!g_virtualized.load(std::memory_order_relaxed)) {
         auto t = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
         return t / 100 + 116444736000000000ll;
     }
     // 1601 to 1970 in 100 ns units, advanced at the virtual clock speed so
     // timers, delays and the vblank thread stay consistent in game time.
-    static const auto boot_sys = system_clock::now().time_since_epoch();
-    static const auto boot_mono = steady_clock::now();
-    const int64_t base = duration_cast<nanoseconds>(boot_sys).count() / 100 + 116444736000000000ll;
-    const auto elapsed = duration_cast<nanoseconds>(steady_clock::now() - boot_mono).count();
-    return base + int64_t(double(elapsed) * scale / 100.0);
+    static const int64_t base = [] {
+        // the wall time at boot: now less the host time since boot
+        const int64_t wall = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+        return (wall - HostNsSinceBoot()) / 100 + 116444736000000000ll;
+    }();
+    return base + VirtualNs() / 100;
 }
 
 // D13: a span multiplied unchecked wraps a far-future wait (due == INT64_MIN, or anything beyond ~292
