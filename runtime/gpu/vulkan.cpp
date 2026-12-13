@@ -2334,7 +2334,15 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (sh.prog && !s.vs->hash) s.vs->hash = Hash(s.vs->program.data(), s.vs->program.size() * 4) | 1;
     sh.vkey = VertexKeyOf(s, a, sh); EnsureVertexShader(s, a, sh);
     DrawTextures stages; if (!BindStageTextures(s, stages)) { g_vkPerf.skipped++; return; }
-    PixelKey pk = MakePixelKey(s, stages.info); pk.quad = sh.quad; sh.pkey = Hash(&pk, sizeof(pk)); EnsurePixelShader(pk, sh);
+    PixelKey pk = MakePixelKey(s, stages.info); pk.quad = sh.quad;
+    // A blended draw that also writes depth relies on the console's integer depth: a game lays flattened
+    // shadow meshes on one plane at one depth, and the LESS test then rejects every later triangle over a
+    // pixel already shaded, so overlaps darken once. Float depth after the host's divide differs by an ulp
+    // between triangles, and overlaps darkened again in a polygon pattern that shimmered (#107). Those draws
+    // round their depth to the console's steps; other draws keep early depth tests.
+    pk.console_depth = boundDs_ && s.rs[kRsZEnable] && SimpleState(s, kMZWriteEnable) && SimpleState(s, kMBlendEnable) &&
+                       s.zscale >= 1.0f && s.zscale <= 16777215.0f;
+    sh.pkey = Hash(&pk, sizeof(pk)); EnsurePixelShader(pk, sh);
     if (!sh.vs || !sh.ps) { g_vkPerf.skipped++; g_vkPerf.nopipeline++; g_vkPerf.nopipeShader++; LOG_FIRST(16, "vulkan: draw skipped, no shader: rt %08X", s.rt.data); return; }
     PsoKey k; BuildPsoKey(s, a, sh.vh, sh.ph, boundRt_, boundDs_, k);
     if (const char* fontAddr = XBE_GETENV("XBE_FONT_ZALWAYS")) {
@@ -2451,6 +2459,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                  current, s.rs[kRsZEnable], SimpleState(s, kMZFunc), SimpleState(s, kMZWriteEnable), SimpleState(s, kMSolidOffsetEnable),
                  double(BitsF(SimpleState(s, kMDepthOffset))), double(BitsF(SimpleState(s, kMSlopeScale))), double(s.zscale),
                  k.zbias, double(k.zslope), unsigned(a.topology), s.rs[kRsCullMode]);
+            LOGI("vk-step-detail: draw %u stencil en %u func %X ref %u mask %X wmask %X fail %X zfail %X pass %X alphatest %u func %X ref %u",
+                 current, unsigned(k.sten), k.sfunc, k.sref, k.smask, k.swmask, k.sfail, k.szfail, k.spass,
+                 SimpleState(s, kMAlphaTestEnable), SimpleState(s, kMAlphaFunc), SimpleState(s, kMAlphaRef));
             if (sh.prog && s.vs) {  // input position and vertex-program output position per vertex
                 char pname[80]; std::snprintf(pname, sizeof(pname), "step_draw_%05u_pos.txt", current);
                 if (FILE* pf = std::fopen((std::filesystem::path(diag::CaptureDir()) / pname).string().c_str(), "w")) {

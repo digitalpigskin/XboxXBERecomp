@@ -32,6 +32,7 @@ struct PixelKey {
     uint32_t flat = 0, two_sided = 0;
     uint32_t proj = 0;       // fixed function: bit per stage sampled at coordinates divided by w
     uint32_t quad = 0;       // a screen quad: QuadHlsl
+    uint32_t console_depth = 0;  // write depth rounded to the console's integer steps (surf.w = zscale)
     bool operator==(const PixelKey& o) const;
 };
 
