@@ -445,6 +445,12 @@ int Instance() {
 
 void* Window() { return g_window; }
 
+void RequestQuit() {
+    SDL_Event e{};
+    e.type = SDL_EVENT_QUIT;
+    SDL_PushEvent(&e);
+}
+
 std::recursive_mutex& UiLock() {
     static std::recursive_mutex m;
     return m;

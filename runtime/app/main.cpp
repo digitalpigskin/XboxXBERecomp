@@ -208,6 +208,9 @@ std::string GameArgument() {
 }
 
 void* Window() { return g_hwnd; }
+void RequestQuit() {
+    if (g_hwnd) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+}
 
 std::recursive_mutex& UiLock() {
     static std::recursive_mutex m;
