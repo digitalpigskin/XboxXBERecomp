@@ -223,6 +223,14 @@ std::string CodeGen::Cond(ZydisMnemonic m) {
     }
 }
 
+// Guest flags cross calls and returns the way the CPU carries them: saved to ctx before a call and
+// at ret, reloaded after the call (each function loads them from ctx on entry). Hand-written x87
+// helpers in the CRT depend on it: asin and acos (0x30339C, 0x3032D0 in NCAA 2004) call a helper
+// that sets ZF for an Inf/NaN argument, return, and branch on ZF in the next routine. Without the
+// save that branch read a stale ZF, so asin returned a wrong angle for an ordinary argument.
+// Kernel calls are native and set no guest flags, so they keep the caller's.
+static const char* const kReloadFlags = "cf = ctx.cf; zf = ctx.zf; sf = ctx.sf; of = ctx.of; pf = ctx.pf;";
+
 void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops, uint32_t next_body) {
     insn_count_++;
     bool keep_pending = false;
@@ -237,9 +245,9 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
                 if (t == next) {  // call $+5 only pushes eip
                     Line(Fmt("\tX86_PUSH32(0x%Xu);", next));
                 } else if (an_.functions.count(t)) {
-                    Line(Fmt("\tX86_PUSH32(0x%Xu); %s(ctx, base);", next, FuncName(t).c_str()));
+                    Line(Fmt("\tX86_SAVE_FLAGS(); X86_PUSH32(0x%Xu); %s(ctx, base); %s", next, FuncName(t).c_str(), kReloadFlags));
                 } else {
-                    Line(Fmt("\tX86_PUSH32(0x%Xu); x86_icall(ctx, base, 0x%Xu);", next, t));
+                    Line(Fmt("\tX86_SAVE_FLAGS(); X86_PUSH32(0x%Xu); x86_icall(ctx, base, 0x%Xu); %s", next, t, kReloadFlags));
                 }
             } else if (ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY && ops[0].mem.base == ZYDIS_REGISTER_NONE &&
                        ops[0].mem.index == ZYDIS_REGISTER_NONE && ops[0].mem.segment != ZYDIS_REGISTER_FS &&
@@ -250,7 +258,8 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
                 Line(Fmt("\tX86_PUSH32(0x%Xu); x86_kernel(ctx, base, %u);", next, ord & 0x7FFFFFFF));
             } else {
                 std::string ea = ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY ? AddrExpr(ops[0]) : "";
-                Line(Fmt("\t{ uint32_t t = %s; X86_PUSH32(0x%Xu); x86_icall(ctx, base, t); }", Read(ops[0], ea).c_str(), next));
+                Line(Fmt("\t{ uint32_t t = %s; X86_SAVE_FLAGS(); X86_PUSH32(0x%Xu); x86_icall(ctx, base, t); %s }",
+                         Read(ops[0], ea).c_str(), next, kReloadFlags));
             }
             pending_.valid = false;
             return;
@@ -289,7 +298,7 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
         }
         case ZYDIS_MNEMONIC_RET: {
             uint32_t n = in.operand_count_visible && ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? uint32_t(ops[0].imm.value.u) : 0;
-            Line(Fmt("\tctx.esp += %u; return;", 4 + n));
+            Line(Fmt("\tX86_SAVE_FLAGS(); ctx.esp += %u; return;", 4 + n));
             pending_.valid = false;
             return;
         }
