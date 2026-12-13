@@ -3255,6 +3255,8 @@ void VulkanBackend::BlitFrame(Target& t, uint32_t w, uint32_t h) {
     if (app::kGame.picture_height && guestH_) { v0 = float(app::kGame.picture_top) / float(guestH_); dv = float(app::kGame.picture_height) / float(guestH_); }
     float uv[4] = {0, v0, 1, dv};
     std::array<float, 4> vp{(fw - vw) / 2, (fh - vh) / 2, vw, vh};
+    const float gy0 = v0 * float(guestH_);
+    app::SetPicture({vp[0], vp[1], vp[2], vp[3], -t.dx, gy0, float(t.gw) + t.dx, gy0 + dv * float(guestH_)});
     BlitToImage(swapFormat_, w, h, t.res, uv, gamma_, false, 1, 1.0f, false, &vp, true);
 }
 void VulkanBackend::RenderUi(VkCommandBuffer cmd) {

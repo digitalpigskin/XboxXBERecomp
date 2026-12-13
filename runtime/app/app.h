@@ -54,6 +54,15 @@ bool Widescreen();
 float AspectWiden();
 // the aspect the frame is presented at: the widened 16:9 on a widescreen output, else 4:3
 float TargetAspect();
+// Where the last presented frame sits in the window, for overlays drawn over the game (GameInfo::ui): the rectangle
+// in window pixels, and the guest frame coordinates at its edges (a widened frame starts left of guest x 0; a
+// picture of some rows starts below guest y 0). w is 0 until a frame is presented.
+struct Picture {
+    float x = 0, y = 0, w = 0, h = 0;
+    float gx0 = 0, gy0 = 0, gx1 = 0, gy1 = 0;
+};
+Picture LastPicture();
+void SetPicture(const Picture& p);  // the renderer, at each present
 
 // HDR output: the settings read each present, so a change shows at once without app::ApplyDisplay
 enum class HdrMode { Off, Auto, On };

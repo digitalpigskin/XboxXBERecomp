@@ -1,3 +1,4 @@
+#include <mutex>
 // the settings file beside the exe
 #if defined(_WIN32) && !defined(XBE_HOST_SDL)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -229,6 +230,17 @@ bool Widescreen() { return Shaped().wide; }
 float AspectWiden() { return Shaped().widen; }
 
 float TargetAspect() { return Shaped().target; }
+
+static std::mutex g_picture_lock;
+static Picture g_picture;
+Picture LastPicture() {
+    std::lock_guard lock(g_picture_lock);
+    return g_picture;
+}
+void SetPicture(const Picture& p) {
+    std::lock_guard lock(g_picture_lock);
+    g_picture = p;
+}
 
 float HostAspect() {
     // Host Hor+ widening (the Vulkan frame target, the XDK centre shift and the

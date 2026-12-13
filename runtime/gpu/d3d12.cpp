@@ -3522,6 +3522,8 @@ void D3D12Backend::BlitFrame(Target& t) {
     }
     float uv[4] = {0, v0, 1, dv};
     D3D12_VIEWPORT vp{(w - vw) / 2, (h - vh) / 2, vw, vh, 0, 1};
+    const float gy0 = v0 * float(guest_h_);
+    app::SetPicture({vp.TopLeftX, vp.TopLeftY, vw, vh, -t.dx, gy0, float(guest_w_) + t.dx, gy0 + dv * float(guest_h_)});
     D3D12_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
     cl_->RSSetViewports(1, &vp);
     cl_->RSSetScissorRects(1, &scissor);
