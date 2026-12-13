@@ -13,6 +13,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 
 #include "app/app.h"
 #include "core/diag.h"
+#include "core/env.h"
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/ext.h"
@@ -114,6 +116,7 @@ bool CaptureOn() {
 
 // XBE_CAPTURE_PROBE: clears and draws one capture probes at most, a placement aligned readback slot each
 constexpr uint32_t kProbeSlots = 8192;
+constexpr uint32_t kVisQueries = 512;  // occlusion queries for the guest's visibility tests, reused in turn
 constexpr uint32_t kProbeSlotBytes = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
 
 const char* kBlitHlsl = R"(
@@ -550,6 +553,8 @@ public:
     ID3D12Device* Device() override { return dev_.Get(); }
     ID3D12GraphicsCommandList* List() override { return cl_.Get(); }
     void Release(ComPtr<ID3D12Resource> r) override { CurrentFrame().garbage.push_back(std::move(r)); }
+    void VisibilityClear() override;
+    void VisibilityReport(uint32_t guest_addr, uint32_t test_index) override;
     D3D12_CPU_DESCRIPTOR_HANDLE View(const Target& t) override { return Cpu(rtv_heap_.Get(), t.view, rtv_inc_); }
     void Unbind() override { bound_rt_ = bound_ds_ = nullptr; }
     void Capture(Target& t, const char* tag, float mul) override;
@@ -831,6 +836,10 @@ private:
     };
     ComPtr<ID3D12Resource> probe_rb_;  // the pixels, a slot each, then the coverage results, 8 bytes each
     ComPtr<ID3D12QueryHeap> probe_q_;  // a binary occlusion query per slot
+    ComPtr<ID3D12QueryHeap> vis_q_;    // visibility tests: an occlusion query per counted draw
+    ComPtr<ID3D12Resource> vis_rb_;    // their counts, read back at a report
+    std::vector<uint32_t> vis_counted_;  // the slots counted since the last clear
+    uint32_t vis_next_ = 0;
     std::vector<Probe> probes_;
     uint32_t probe_x_ = 0;  // the pixel last probed, in its target's pixels
     uint32_t probe_y_ = 0;
@@ -1033,6 +1042,16 @@ void D3D12Backend::CreateFrames() {
     dev_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
     event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames_[0].alloc.Get(), nullptr, IID_PPV_ARGS(&cl_));
+    D3D12_QUERY_HEAP_DESC vq{D3D12_QUERY_HEAP_TYPE_OCCLUSION, kVisQueries, 0};
+    D3D12_HEAP_PROPERTIES rh{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC rd = BufferDesc(kVisQueries * sizeof(uint64_t));
+    if (FAILED(dev_->CreateQueryHeap(&vq, IID_PPV_ARGS(&vis_q_))) ||
+        FAILED(dev_->CreateCommittedResource(&rh, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                             IID_PPV_ARGS(&vis_rb_)))) {
+        vis_q_.Reset();
+        vis_rb_.Reset();
+        LOGE("d3d12: visibility queries not made; reports stay pending");
+    }
 }
 
 // gamma ramp as a 256 x 1 lookup
@@ -2870,7 +2889,19 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     }
 
     // geometry
+    // a visibility test counts the pixels its draws pass while count enable is set
+    uint32_t vis_slot = UINT32_MAX;
+    if (vis_q_ && SimpleState(s, kMCountEnable)) {
+        vis_slot = vis_next_++ % kVisQueries;
+        cl_->BeginQuery(vis_q_.Get(), D3D12_QUERY_TYPE_OCCLUSION, vis_slot);
+    }
     { PerfScope perf_geom{g_perf.geom}; DrawGeometry(a); }
+    if (vis_slot != UINT32_MAX) {
+        cl_->EndQuery(vis_q_.Get(), D3D12_QUERY_TYPE_OCCLUSION, vis_slot);
+        cl_->ResolveQueryData(vis_q_.Get(), D3D12_QUERY_TYPE_OCCLUSION, vis_slot, 1, vis_rb_.Get(),
+                              vis_slot * sizeof(uint64_t));
+        vis_counted_.push_back(vis_slot);
+    }
     if (cap_ && bound_rt_ && ProbeTarget(*bound_rt_, false)) ProbeCover(k, sh, a, pso, scissor);
 }
 
@@ -3748,6 +3779,53 @@ void D3D12Backend::Present(const Surface& front) {
     CountFps();
     if (diag::Perf()) LogPerf();
     ApplySettings();
+}
+
+void D3D12Backend::VisibilityClear() {
+    vis_counted_.clear();
+    vis_next_ = 0;
+    if (XBE_GETENV("XBE_TRACE_VISIBILITY")) LOGI("visibility clear");
+}
+
+// as on Vulkan: the report (time, 0, count, then 0 for done at +0x0C) is written once the GPU is past the counted
+// draws. The console counts its own pixels, so host fragments are scaled back down; a test that drew any host
+// fragment was visible, though a one-pixel probe (a sun or light flare) covers fewer host fragments than spp.
+void D3D12Backend::VisibilityReport(uint32_t guest_addr, uint32_t test_index) {
+    if (!vis_q_) return;
+    // host fragments per console pixel of the bound target, read before the flush forgets it
+    double spp = 1.0;
+    if (bound_rt_ && bound_rt_->gw && bound_rt_->gh)
+        spp = double(bound_rt_->w) * double(bound_rt_->h) / (double(bound_rt_->gw) * double(bound_rt_->gh));
+    if (!(spp > 0.0)) spp = 1.0;
+    Flush();  // submit and wait: the counted draws and their resolves have executed
+    uint64_t total = 0;
+    if (!vis_counted_.empty()) {
+        void* m = nullptr;
+        D3D12_RANGE read{0, kVisQueries * sizeof(uint64_t)};
+        if (SUCCEEDED(vis_rb_->Map(0, &read, &m))) {
+            const uint8_t* p = static_cast<const uint8_t*>(m);
+            for (uint32_t slot : vis_counted_) {
+                uint64_t v;
+                std::memcpy(&v, p + slot * sizeof(uint64_t), sizeof(v));
+                total += v;
+            }
+            D3D12_RANGE none{0, 0};
+            vis_rb_->Unmap(0, &none);
+        }
+    }
+    uint32_t count = uint32_t(double(total) / spp + 0.5);
+    if (total && !count) count = 1;
+    if (guest_addr) {
+        uint32_t* rp = static_cast<uint32_t*>(kernel::HostPtr(guest_addr));
+        rp[0] = uint32_t(presents_);
+        rp[1] = 0;
+        rp[2] = count;
+        std::atomic_thread_fence(std::memory_order_release);
+        rp[3] = 0;
+    }
+    if (XBE_GETENV("XBE_TRACE_VISIBILITY"))
+        LOGI("visibility report test=%u report=%08X counted=%zu pixels=%llu spp=%.3f count=%u", test_index, guest_addr,
+             vis_counted_.size(), (unsigned long long)total, spp, count);
 }
 
 void D3D12Backend::ApplySettings() {
