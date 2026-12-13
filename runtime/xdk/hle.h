@@ -142,7 +142,14 @@ inline bool NameIs(std::string_view name, const char* const* list, size_t count)
     return false;
 }
 // name is the HLE body name, e.g. hle_D3DDevice_DrawIndexedVertices
+// Every D3DDevice_SetRenderState_<name> setter (CullMode, FrontFace, ZEnable, FillMode, ...)
+// writes its methods into the push buffer like the listed calls, so a batch that changes one
+// must change it again on every replay. Without them, NCAA 2004's field batch turned culling off
+// for the yard-line and hash-mark meshes only in its recording frame; every replay culled them.
 inline bool IsRecorded(std::string_view name) {
+    std::string_view bare = name;
+    if (bare.size() > 4 && bare.compare(0, 4, "hle_") == 0) bare.remove_prefix(4);
+    if (bare.rfind("D3DDevice_SetRenderState_", 0) == 0) return true;
     return NameIs(name, kRecorded, sizeof(kRecorded) / sizeof(*kRecorded));
 }
 inline bool IsDraw(std::string_view name) {
@@ -156,6 +163,18 @@ inline const char* SourceTag() {
     if (Base() && !Replaying()) return "capture";
     if (Replaying()) { std::snprintf(tag, sizeof(tag), "replay:%08X", ReplayBase()); return tag; }
     return "live";
+}
+// State a recorded draw reads from title memory rather than from its arguments (D3D8's deferred
+// render and texture states, which the hardware flushes into the push buffer at draw time). When
+// set, it is called as a draw is captured and returns what to run around the replayed draw:
+// (true) before it, (false) after it; empty when the draw needs nothing. Set by the D3D8 HLE.
+using DrawStateFn = std::function<void(bool)>;
+inline std::function<DrawStateFn(std::string_view)>& DrawState() {
+    static std::function<DrawStateFn(std::string_view)> v;
+    return v;
+}
+inline DrawStateFn CaptureDrawState(std::string_view name, bool draw) {
+    return draw && DrawState() ? DrawState()(name) : DrawStateFn{};
 }
 inline void Capture(std::function<uint32_t(X86Context&)> fn, bool draw) {
     Lists()[Base()].push_back(Call{std::move(fn), draw});
@@ -235,13 +254,17 @@ inline void Snapshot(std::string_view name, uint32_t* vals, int n) {
             const int n = (nargs) < ::hle::kMaxArgs ? (nargs) : ::hle::kMaxArgs;     \
             for (int i = 0; i < n; ++i) vals[i] = args[i];                           \
             ::hle::rec::Snapshot(#fn, vals, n);                                      \
+            const bool draw_ = ::hle::rec::IsDraw(#fn);                              \
             ::hle::rec::Capture(                                                    \
-                [vals, n](X86Context& c) -> uint32_t {                               \
+                [vals, n, st = ::hle::rec::CaptureDrawState(#fn, draw_)](X86Context& c) -> uint32_t { \
                     ::hle::rec::SetupArgs(c, ::hle::rec::AbiMap<A>::map, vals, n);   \
                     A a2{c};                                                         \
-                    return fn(c, a2);                                                \
+                    if (st) st(true);                                                \
+                    const uint32_t r_ = fn(c, a2);                                   \
+                    if (st) st(false);                                               \
+                    return r_;                                                       \
                 },                                                                   \
-                ::hle::rec::IsDraw(#fn));                                            \
+                draw_);                                                              \
             ::kernel::Return(ctx, 0, pops);                                          \
             return;                                                                  \
         }                                                                            \

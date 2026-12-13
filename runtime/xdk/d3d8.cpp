@@ -14,6 +14,8 @@
 #include <unordered_set>
 #include <vector>
 #include <functional>
+#include <memory>
+#include <string_view>
 
 #include "app/app.h"
 #if !defined(_WIN32) || defined(XBE_HOST_SDL)
@@ -241,10 +243,10 @@ void Load(const T& field, uint32_t va) {
     g_state.Mark(&field, sizeof(T));
 }
 
-// n bytes of the title's memory at va over g_state's bytes at p, marked when they differ
-void Refresh(const void* p, uint32_t va, size_t n) {
-    if (!std::memcmp(p, HostPtr(va), n)) return;
-    std::memcpy(const_cast<void*>(p), HostPtr(va), n);
+// n bytes at src (the title's memory, or a recorded copy of it) over g_state's bytes at p, marked when they differ
+void RefreshFrom(const void* p, const void* src, size_t n) {
+    if (!std::memcmp(p, src, n)) return;
+    std::memcpy(const_cast<void*>(p), src, n);
     g_state.Mark(p, n);
 }
 
@@ -342,13 +344,46 @@ uint32_t NewSurface(uint32_t w, uint32_t h, uint32_t fmt, uint32_t bpp) {
     return hdr;
 }
 
+// The deferred states as a draw of a recorded batch saw them: the title's deferred render-state block
+// [kRsDeferredFirst, kRsComplexFirst) and its whole deferred texture-state array, copied when the draw was
+// recorded. The hardware flushes those states into the push buffer at draw time, so a replay draws with the
+// record-time values, not with whatever the title has written to its arrays since (NCAA 2004's field lines:
+// a CLAMP address mode at record time, WRAP left behind by later draws, three stripes instead of one).
+struct DeferredSnapshot {
+    static constexpr uint32_t kRsBase = kRenderState + title::kRsDeferredFirst * 4,
+                              kRsBytes = (title::kRsComplexFirst - title::kRsDeferredFirst) * 4,
+                              kTssBytes = 4 * kStageStates * 4;
+    uint8_t rs[kRsBytes];
+    uint8_t tss[kTssBytes];
+};
+const DeferredSnapshot* g_replay_deferred = nullptr;  // set around a replayed draw
+
 void SyncDeferred() {
     // deferred states live in the title's memory, the inline SetRenderState and SetTextureStageState write them
-    for (const Run& r : kRsDeferred) Refresh(&g_state.rs[r.host], kRenderState + r.title * 4, r.count * 4);
+    const DeferredSnapshot* snap = g_replay_deferred;
+    for (const Run& r : kRsDeferred) {
+        const uint32_t va = kRenderState + r.title * 4;
+        RefreshFrom(&g_state.rs[r.host], snap ? snap->rs + (va - DeferredSnapshot::kRsBase) : HostPtr(va), r.count * 4);
+    }
     for (uint32_t s = 0; s < 4; s++)
-        for (const Run& r : kTssDeferred)
-            Refresh(&g_state.tss[s][r.host], kTextureState + (s * kStageStates + r.title) * 4, r.count * 4);
+        for (const Run& r : kTssDeferred) {
+            const uint32_t off = (s * kStageStates + r.title) * 4;
+            RefreshFrom(&g_state.tss[s][r.host], snap ? snap->tss + off : HostPtr(kTextureState + off), r.count * 4);
+        }
 }
+
+// Snapshot the deferred states for a draw being recorded into a batch (hle::rec::DrawState). Begin and
+// Clear do not read them; End, which draws, does.
+[[maybe_unused]] const bool g_rec_draw_state = [] {
+    hle::rec::DrawState() = [](std::string_view name) -> hle::rec::DrawStateFn {
+        if (name.ends_with("_Begin") || name.ends_with("_Clear")) return {};
+        auto snap = std::make_shared<DeferredSnapshot>();
+        std::memcpy(snap->rs, HostPtr(DeferredSnapshot::kRsBase), DeferredSnapshot::kRsBytes);
+        std::memcpy(snap->tss, HostPtr(kTextureState), DeferredSnapshot::kTssBytes);
+        return [snap](bool on) { g_replay_deferred = on ? snap.get() : nullptr; };
+    };
+    return true;
+}();
 
 float ZScale(const gpu::Surface& zs) {
     uint32_t f = zs.header ? (zs.format >> 8) & 0xFF : 0x2E;
