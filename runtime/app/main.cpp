@@ -229,7 +229,10 @@ void Pace() {
         next = now;
         return;
     }
-    auto period = std::chrono::nanoseconds(1000000000ull / cap);
+    // as on SDL: the cap is in game frames, so the host period divides by the virtual clock speed (cap 60 at 8x runs
+    // 480 host fps). Without it the Win32 host held a fast clock (kernel::SetTimeScale) to 60 frames a second.
+    const double scale = kernel::TimeScale();
+    auto period = std::chrono::nanoseconds(uint64_t(1000000000ull / (cap * scale)));
     next += period;
     if (next < now - period) next = now;
     while (clock::now() + std::chrono::milliseconds(2) < next) Sleep(1);

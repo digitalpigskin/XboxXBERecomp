@@ -3708,10 +3708,16 @@ void D3D12Backend::Present(const Surface& front) {
     uint32_t bi = swap_->GetCurrentBackBufferIndex();
     DrawFrame(t, bi);
     Submit(false);
-    bool vsync = app::Get().vsync;
-    auto perf_swap = PerfClock::now();
-    swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
-    g_perf.swap += PerfMs(perf_swap);
+    // While the game clock runs faster than real time (kernel::SetTimeScale above 1), frames aren't shown, as on
+    // Vulkan: a present is held to the display's rate (vsync, or the compositor without tearing), so waits counted
+    // in frames would take real time. The frame's work is submitted; without a present the back buffer index stays,
+    // and the window keeps the last frame shown.
+    if (kernel::TimeScale() <= 1.0) {
+        bool vsync = app::Get().vsync;
+        auto perf_swap = PerfClock::now();
+        swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        g_perf.swap += PerfMs(perf_swap);
+    }
 
     presents_++;
     presents_seen_.store(presents_);
