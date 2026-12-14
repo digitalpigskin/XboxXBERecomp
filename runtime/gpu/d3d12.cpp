@@ -27,7 +27,6 @@
 
 #include <imgui.h>
 #include <backends/imgui_impl_dx12.h>
-#include <backends/imgui_impl_win32.h>
 
 #include "app/app.h"
 #include "core/diag.h"
@@ -901,7 +900,7 @@ private:
 bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     guest_w_ = width;
     guest_h_ = height;
-    HWND hwnd = static_cast<HWND>(app::Window());
+    HWND hwnd = static_cast<HWND>(app::NativeWindowHandle());
     if (!CreateDevice()) return false;
     if (!CreateSwapChain(hwnd)) return false;
     CreateHeaps();
@@ -1113,7 +1112,7 @@ void D3D12Backend::WaitFence(uint64_t value) {
     const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
     while (WaitForSingleObject(event_, 1000) == WAIT_TIMEOUT) {
         if (!hwnd) {
-            hwnd = static_cast<HWND>(app::Window());
+            hwnd = static_cast<HWND>(app::NativeWindowHandle());
             GetWindowRect(hwnd, &r);
         }
         LOGW("d3d12: frame %llu not finished after 1 s (the GPU at %llu), the window is resized to restart presents",
@@ -3157,7 +3156,7 @@ void D3D12Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, 
 }
 
 void D3D12Backend::ResizeSwap() {
-    HWND hwnd = static_cast<HWND>(app::Window());
+    HWND hwnd = static_cast<HWND>(app::NativeWindowHandle());
     RECT rc;
     GetClientRect(hwnd, &rc);
     uint32_t w = std::max<LONG>(rc.right - rc.left, 1);
@@ -3595,7 +3594,7 @@ void D3D12Backend::BlitFrame(Target& t) {
 void D3D12Backend::RenderUi() {
     std::lock_guard lock(app::UiLock());
     ImGui_ImplDX12_NewFrame();
-    ImGui_ImplWin32_NewFrame();
+    app::UiPlatformNewFrame();  // SDL3 or Win32, whichever host made the window
     ImGui::NewFrame();
     if (app::kGame.ui) app::kGame.ui(fps_);
     ImGui::Render();
@@ -4171,6 +4170,18 @@ void D3D12Backend::SetGamma(const uint8_t* ramp) {
 
 }  // namespace
 
-std::unique_ptr<Backend> CreateBackend() { return std::make_unique<D3D12Backend>(); }
+std::unique_ptr<Backend> CreateD3D12Backend() { return std::make_unique<D3D12Backend>(); }
+
+bool D3D12Available() {
+    // the device CreateDevice would make, on the same adapters, made and dropped
+    ComPtr<IDXGIFactory2> factory;
+    if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) return false;
+    ComPtr<IDXGIFactory6> f6;
+    ComPtr<IDXGIAdapter1> adapter;
+    if (SUCCEEDED(factory.As(&f6))) f6->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter));
+    ComPtr<ID3D12Device> dev;
+    return SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev))) ||
+           SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)));
+}
 
 }  // namespace gpu

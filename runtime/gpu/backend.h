@@ -62,7 +62,12 @@ private:
     uint32_t fence_ = 0;
 };
 
+// the renderer the host chose (app::ActiveRenderer): Vulkan off Windows; on Windows the SDL host builds both
+// and the settings pick one, the Win32 host builds only Direct3D 12 (gpu/backend_select.cpp)
 std::unique_ptr<Backend> CreateBackend();
+std::unique_ptr<Backend> CreateVulkanBackend();  // gpu/vulkan.cpp
+std::unique_ptr<Backend> CreateD3D12Backend();   // gpu/d3d12.cpp
+bool D3D12Available();                           // a Direct3D 12 device can be made (gpu/d3d12.cpp)
 // the same backend driven from a thread of its own: calls return once recorded
 std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner);
 

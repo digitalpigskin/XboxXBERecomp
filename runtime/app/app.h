@@ -31,7 +31,21 @@ struct Settings {
     uint32_t hdr_paper_white = 200;  // nits the game's white is shown at in HDR
     uint32_t hdr_peak = 0;           // nits nothing goes past in HDR, 0 the display's own maximum
     std::string game;  // UTF-8: the game chosen in the launcher (a disc image, a folder or an xbe); "" looks in assets
+    // Windows: "vulkan" (the default) or "d3d12", read at start (a change applies on the next launch).
+    // Other platforms have only Vulkan; a "renderer" line there is ignored, with a log line.
+    std::string renderer = "vulkan";
 };
+
+// The renderer this run uses: the setting, unless it could not start (main_sdl.cpp), or the host's only one.
+enum class Renderer { Vulkan, D3D12 };
+Renderer ActiveRenderer();
+void SetActiveRenderer(Renderer r);
+const char* RendererName(Renderer r);  // "vulkan" or "d3d12", as the settings file has them
+// The host window as the OS knows it (an HWND on Windows, the SDL window elsewhere), for a renderer that
+// makes its own swap chain on it; null with no window (headless).
+void* NativeWindowHandle();
+// The ImGui platform layer's NewFrame (SDL3 or Win32), for a renderer that builds the overlay frame.
+void UiPlatformNewFrame();
 
 Settings& Get();
 void Load();

@@ -208,6 +208,8 @@ std::string GameArgument() {
 }
 
 void* Window() { return g_hwnd; }
+void* NativeWindowHandle() { return g_hwnd; }
+void UiPlatformNewFrame() { ImGui_ImplWin32_NewFrame(); }
 void RequestQuit() {
     if (g_hwnd) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
 }

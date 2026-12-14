@@ -703,7 +703,18 @@ void SetupPresentation(X86Context& ctx, uint32_t w, uint32_t h, uint32_t fmt, ui
     }
     if (!g_backend) {
         g_backend = gpu::CreateBackend();
-        if (!g_backend->Init(w, h)) LOGE("d3d: renderer init failed");
+        bool ok = g_backend->Init(w, h);
+#if defined(_WIN32) && defined(XBE_HOST_SDL)
+        // the Windows SDL host builds both renderers: Vulkan that cannot start (no usable device) hands over
+        if (!ok && app::ActiveRenderer() == app::Renderer::Vulkan && app::NativeWindowHandle() && gpu::D3D12Available()) {
+            LOGW("renderer: vulkan failed to start; falling back to d3d12");
+            app::SetActiveRenderer(app::Renderer::D3D12);
+            LOGR("renderer: d3d12 (fallback)");
+            g_backend = gpu::CreateD3D12Backend();
+            ok = g_backend->Init(w, h);
+        }
+#endif
+        if (!ok) LOGE("d3d: renderer init failed");
         g_frame_widened = g_backend->WidensFrame();
         if (kRenderThread) g_backend = gpu::CreateThreadedBackend(std::move(g_backend));
     }

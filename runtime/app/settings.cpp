@@ -89,6 +89,14 @@ void Load() {
         if (hdr == m) s.hdr = hdr;
     s.hdr_paper_white = t["hdr_paper_white"].value_or(s.hdr_paper_white);
     s.hdr_peak = t["hdr_peak"].value_or(s.hdr_peak);
+    if (auto r = t["renderer"].value<std::string>()) {
+#if defined(_WIN32)
+        if (*r == "vulkan" || *r == "d3d12") s.renderer = *r;
+        else LOGW("settings: renderer \"%s\" is not vulkan or d3d12; keeping %s", r->c_str(), s.renderer.c_str());
+#else
+        if (*r != "vulkan") LOGW("settings: renderer \"%s\" ignored: this platform has only Vulkan", r->c_str());
+#endif
+    }
     for (const Option& o : kGame.options) {
         if (o.flag) *o.flag = t[o.key].value_or(*o.flag);
         else *o.value = t[o.key].value_or(*o.value);
@@ -114,6 +122,9 @@ toml::table Table() {
                   {"hdr", s.hdr},
                   {"hdr_paper_white", int64_t(s.hdr_paper_white)},
                   {"hdr_peak", int64_t(s.hdr_peak)}};
+#if defined(_WIN32)
+    t.insert("renderer", s.renderer);  // off Windows there is nothing to choose
+#endif
     for (const Option& o : kGame.options) {
         if (o.flag) t.insert(o.key, *o.flag);
         else t.insert(o.key, int64_t(*o.value));
@@ -132,6 +143,18 @@ void Save() {
 std::filesystem::path HddDir() {
     return ExeDir() / (Instance() > 1 ? "hdd" + std::to_string(Instance()) : std::string("hdd"));
 }
+
+namespace {
+#if defined(_WIN32) && !defined(XBE_HOST_SDL)
+std::atomic<Renderer> g_renderer{Renderer::D3D12};  // the Win32 host has only Direct3D 12
+#else
+std::atomic<Renderer> g_renderer{Renderer::Vulkan};  // the SDL host settles it at start (main_sdl.cpp)
+#endif
+}  // namespace
+
+Renderer ActiveRenderer() { return g_renderer.load(std::memory_order_relaxed); }
+void SetActiveRenderer(Renderer r) { g_renderer.store(r, std::memory_order_relaxed); }
+const char* RendererName(Renderer r) { return r == Renderer::D3D12 ? "d3d12" : "vulkan"; }
 
 void LogSettings() {
     std::ostringstream text;

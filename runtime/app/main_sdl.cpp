@@ -317,6 +317,7 @@ void DoOpenGameWindow(bool apply) {
 static std::atomic<bool> g_imgui_sdl{false};
 
 void TryInitImGuiVulkan() {
+    if (ActiveRenderer() != Renderer::Vulkan) return;  // Direct3D 12 sets up its own ImGui renderer in Init
     if (g_imgui_vulkan.load(std::memory_order_relaxed) || !ImGui::GetCurrentContext()) return;
     const gpu::VulkanHandles& h = gpu::GetVulkanHandles();
     if (h.device == VK_NULL_HANDLE || h.renderPass == VK_NULL_HANDLE) return;
@@ -342,6 +343,43 @@ void TryInitImGuiVulkan() {
     g_imgui_vulkan.store(true, std::memory_order_relaxed);
     LOGI("imgui: Vulkan backend ready (%u images)", h.imageCount);
 }
+
+// Why there is no HDR: the Vulkan renderer has no HDR swap chain (Direct3D 12 reports its own state).
+const char* NoHdrWhy() {
+#if defined(_WIN32)
+    return "HDR needs the Direct3D 12 renderer";
+#else
+    return "HDR is not available on Linux";
+#endif
+}
+
+#if defined(_WIN32)
+// The renderer for this run, settled before the window is made: the setting, or XBE_RENDERER=vulkan|d3d12
+// (a per-run override of the setting, for tests), then Vulkan when Direct3D 12 cannot run here.
+void ChooseRenderer(bool headless) {
+    Renderer want = Get().renderer == "d3d12" ? Renderer::D3D12 : Renderer::Vulkan;
+    const char* from = "settings";
+    const char* asked = Get().renderer.c_str();
+    if (const char* e = std::getenv("XBE_RENDERER"); e && *e) {
+        if (std::strcmp(e, "vulkan") == 0 || std::strcmp(e, "d3d12") == 0) {
+            want = std::strcmp(e, "d3d12") == 0 ? Renderer::D3D12 : Renderer::Vulkan;
+            from = "XBE_RENDERER";
+            asked = e;
+        } else {
+            LOGW("renderer: XBE_RENDERER=%s is not vulkan or d3d12; ignored", e);
+        }
+    }
+    if (want == Renderer::D3D12 && headless) {
+        LOGW("renderer: d3d12 has no headless mode; using vulkan");
+        want = Renderer::Vulkan;
+    } else if (want == Renderer::D3D12 && !gpu::D3D12Available()) {
+        LOGW("renderer: d3d12 failed to start (no Direct3D 12 device); falling back to vulkan");
+        want = Renderer::Vulkan;
+    }
+    SetActiveRenderer(want);
+    LOGR("renderer: %s (asked for %s in %s)", RendererName(want), asked, from);
+}
+#endif
 
 bool HandleEvent(const SDL_Event& e) {  // window thread; true: quit
     // ImGui first, under the same lock the renderer builds its frame with,
@@ -445,6 +483,17 @@ int Instance() {
 
 void* Window() { return g_window; }
 
+void* NativeWindowHandle() {
+#if defined(_WIN32)
+    if (!g_window) return nullptr;
+    return SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+#else
+    return g_window;
+#endif
+}
+
+void UiPlatformNewFrame() { ImGui_ImplSDL3_NewFrame(); }
+
 void RequestQuit() {
     SDL_Event e{};
     e.type = SDL_EVENT_QUIT;
@@ -541,8 +590,8 @@ void SetCursorVisible(bool visible) {
 bool CursorVisible() { return SDL_CursorVisible(); }
 
 HdrInfo QueryHdr() {
-    // No HDR swap chain exists in the Vulkan build; say so, never pretend.
-    return {false, false, 0, "HDR is not available on Linux"};
+    // No HDR swap chain exists in the Vulkan renderer; say so, never pretend.
+    return {false, false, 0, NoHdrWhy()};
 }
 
 }  // namespace platform
@@ -596,14 +645,30 @@ int main(int argc, char** argv) {
     // NCAA_HEADLESS=1 (with SDL_VIDEODRIVER=dummy): no window, no surface,
     // no swapchain; the backend renders to its offscreen target only.
     const bool headless = std::getenv("NCAA_HEADLESS") != nullptr;
+#if defined(_WIN32)
+    app::ChooseRenderer(headless);
+#else
+    LOGR("renderer: vulkan");
+#endif
     app::Mode out = app::Output();
     if (!headless) {
-        SDL_WindowFlags flags = SDL_WINDOW_VULKAN;
+        // Direct3D 12 makes its swap chain on the window's HWND; only Vulkan needs SDL's Vulkan window
+        SDL_WindowFlags flags = app::ActiveRenderer() == app::Renderer::Vulkan ? SDL_WINDOW_VULKAN : SDL_WindowFlags(0);
         if (app::Get().display_mode == app::DisplayMode::Windowed) flags |= SDL_WINDOW_RESIZABLE;
         else if (app::Get().display_mode == app::DisplayMode::Borderless) flags |= SDL_WINDOW_BORDERLESS;
         if (splash || handover) flags |= SDL_WINDOW_HIDDEN;
         std::string title = app::Narrow(app::kGame.title);
         app::g_window = SDL_CreateWindow(title.c_str(), int(std::max(out.width, 1u)), int(std::max(out.height, 1u)), flags);
+#if defined(_WIN32)
+        // a Vulkan window needs a working Vulkan loader and driver; without one, Direct3D 12 takes a plain window
+        if (!app::g_window && (flags & SDL_WINDOW_VULKAN) && gpu::D3D12Available()) {
+            LOGW("renderer: vulkan failed to start (window: %s); falling back to d3d12", SDL_GetError());
+            app::SetActiveRenderer(app::Renderer::D3D12);
+            LOGR("renderer: d3d12 (fallback)");
+            flags &= ~SDL_WindowFlags(SDL_WINDOW_VULKAN);
+            app::g_window = SDL_CreateWindow(title.c_str(), int(std::max(out.width, 1u)), int(std::max(out.height, 1u)), flags);
+        }
+#endif
         if (!app::g_window) {
             LOGE("sdl: window failed: %s", SDL_GetError());
             return 1;
@@ -612,32 +677,44 @@ int main(int argc, char** argv) {
     }
     app::CacheClientSize();
     app::g_focus = !headless && SDL_GetKeyboardFocus() == app::g_window;
-    // HDR is honestly off on this platform, from the start.
-    app::SetHdr({false, false, 0, "HDR is not available on Linux"});
-
     // Vulkan handshake: the backend owns the instance; SDL names the
     // extensions it needs, the backend creates it, SDL makes the surface.
     // NCAA_HEADLESS=1 (with SDL_VIDEODRIVER=dummy): no swapchain, the backend
     // renders to its offscreen target and the frame loop free-runs.
-    uint32_t ext_count = 0;
-    char const* const* exts = nullptr;
-    if (!headless) {
-        exts = SDL_Vulkan_GetInstanceExtensions(&ext_count);
-        if (!exts) {
-            LOGE("sdl: no Vulkan instance extensions: %s", SDL_GetError());
-            return 1;
+    auto start_vulkan = [&]() -> bool {
+        uint32_t ext_count = 0;
+        char const* const* exts = nullptr;
+        if (!headless) {
+            exts = SDL_Vulkan_GetInstanceExtensions(&ext_count);
+            if (!exts) {
+                LOGE("sdl: no Vulkan instance extensions: %s", SDL_GetError());
+                return false;
+            }
         }
-    }
-    gpu::SetVulkanInstanceExtensions(exts, ext_count);
-    VkInstance instance = gpu::VulkanInstance();
-    if (instance == VK_NULL_HANDLE) return 1;
-    VkSurfaceKHR surface = VK_NULL_HANDLE;
-    if (!headless && !SDL_Vulkan_CreateSurface(app::g_window, instance, nullptr, &surface)) {
-        LOGE("vulkan: surface failed: %s", SDL_GetError());
+        gpu::SetVulkanInstanceExtensions(exts, ext_count);
+        VkInstance instance = gpu::VulkanInstance();
+        if (instance == VK_NULL_HANDLE) return false;
+        VkSurfaceKHR surface = VK_NULL_HANDLE;
+        if (!headless && !SDL_Vulkan_CreateSurface(app::g_window, instance, nullptr, &surface)) {
+            LOGE("vulkan: surface failed: %s", SDL_GetError());
+            return false;
+        }
+        if (headless) LOGI("vulkan: headless (no surface): offscreen present only");
+        gpu::SetVulkanSurface(instance, surface);
+        return true;
+    };
+    if (app::ActiveRenderer() == app::Renderer::Vulkan && !start_vulkan()) {
+#if defined(_WIN32)
+        if (headless || !gpu::D3D12Available()) return 1;
+        LOGW("renderer: vulkan failed to start; falling back to d3d12");
+        app::SetActiveRenderer(app::Renderer::D3D12);
+        LOGR("renderer: d3d12 (fallback)");
+#else
         return 1;
+#endif
     }
-    if (headless) LOGI("vulkan: headless (no surface): offscreen present only");
-    gpu::SetVulkanSurface(instance, surface);
+    // HDR: the Vulkan renderer has none, from the start; Direct3D 12 reports its own once it looks at the display.
+    if (app::ActiveRenderer() == app::Renderer::Vulkan) app::SetHdr({false, false, 0, app::NoHdrWhy()});
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -645,7 +722,8 @@ int main(int argc, char** argv) {
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     if (!headless && app::g_window) {
-        ImGui_ImplSDL3_InitForVulkan(app::g_window);
+        if (app::ActiveRenderer() == app::Renderer::D3D12) ImGui_ImplSDL3_InitForD3D(app::g_window);
+        else ImGui_ImplSDL3_InitForVulkan(app::g_window);
         app::g_imgui_sdl.store(true, std::memory_order_relaxed);
     }
     // ImGui_ImplVulkan_Init waits for the backend's device: TryInitImGuiVulkan

@@ -1,7 +1,7 @@
 // The title's Direct3D 8 calls drawn with Vulkan 1.2: the native Linux backend behind
 // gpu::Backend, matching d3d12.cpp's observable behaviour (same surfaces, read-back rules,
 // clear mask, gamma at present, internal-resolution scaling) on the Vulkan API instead.
-// The whole file is the non-Windows CreateBackend; d3d12.cpp keeps the Windows one.
+// Built off Windows and in the Windows SDL host, where it is one of the two renderers (gpu/backend_select.cpp).
 #if !defined(_WIN32) || defined(XBE_HOST_SDL)
 
 #include "gpu/vulkan.h"
@@ -3872,6 +3872,6 @@ void VulkanBackend::Destroy() {
     if (instance_) { DestroyVkMessenger(); vkDestroyInstance(instance_, nullptr); instance_ = VK_NULL_HANDLE; std::lock_guard lock(g_handover_lock); g_instance = VK_NULL_HANDLE; g_handles = VulkanHandles{}; }
 }
 }  // namespace
-std::unique_ptr<Backend> CreateBackend() { return std::make_unique<VulkanBackend>(); }
+std::unique_ptr<Backend> CreateVulkanBackend() { return std::make_unique<VulkanBackend>(); }
 }  // namespace gpu
 #endif  // !defined(_WIN32)

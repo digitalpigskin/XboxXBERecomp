@@ -117,6 +117,10 @@ set(XBE_IMGUI_SOURCES
     ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp)
+if(WIN32)
+# the Windows SDL host builds Direct3D 12 beside Vulkan; the settings pick one at start
+list(APPEND XBE_IMGUI_SOURCES ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp)
+endif()
 endif()
 
 file(GLOB XBE_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XBE_SDK_DIR}/runtime/*/*.cpp)
@@ -147,6 +151,8 @@ endif()
 if(WIN32)
 # Windows keeps its Win32 splash (WIC), so the PNG decoder and zlib stay Linux-only
 list(REMOVE_ITEM XBE_RUNTIME_SOURCES ${XBE_SDK_DIR}/runtime/app/image_decode.cpp)
+# and builds Direct3D 12 as the second renderer (the "renderer" setting, gpu/backend_select.cpp)
+list(APPEND XBE_RUNTIME_SOURCES ${XBE_SDK_DIR}/runtime/gpu/d3d12.cpp)
 endif()
 list(REMOVE_DUPLICATES XBE_RUNTIME_SOURCES)
 find_package(Vulkan REQUIRED)
@@ -239,7 +245,7 @@ function(add_xbe_image target xbe config partitions game_dir)
     target_compile_definitions(${target} PRIVATE XBE_HOST_SDL=1 ${XBE_SHADER_DEFINES})
     target_include_directories(${target} SYSTEM PRIVATE ${XBE_SHADER_INCLUDES})
     target_link_libraries(${target} PRIVATE tomlplusplus::tomlplusplus SDL3::SDL3-static Vulkan::Vulkan
-        ${XBE_SHADER_LIBS} ole32 windowscodecs dbghelp winmm dwmapi ws2_32)
+        ${XBE_SHADER_LIBS} d3d12 dxgi dxguid d3dcompiler ole32 windowscodecs dbghelp winmm dwmapi ws2_32)
     if(EXISTS "$ENV{VULKAN_SDK}/Bin/dxcompiler.dll")
         add_custom_command(TARGET ${target} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "$ENV{VULKAN_SDK}/Bin/dxcompiler.dll" $<TARGET_FILE_DIR:${target}>)
