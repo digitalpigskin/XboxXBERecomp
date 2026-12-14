@@ -714,6 +714,8 @@ private:
     };
     void CapSave(const CapImage& img, const char* name);
     void CapSave(Target& t, const char* name);
+    bool SaveBmp(const CapImage& img, const std::filesystem::path& file, bool opaque);
+    void PeriodicCapture(Target& front);
     // XBE_CAPTURE_PROBE: the probed pixel after a capture's clear or draw into a frame sized target (true when it took a
     // slot), whether the draw's triangles reach that pixel, then the story of both at the capture's end
     bool ProbeTarget(Target& t, bool clear);
@@ -3703,6 +3705,51 @@ void D3D12Backend::CountFps() {
     }
 }
 
+// XBE_VK_TRACE_PACING=1, as the Vulkan renderer writes it (the name is kept so tools/run_check.py and
+// docs/testing.md read either renderer's log): about once a second the host time between presents, their
+// count, mean and longest, and how many took over 20 ms; each interval over 20 ms on its own line with
+// what that frame did (counter deltas since the previous present). Off by default.
+void TracePacingLines(uint64_t presents) {
+    static const bool pacing = XBE_GETENV("XBE_VK_TRACE_PACING") != nullptr;
+    if (!pacing) return;
+    static int64_t last = 0, windowStart = 0;
+    static int count = 0, slow = 0;
+    static double sumMs = 0.0, maxMs = 0.0;
+    static Perf prevPerf;
+    static uint64_t prevWait = 0;
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (last) {
+        const double ms = double(now - last) / 1e6;
+        sumMs += ms; maxMs = std::max(maxMs, ms); count++;
+        if (ms > 20.0) {
+            slow++;
+            const Perf& p = g_perf;
+            // LogPerf (XBE_PERF) zeroes the counters once a second: a counter below its last value has
+            // been reset, so its delta is the counter itself
+            auto d = [](auto cur, auto prev) { return cur >= prev ? cur - prev : cur; };
+            const uint64_t wait = g_perf_wait_ns.load(std::memory_order_relaxed);
+            LOGI("vk-pacing: slow present %llu: %.2f ms | this frame: %llu draws, %llu shaders, %llu psos, "
+                 "%llu tex uploads (%llu new, upload %.2f ms), %.2f MB upload, host draw %.2f ms, present %.2f ms, title waited %.2f ms",
+                 (unsigned long long)presents, ms, (unsigned long long)d(p.draws, prevPerf.draws),
+                 (unsigned long long)d(p.shaders, prevPerf.shaders), (unsigned long long)d(p.psos, prevPerf.psos),
+                 (unsigned long long)d(p.texups, prevPerf.texups), (unsigned long long)d(p.newtex, prevPerf.newtex),
+                 d(p.texup, prevPerf.texup), double(d(p.upload, prevPerf.upload)) / 1048576.0, d(p.draw, prevPerf.draw),
+                 d(p.present, prevPerf.present), double(d(wait, prevWait)) / 1e6);
+        }
+    } else {
+        windowStart = now;
+    }
+    last = now;
+    prevPerf = g_perf;
+    prevWait = g_perf_wait_ns.load(std::memory_order_relaxed);
+    if (now - windowStart >= 1000000000 && count) {
+        LOGI("vk-pacing: present %llu: %d frames, mean %.2f ms, max %.2f ms, %d over 20 ms",
+             (unsigned long long)presents, count, sumMs / count, maxMs, slow);
+        windowStart = now; count = slow = 0; sumMs = maxMs = 0.0;
+    }
+}
+
 void LogPerf() {
     static PerfClock::time_point perf_start = PerfClock::now();
     static uint64_t perf_frames = 0;
@@ -3742,8 +3789,11 @@ void LogPerf() {
     }
 }
 
+void TracePacingLines(uint64_t presents);  // XBE_VK_TRACE_PACING, below
+
 void D3D12Backend::Present(const Surface& front) {
     PerfScope perf_present{g_perf.present};
+    TracePacingLines(presents_);
     if (cap_) {
         FinishCapture(front);
     } else if (g_capture.exchange(false) && CaptureOn()) {
@@ -3753,6 +3803,7 @@ void D3D12Backend::Present(const Surface& front) {
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (t) Resolve(*t);
+    if (t) PeriodicCapture(*t);
     if (ramp_dirty_) UploadGammaRamp();
     Transition(lut_.Get(), lut_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
@@ -4082,11 +4133,19 @@ constexpr int kBmpImageSize = 34;
 constexpr uint32_t kBmpInfoBytes = 40;
 
 void D3D12Backend::CapSave(const CapImage& img, const char* name) {
+    SaveBmp(img, cap_dir_ / (std::string(name) + ".bmp"), false);
+}
+
+// img at img.w x img.h as a top-down 32-bit BMP; opaque sets alpha to 255 (a display ignores the front buffer's
+// alpha, image viewers do not)
+bool D3D12Backend::SaveBmp(const CapImage& img, const std::filesystem::path& file, bool opaque) {
     ComPtr<ID3D12Resource> down = Shrink(img.res, *img.state, img.fmt, img.w, img.h, {.mul = img.mul});
     std::vector<uint8_t> px;
-    if (!down || !ReadBack(down.Get(), img.w, img.h, px)) return;
-    FILE* f = _wfopen((cap_dir_ / (std::string(name) + ".bmp")).c_str(), L"wb");
-    if (!f) return;
+    if (!down || !ReadBack(down.Get(), img.w, img.h, px)) return false;
+    if (opaque)
+        for (size_t i = 3; i < px.size(); i += 4) px[i] = 0xFF;
+    FILE* f = _wfopen(file.c_str(), L"wb");
+    if (!f) return false;
     uint8_t hd[kBmpHeaderBytes] = {'B', 'M'};  // BITMAPFILEHEADER and BITMAPINFOHEADER, top down 32 bit
     auto put = [&](int o, uint32_t v) { std::memcpy(hd + o, &v, 4); };
     put(kBmpFileSize, kBmpHeaderBytes + uint32_t(px.size()));
@@ -4100,6 +4159,29 @@ void D3D12Backend::CapSave(const CapImage& img, const char* name) {
     fwrite(hd, 1, kBmpHeaderBytes, f);
     fwrite(px.data(), 1, px.size(), f);
     fclose(f);
+    return true;
+}
+
+// XBE_VK_CAPTURE_EVERY=<n> with XBE_CAPTURE_DIR: every n-th present, the front buffer as front_<present>.bmp
+// (guest size) and front_<present>_host.bmp (render size), as the Vulkan renderer writes them (the names are
+// kept so tools/probe_mode.py --capture-every and the frame checks read either renderer's captures).
+// XBE_VK_CAPTURE_FROM=<present> skips the presents before it. Off by default.
+void D3D12Backend::PeriodicCapture(Target& front) {
+    static const uint32_t every = [] { const char* v = XBE_GETENV("XBE_VK_CAPTURE_EVERY"); return v ? uint32_t(std::strtoul(v, nullptr, 10)) : 0u; }();
+    static const uint64_t from = [] { const char* v = XBE_GETENV("XBE_VK_CAPTURE_FROM"); return v ? uint64_t(std::strtoull(v, nullptr, 10)) : 0ull; }();
+    if (!every || diag::CaptureDir().empty() || front.depth) return;
+    if (presents_ < from || presents_ % every != 0) return;
+    std::error_code ec;
+    std::filesystem::path dir = std::filesystem::weakly_canonical(app::ExeDir() / diag::CaptureDir(), ec);
+    std::filesystem::create_directories(dir, ec);
+    char name[64], hname[64];
+    std::snprintf(name, sizeof(name), "front_%05llu.bmp", (unsigned long long)presents_);
+    std::snprintf(hname, sizeof(hname), "front_%05llu_host.bmp", (unsigned long long)presents_);
+    const CapImage guest{.res = front.res.Get(), .state = &front.state, .fmt = front.fmt, .w = front.gw, .h = front.gh, .mul = front.range};
+    const CapImage host{.res = front.res.Get(), .state = &front.state, .fmt = front.fmt, .w = front.w, .h = front.h, .mul = front.range};
+    const bool ok = SaveBmp(guest, dir / name, true) && SaveBmp(host, dir / hname, true);
+    LOGI("d3d12: periodic front capture %s (present %llu, guest %ux%u host %ux%u drawn=%d)%s", (dir / name).string().c_str(),
+         (unsigned long long)presents_, front.gw, front.gh, front.w, front.h, int(front.drawn), ok ? "" : " failed");
 }
 
 void D3D12Backend::CapSave(Target& t, const char* name) {
