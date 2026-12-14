@@ -354,6 +354,7 @@ private:
         uint64_t used = 0; VkDescriptorPool pool = VK_NULL_HANDLE; uint32_t sets = 0; uint64_t gen = 0;
         VkSemaphore imageAvailable = VK_NULL_HANDLE, renderFinished = VK_NULL_HANDLE;
         std::vector<std::function<void()>> garbage;
+        bool timed = false;  // XBE_VK_TRACE_GPU_TIME: the submitted segment carries a timestamp pair
     };
     struct Alloc { VkBuffer buffer = VK_NULL_HANDLE; uint64_t off = 0; uint8_t* cpu = nullptr; };
     struct Late {
@@ -526,6 +527,10 @@ private:
     // into the 16-byte hardware report. The pool is reset when a command segment
     // opens (vkCmdResetQueryPool is illegal inside a render pass).
     VkQueryPool visPool_ = VK_NULL_HANDLE;
+    // XBE_VK_TRACE_GPU_TIME: two timestamps per frame slot (segment start, segment end).
+    VkQueryPool gpuTimePool_ = VK_NULL_HANDLE;
+    double gpuTickNs_ = 0.0;
+    void ReadGpuTime(Frame& f);
     static constexpr uint32_t kVisQueries = 512;
     uint32_t visNext_ = 0;
     std::vector<uint32_t> visCounted_;
@@ -769,6 +774,11 @@ void VulkanBackend::EnsureRecording() {
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     vkBeginCommandBuffer(f.cmd, &bi); recording_ = true;
     if (visPool_) vkCmdResetQueryPool(f.cmd, visPool_, 0, kVisQueries);
+    if (gpuTimePool_) {
+        const uint32_t q = uint32_t(&f - frames_) * 2;
+        vkCmdResetQueryPool(f.cmd, gpuTimePool_, q, 2);
+        vkCmdWriteTimestamp(f.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, gpuTimePool_, q);
+    }
 }
 // An allocation is only valid in the segment that will record its use: it must be
 // handed out while that segment is open, stamped with its generation. Anything
@@ -788,8 +798,23 @@ void VulkanBackend::CheckAllocGeneration(const char* what) {
 void VulkanBackend::EnsureSetRoom() { if (recording_ && Cur().sets >= kSetsPerSegment) Flush(); }
 void VulkanBackend::RunGarbage(Frame& f) { for (auto& fn : f.garbage) fn(); f.garbage.clear(); }
 void VulkanBackend::WaitFrame(Frame& f) {
-    if (f.fencePending) { vkWaitForFences(device_, 1, &f.fence, VK_TRUE, UINT64_MAX); f.fencePending = false; }
+    if (f.fencePending) { vkWaitForFences(device_, 1, &f.fence, VK_TRUE, UINT64_MAX); f.fencePending = false; ReadGpuTime(f); }
     RunGarbage(f);
+}
+// GPU time of the segment whose fence has just signalled, summed into g_gpuTimeNs for the pacing line.
+static std::atomic<uint64_t> g_gpuTimeNs{0}, g_gpuSegments{0}, g_gpuMaxSegNs{0};
+void VulkanBackend::ReadGpuTime(Frame& f) {
+    if (!f.timed) return;
+    f.timed = false;
+    uint64_t ts[2] = {};
+    const uint32_t q = uint32_t(&f - frames_) * 2;
+    if (vkGetQueryPoolResults(device_, gpuTimePool_, q, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+    if (ts[1] < ts[0]) return;
+    const uint64_t ns = uint64_t(double(ts[1] - ts[0]) * gpuTickNs_);
+    g_gpuTimeNs.fetch_add(ns, std::memory_order_relaxed);
+    g_gpuSegments.fetch_add(1, std::memory_order_relaxed);
+    uint64_t m = g_gpuMaxSegNs.load(std::memory_order_relaxed);
+    while (ns > m && !g_gpuMaxSegNs.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
 }
 void VulkanBackend::DiscardRecordedLate() {
     // D7/D3: called only when a segment never reached the queue. Every Late slot
@@ -808,6 +833,7 @@ void VulkanBackend::Submit(bool wait, VkSemaphore waitSem, VkSemaphore signalSem
     if (!recording_) { if (wait && device_) vkQueueWaitIdle(queue_); return; }
     FlushPass();  // a segment may not end inside a render pass
     Frame& f = Cur();
+    if (gpuTimePool_) vkCmdWriteTimestamp(f.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpuTimePool_, uint32_t(&f - frames_) * 2 + 1);
     // D7: every result is checked. On any failure the fence is left not pending and
     // submitCounter_ does not advance, so the next WaitFrame cannot block forever
     // on a fence that was reset but never submitted; the failure is logged loudly
@@ -853,6 +879,7 @@ void VulkanBackend::Submit(bool wait, VkSemaphore waitSem, VkSemaphore signalSem
         return;
     }
     f.fencePending = true;
+    f.timed = gpuTimePool_ != VK_NULL_HANDLE;
     // D2: publish the submission only after vkQueueSubmit succeeded; DeliverLate
     // (title thread) reads this atomic and the per-slot VkFence, never a shared map.
     submitCounter_.fetch_add(1, std::memory_order_release);
@@ -956,6 +983,22 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
             visPool_ = VK_NULL_HANDLE;
             LOGE("vulkan: visibility query pool creation failed; reports stay pending");
         }
+    }
+    // Diagnostic: XBE_VK_TRACE_GPU_TIME=1 (with XBE_VK_TRACE_PACING=1) times every submitted
+    // segment on the GPU with a pair of timestamps and adds the GPU busy time per present to the
+    // pacing line. Read back only after the segment's fence has signalled, so it adds no stall.
+    // Off by default.
+    if (XBE_GETENV("XBE_VK_TRACE_GPU_TIME")) {
+        VkPhysicalDeviceProperties props; vkGetPhysicalDeviceProperties(physical_, &props);
+        uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nq, nullptr);
+        std::vector<VkQueueFamilyProperties> qf(nq); vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nq, qf.data());
+        if (qfamily_ < nq && qf[qfamily_].timestampValidBits && props.limits.timestampPeriod > 0.0f) {
+            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 2 * kFrames;
+            if (vkCreateQueryPool(device_, &qi, nullptr, &gpuTimePool_) == VK_SUCCESS) gpuTickNs_ = props.limits.timestampPeriod;
+            else gpuTimePool_ = VK_NULL_HANDLE;
+        }
+        LOGI("vk-gpu-time: %s (tick %.3f ns)", gpuTimePool_ ? "on" : "unavailable on this queue", gpuTickNs_);
     }
     {
         VkDescriptorSetLayoutBinding b[10]{};
@@ -3391,8 +3434,18 @@ void VulkanBackend::Present(const Surface& front) {
         last = now;
         prevPerf = g_vkPerf; prevWait = g_perf_wait_ns.load(std::memory_order_relaxed);
         if (now - windowStart >= 1000000000 && count) {
-            LOGI("vk-pacing: present %llu: %d frames, mean %.2f ms, max %.2f ms, %d over 20 ms",
-                 (unsigned long long)presents_, count, sumMs / count, maxMs, slow);
+            if (gpuTimePool_) {
+                const uint64_t gns = g_gpuTimeNs.exchange(0, std::memory_order_relaxed);
+                const uint64_t segs = g_gpuSegments.exchange(0, std::memory_order_relaxed);
+                const uint64_t gmax = g_gpuMaxSegNs.exchange(0, std::memory_order_relaxed);
+                LOGI("vk-pacing: present %llu: %d frames, mean %.2f ms, max %.2f ms, %d over 20 ms | gpu %.2f ms/present, "
+                     "%llu segments, longest segment %.2f ms",
+                     (unsigned long long)presents_, count, sumMs / count, maxMs, slow, double(gns) / 1e6 / count,
+                     (unsigned long long)segs, double(gmax) / 1e6);
+            } else {
+                LOGI("vk-pacing: present %llu: %d frames, mean %.2f ms, max %.2f ms, %d over 20 ms",
+                     (unsigned long long)presents_, count, sumMs / count, maxMs, slow);
+            }
             windowStart = now; count = slow = 0; sumMs = maxMs = 0.0;
         }
     }
@@ -3751,6 +3804,7 @@ void VulkanBackend::Destroy() {
         vkDestroySemaphore(device_, f.imageAvailable, nullptr); vkDestroySemaphore(device_, f.renderFinished, nullptr); vkDestroyFence(device_, f.fence, nullptr);
     }
     if (visPool_) { vkDestroyQueryPool(device_, visPool_, nullptr); visPool_ = VK_NULL_HANDLE; }
+    if (gpuTimePool_) { vkDestroyQueryPool(device_, gpuTimePool_, nullptr); gpuTimePool_ = VK_NULL_HANDLE; }
     vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr); vkDestroyDescriptorSetLayout(device_, setLayout_, nullptr);
     vkDestroyCommandPool(device_, pool_, nullptr); vkDestroyDevice(device_, nullptr); device_ = VK_NULL_HANDLE;
     if (surface_) { vkDestroySurfaceKHR(instance_, surface_, nullptr); surface_ = VK_NULL_HANDLE; std::lock_guard lock(g_handover_lock); g_surface = VK_NULL_HANDLE; }
