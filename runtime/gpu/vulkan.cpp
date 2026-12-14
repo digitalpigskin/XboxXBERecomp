@@ -2677,7 +2677,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                      SimpleState(s, kMColorWriteEnable),
                      double(s.viewport.min_z), double(s.viewport.max_z), double(s.zscale),
                      s.vs_handle, s.ps ? s.ps->handle : 0u, s.textures[0]);
-                LOGI("field-state2 tss0=%u/%u,%u,%u,%u/a%u/%u,%u,%u,%u r%u tss1=%u/%u,%u,%u,%u/a%u/%u,%u,%u,%u r%u tss2=%u/%u,%u,%u,%u/a%u/%u,%u,%u,%u r%u tss3=%u/%u,%u,%u,%u/a%u/%u,%u,%u,%u r%u psc0=(%.3f,%.3f,%.3f,%.3f) psc1=(%.3f,%.3f,%.3f,%.3f) psc2=(%.3f,%.3f,%.3f,%.3f)",
+                LOGI("field-state2 tss0=%u/%u,%u,%u/a%u/%u,%u,%u r%u tss1=%u/%u,%u,%u/a%u/%u,%u,%u r%u tss2=%u/%u,%u,%u/a%u/%u,%u,%u r%u tss3=%u/%u,%u,%u/a%u/%u,%u,%u r%u psc0=(%.3f,%.3f,%.3f,%.3f) psc1=(%.3f,%.3f,%.3f,%.3f) psc2=(%.3f,%.3f,%.3f,%.3f)",
                      s.tss[0][kTssColorOp], s.tss[0][kTssColorArg0], s.tss[0][kTssColorArg1], s.tss[0][kTssColorArg2],
                      s.tss[0][kTssAlphaOp], s.tss[0][kTssAlphaArg0], s.tss[0][kTssAlphaArg1], s.tss[0][kTssAlphaArg2], s.tss[0][kTssResultArg],
                      s.tss[1][kTssColorOp], s.tss[1][kTssColorArg0], s.tss[1][kTssColorArg1], s.tss[1][kTssColorArg2],
