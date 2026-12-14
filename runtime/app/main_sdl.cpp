@@ -642,9 +642,10 @@ int main(int argc, char** argv) {
     app::g_apply_event = SDL_RegisterEvents(2);
     app::g_open_event = app::g_apply_event + 1;
 
-    // NCAA_HEADLESS=1 (with SDL_VIDEODRIVER=dummy): no window, no surface,
+    // XBE_HEADLESS=1 (with SDL_VIDEODRIVER=dummy): no window, no surface,
     // no swapchain; the backend renders to its offscreen target only.
-    const bool headless = std::getenv("NCAA_HEADLESS") != nullptr;
+    // NCAA_HEADLESS is the older name and still works.
+    const bool headless = std::getenv("XBE_HEADLESS") != nullptr || std::getenv("NCAA_HEADLESS") != nullptr;
 #if defined(_WIN32)
     app::ChooseRenderer(headless);
 #else
@@ -679,7 +680,7 @@ int main(int argc, char** argv) {
     app::g_focus = !headless && SDL_GetKeyboardFocus() == app::g_window;
     // Vulkan handshake: the backend owns the instance; SDL names the
     // extensions it needs, the backend creates it, SDL makes the surface.
-    // NCAA_HEADLESS=1 (with SDL_VIDEODRIVER=dummy): no swapchain, the backend
+    // XBE_HEADLESS=1 (with SDL_VIDEODRIVER=dummy): no swapchain, the backend
     // renders to its offscreen target and the frame loop free-runs.
     auto start_vulkan = [&]() -> bool {
         uint32_t ext_count = 0;
