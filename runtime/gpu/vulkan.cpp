@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -252,6 +253,9 @@ struct ImageRes {
     VkImageView view = VK_NULL_HANDLE, srvView = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED; VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     uint32_t w = 0, h = 0, layers = 1;
+    // Pooled images (sampled textures) live in a shared block instead of owning mem:
+    // block indexes texBlocks_, and [offset, offset + size) is theirs.
+    uint32_t block = UINT32_MAX; VkDeviceSize offset = 0, size = 0;
     VkImageView SampleView() const { return srvView ? srvView : view; }
     bool Valid() const { return image != VK_NULL_HANDLE; }
 };
@@ -383,7 +387,15 @@ private:
     // recorded-but-never-submitted; drop their stamps so they are never delivered.
     void DiscardRecordedLate();
     ImageRes CreateImage(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect,
-                         uint32_t layers = 1, VkImageType type = VK_IMAGE_TYPE_2D, uint32_t mips = 1);
+                         uint32_t layers = 1, VkImageType type = VK_IMAGE_TYPE_2D, uint32_t mips = 1, bool pooled = false);
+    // Sampled textures are sub-allocated from 64 MiB device-local blocks: a scene cut creates
+    // 70-160 new textures, and a vkAllocateMemory for each cost ~0.45 ms (most of the
+    // cut's hitch). Every image in a block is optimal-tiling, so bufferImageGranularity does
+    // not apply between neighbours. First fit; freed ranges merge with free neighbours.
+    struct TexBlock { VkDeviceMemory mem = VK_NULL_HANDLE; uint32_t type = 0; std::map<VkDeviceSize, VkDeviceSize> free; };
+    std::vector<TexBlock> texBlocks_;
+    bool TexSubAlloc(uint32_t type, VkDeviceSize size, VkDeviceSize align, ImageRes& r);
+    void TexSubFree(ImageRes& r);
     VkImageView MakeView(VkImage image, VkFormat fmt, VkImageViewType type, VkImageAspectFlags aspect, uint32_t levels, uint32_t layers);
     void DestroyImage(ImageRes& r);
     void DeferDestroyImage(ImageRes r);
@@ -670,8 +682,49 @@ VkImageView VulkanBackend::MakeView(VkImage image, VkFormat fmt, VkImageViewType
     ci.subresourceRange.aspectMask = aspect; ci.subresourceRange.levelCount = levels; ci.subresourceRange.layerCount = layers;
     VkImageView view = VK_NULL_HANDLE; vkCreateImageView(device_, &ci, nullptr, &view); return view;
 }
+constexpr VkDeviceSize kTexBlockSize = 64ull << 20;
+bool VulkanBackend::TexSubAlloc(uint32_t type, VkDeviceSize size, VkDeviceSize align, ImageRes& r) {
+    if (size > kTexBlockSize / 4) return false;  // big images keep a dedicated allocation
+    align = std::max<VkDeviceSize>(align, 1);
+    auto fit = [&](uint32_t bi) {
+        TexBlock& b = texBlocks_[bi];
+        for (auto it = b.free.begin(); it != b.free.end(); ++it) {
+            const VkDeviceSize start = it->first, len = it->second;
+            const VkDeviceSize at = (start + align - 1) / align * align;
+            if (at + size > start + len) continue;
+            b.free.erase(it);
+            if (at > start) b.free[start] = at - start;
+            if (at + size < start + len) b.free[at + size] = start + len - (at + size);
+            r.block = bi; r.offset = at; r.size = size;
+            return true;
+        }
+        return false;
+    };
+    for (uint32_t bi = 0; bi < texBlocks_.size(); bi++)
+        if (texBlocks_[bi].mem && texBlocks_[bi].type == type && fit(bi)) return true;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = kTexBlockSize; ai.memoryTypeIndex = type;
+    TexBlock nb; nb.type = type;
+    if (vkAllocateMemory(device_, &ai, nullptr, &nb.mem) != VK_SUCCESS) return false;  // caller falls back
+    nb.free[0] = kTexBlockSize;
+    texBlocks_.push_back(std::move(nb));
+    return fit(uint32_t(texBlocks_.size() - 1));
+}
+void VulkanBackend::TexSubFree(ImageRes& r) {
+    if (r.block >= texBlocks_.size()) return;
+    auto& fl = texBlocks_[r.block].free;
+    VkDeviceSize start = r.offset, len = r.size;
+    auto next = fl.lower_bound(start);
+    if (next != fl.end() && start + len == next->first) { len += next->second; next = fl.erase(next); }
+    if (next != fl.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second == start) { start = prev->first; len += prev->second; fl.erase(prev); }
+    }
+    fl[start] = len;
+    r.block = UINT32_MAX;
+}
 ImageRes VulkanBackend::CreateImage(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect,
-                                    uint32_t layers, VkImageType type, uint32_t mips) {
+                                    uint32_t layers, VkImageType type, uint32_t mips, bool pooled) {
     ImageRes r; r.format = fmt; r.w = std::max(w, 1u); r.h = std::max(h, 1u); r.layers = layers;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = type; ci.format = fmt; ci.extent = {r.w, r.h, type == VK_IMAGE_TYPE_3D ? layers : 1};
@@ -684,10 +737,15 @@ ImageRes VulkanBackend::CreateImage(uint32_t w, uint32_t h, VkFormat fmt, VkImag
     ai.allocationSize = mr.size; ai.memoryTypeIndex = FindMemory(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     // D6: bail cleanly (destroying the partial image) when no type fits, allocation
     // fails, or the bind fails, instead of handing out an image bound to nothing.
-    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(device_, &ai, nullptr, &r.mem) != VK_SUCCESS) {
-        vkDestroyImage(device_, r.image, nullptr); r.image = VK_NULL_HANDLE; return r;
+    if (ai.memoryTypeIndex == UINT32_MAX) { vkDestroyImage(device_, r.image, nullptr); r.image = VK_NULL_HANDLE; return r; }
+    if (pooled && TexSubAlloc(ai.memoryTypeIndex, mr.size, mr.alignment, r)) {
+        if (vkBindImageMemory(device_, r.image, texBlocks_[r.block].mem, r.offset) != VK_SUCCESS) { DestroyImage(r); return r; }
+    } else {
+        if (vkAllocateMemory(device_, &ai, nullptr, &r.mem) != VK_SUCCESS) {
+            vkDestroyImage(device_, r.image, nullptr); r.image = VK_NULL_HANDLE; return r;
+        }
+        if (vkBindImageMemory(device_, r.image, r.mem, 0) != VK_SUCCESS) { DestroyImage(r); return r; }
     }
-    if (vkBindImageMemory(device_, r.image, r.mem, 0) != VK_SUCCESS) { DestroyImage(r); return r; }
     VkImageViewType vt = type == VK_IMAGE_TYPE_3D ? VK_IMAGE_VIEW_TYPE_3D : layers == 6 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
     r.view = MakeView(r.image, fmt, vt, aspect, mips, type == VK_IMAGE_TYPE_3D ? 1 : layers);
     if (!r.view) { DestroyImage(r); return r; }
@@ -703,6 +761,7 @@ void VulkanBackend::DestroyImage(ImageRes& r) {
     if (r.view) vkDestroyImageView(device_, r.view, nullptr);
     if (r.image) vkDestroyImage(device_, r.image, nullptr);
     if (r.mem) vkFreeMemory(device_, r.mem, nullptr);
+    if (r.block != UINT32_MAX) TexSubFree(r);
     r = ImageRes{};
 }
 void VulkanBackend::DeferDestroyImage(ImageRes r) { if (r.image) Cur().garbage.push_back([this, r]() mutable { DestroyImage(r); }); }
@@ -1501,7 +1560,7 @@ bool VulkanBackend::CreateTexImage(Tex& tx, const TextureDesc& d, const FormatIn
     if (fi.compressed && ((w & 3) || (h & 3))) { w = (w + 3) & ~3u; h = (h + 3) & ~3u; tx.levels = 1; }
     VkImageType type = d.depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
     uint32_t layers = d.cube ? 6 : (type == VK_IMAGE_TYPE_3D ? d.depth : 1);
-    tx.res = CreateImage(w, h, tx.fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, layers, type, tx.levels);
+    tx.res = CreateImage(w, h, tx.fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, layers, type, tx.levels, true);
     if (tx.res.Valid()) g_vkPerf.newtex++;
     return tx.res.Valid();
 }
@@ -3787,6 +3846,8 @@ void VulkanBackend::Destroy() {
     textures_.clear();
     for (auto& [k, l] : late_) { DestroyImage(l.down); for (int i = 0; i < kFrames; i++) if (l.rb[i]) { vkDestroyBuffer(device_, l.rb[i], nullptr); vkFreeMemory(device_, l.rbm[i], nullptr); } }
     DestroyImage(lut_); DestroyImage(nullImage_);
+    for (auto& b : texBlocks_) if (b.mem) vkFreeMemory(device_, b.mem, nullptr);
+    texBlocks_.clear();
     if (offscreenFb_) vkDestroyFramebuffer(device_, offscreenFb_, nullptr);
     DestroyImage(offscreen_); DestroySwapchain();
     if (swapPass_ && surface_) vkDestroyRenderPass(device_, swapPass_, nullptr);  // headless: swapPass_ is in passes_
