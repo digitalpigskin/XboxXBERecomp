@@ -1006,6 +1006,15 @@ namespace {
 // was spent on the title's thread: its own CPU time, waits for the render thread, and the frame limiter's
 // sleep. CPU near the whole interval means the title's own work (the recompiled game code) made it long.
 void TraceTitleFrame(uint64_t paceNs) {
+    // XBE_PROF_TITLE: a title frame over 20 ms logs where the presenting thread's CPU went (app::TitleProfileDump)
+    if (app::TitleProfileOn()) {
+        static uint64_t profLast = 0;
+        const uint64_t now = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch()).count());
+        if (profLast && now - profLast > 20000000) app::TitleProfileDump(profLast, g_presents.load(), (now - profLast) / 1e6);
+        app::TitleProfileArm();
+        profLast = now;
+    }
     static const bool on = XBE_GETENV("XBE_VK_TRACE_PACING") != nullptr;
     if (!on) return;
     static uint64_t lastWall = 0, lastCpu = 0, lastWait = 0;

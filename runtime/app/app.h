@@ -39,6 +39,12 @@ void Save();
 void LogSettings();  // every setting, as the settings file has them
 void LogSystem();    // the machine and the settings, at a run's start
 uint64_t ThreadCpuNs();  // CPU time the calling thread has used, in ns (diagnostics)
+// XBE_PROF_TITLE (Linux): samples the calling thread's instruction pointer every ~1 ms of its CPU time.
+// TitleProfileArm targets the calling thread (call it once a frame from the presenting thread);
+// TitleProfileDump logs the samples taken since fromNs (steady_clock ns) as module offsets, for nm.
+bool TitleProfileOn();
+void TitleProfileArm();
+void TitleProfileDump(uint64_t fromNs, unsigned frame, double ms);
 void ApplyDisplay();  // any thread
 struct Mode {
     uint32_t width, height;
