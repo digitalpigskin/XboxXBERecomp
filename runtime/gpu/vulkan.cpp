@@ -2819,7 +2819,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     static const bool debugDraw = XBE_GETENV("XBE_VK_DEBUG_DRAW") != nullptr;
     static const char* debugPresent = XBE_GETENV("XBE_VK_DEBUG_PRESENT");
-    if ((debugDraw && presents_ % 60 == 0) || presents_ == stepTarget_ ||
+    // XBE_VK_CAPTURE_FROM also gates XBE_VK_DEBUG_DRAW, so a late scene can be logged at full speed until then.
+    static const uint64_t debugFrom = [] { const char* v = XBE_GETENV("XBE_VK_CAPTURE_FROM"); return v ? uint64_t(std::strtoull(v, nullptr, 10)) : 0ull; }();
+    if ((debugDraw && presents_ >= debugFrom && presents_ % 60 == 0) || presents_ == stepTarget_ ||
         (debugPresent && *debugPresent && presents_ == std::strtoull(debugPresent, nullptr, 0)))
         LogDraw(s, prim, count, a, sh, stages, c, size);
     // Diagnostic: log every draw with at least N vertices (large meshes; field,
@@ -3321,8 +3323,11 @@ void VulkanBackend::LogPerf() {
 }
 void VulkanBackend::PeriodicCapture(Target* front) {
     static const uint32_t every = [] { const char* v = XBE_GETENV("XBE_VK_CAPTURE_EVERY"); return v ? uint32_t(std::strtoul(v, nullptr, 10)) : 0u; }();
+    // XBE_VK_CAPTURE_FROM=<present>: skip periodic captures before that present,
+    // so a dense capture of a late scene (a replay) does not fill the disk.
+    static const uint64_t from = [] { const char* v = XBE_GETENV("XBE_VK_CAPTURE_FROM"); return v ? uint64_t(std::strtoull(v, nullptr, 10)) : 0ull; }();
     if (!every || diag::CaptureDir().empty() || !front) return;
-    if (presents_ % every != 0) return;
+    if (presents_ < from || presents_ % every != 0) return;
     std::error_code ec;
     std::filesystem::path dir = std::filesystem::weakly_canonical(app::ExeDir() / diag::CaptureDir(), ec);
     std::filesystem::create_directories(dir, ec);

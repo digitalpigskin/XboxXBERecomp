@@ -1713,6 +1713,10 @@ uint32_t g_push_begin = 0;
 namespace d3d {
 namespace {
 uint32_t g_im_prim = 0, g_im_mask = 0;  // open primitive, slots it wrote
+// Slots set while no primitive was open. The GPU keeps every attribute's last value and
+// feeds it to the vertices that do not write it, so a colour set before Begin (the
+// title's light flares set their fade that way) applies to the primitive that follows.
+uint32_t g_im_held = 0;
 float g_im_attr[64];                    // 16 slots of x y z w
 std::vector<float> g_im_vertices;       // every slot per vertex
 
@@ -1829,7 +1833,7 @@ void Walk(uint32_t end) {
             if (m == 0x17FC) {  // begin/end, 0 ends
                 if (v) {
                     g_im_prim = v;
-                    g_im_mask = 0;
+                    g_im_mask = g_im_held;
                     g_im_vertices.clear();
                 } else {
                     EndPrimitive();
@@ -1860,7 +1864,10 @@ void Walk(uint32_t end) {
                 if (seen.insert(m).second) LOGI("d3d: Walk drops method %04X (head %08X, %u values)", m, head, n);
                 continue;
             }
-            if (!g_im_prim) continue;
+            if (!g_im_prim) {
+                g_im_held |= 1u << (a - g_im_attr) / 4;
+                continue;
+            }
             g_im_mask |= 1u << (a - g_im_attr) / 4;
             if (a == g_im_attr && last) g_im_vertices.insert(g_im_vertices.end(), g_im_attr, g_im_attr + 64);
         }
@@ -1998,7 +2005,7 @@ HLE_STDCALL(D3DDevice_Begin, 1) {
     HleScope hle;
     Walk(Dev(kDevPush));
     g_im_prim = a[0];
-    g_im_mask = 0;
+    g_im_mask = g_im_held;
     g_im_vertices.clear();
     SetDev(XDK_CDevice_Flags, Dev(XDK_CDevice_Flags) | 0x800);
     return 0;
