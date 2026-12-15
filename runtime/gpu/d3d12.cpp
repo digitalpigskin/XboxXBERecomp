@@ -4071,7 +4071,7 @@ static std::atomic<bool> g_gpuTimeOn{false};
 // a pair of timestamps and adds the GPU busy time per present to the pacing line, in Vulkan's format
 // (XBE_VK_TRACE_GPU_TIME). Read back only after the segment's fence has signalled, so it adds no stall. Off by default.
 void D3D12Backend::InitGpuTime() {
-    if (!XBE_GETENV("XBE_D3D12_TRACE_GPU_TIME")) return;
+    if (!XBE_GETENV("XBE_D3D12_TRACE_GPU_TIME")) return;  // XBE_D3D12_TRACE_GPU_TIME=1 (with XBE_VK_TRACE_PACING=1): GPU ms per present on the pacing line
     UINT64 freq = 0;
     if (SUCCEEDED(queue_->GetTimestampFrequency(&freq)) && freq) {
         D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2 * kFrames, 0};
