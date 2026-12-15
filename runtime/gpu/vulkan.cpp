@@ -460,6 +460,7 @@ private:
     VkRenderPass MsRenderPassFor(VkFormat color, VkFormat depth, bool hasColor, bool hasDepth, uint32_t samples, bool resolve = false);
     ImageRes& Resolved(Target& t);
     uint32_t msaa_ = 1;  // samples the frame-sized targets are drawn with
+    bool independentBlend_ = false;
     bool motion_ = false;  // XBE_VK_MOTION: frame-sized colour targets carry a motion attachment (Target::mv)
     uint64_t msaaBytes_ = 0;
     VkSampler GetSampler(const VkSamplerCreateInfo& ci);
@@ -1239,6 +1240,7 @@ bool VulkanBackend::CreateDeviceAndSwap() {
     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qi.queueFamilyIndex = qfamily_; qi.queueCount = 1; qi.pQueuePriorities = &prio;
     VkPhysicalDeviceFeatures want{}; want.samplerAnisotropy = anisotropy_; want.fillModeNonSolid = fillNonSolid_; want.textureCompressionBC = bc_; want.depthClamp = feats.depthClamp;
+    want.independentBlend = independentBlend_ = feats.independentBlend;  // the motion attachment blends unlike the colour
     VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     ci.queueCreateInfoCount = 1; ci.pQueueCreateInfos = &qi; ci.enabledExtensionCount = uint32_t(exts.size()); ci.ppEnabledExtensionNames = exts.data(); ci.pEnabledFeatures = &want;
     if (vkCreateDevice(physical_, &ci, nullptr, &device_) != VK_SUCCESS) { LOGE("vulkan: vkCreateDevice failed"); return false; }
@@ -1256,6 +1258,7 @@ bool VulkanBackend::CreateDeviceAndSwap() {
     }
     if (MotionAsked()) {  // before any shader: g_vs_motion adds the last frame's position to vertex programs
         if (msaa_ > 1) LOGW("vulkan: motion vectors need msaa 1 (it is %u): off", msaa_);
+        else if (!independentBlend_) LOGW("vulkan: motion vectors need the independentBlend feature, which this GPU lacks: off");
         else motion_ = g_vs_motion = true, LOGI("vulkan: motion vectors in a second attachment of the frame-sized targets%s", MotionView() ? ", presented (XBE_VK_DEBUG_MOTION)" : "");
     }
     if (surface_) return CreateSwapchain();
