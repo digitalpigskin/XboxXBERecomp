@@ -13,6 +13,7 @@
 #include <cpuid.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <ucontext.h>
@@ -373,8 +374,13 @@ void TitleProfileArm() {
         pthread_attr_destroy(&attr);
     }
     g_profStackHi = uintptr_t(lo) + size;
-    clockid_t clock;
-    if (pthread_getcpuclockid(pthread_self(), &clock) != 0) return;
+    // The thread's CPU clock, so a thread that waits is not sampled. But while a thread has a CPU-clock timer,
+    // Linux enforces RLIMIT_RTTIME on it whatever its policy, and a finite hard limit (0 on some desktops)
+    // kills the process at the first check: there, sample on the wall clock (waits show as outside the program).
+    clockid_t clock = CLOCK_MONOTONIC;
+    rlimit rt{};
+    const bool cpuClock = getrlimit(RLIMIT_RTTIME, &rt) == 0 && rt.rlim_max == RLIM_INFINITY;
+    if (cpuClock && pthread_getcpuclockid(pthread_self(), &clock) != 0) return;
     sigevent sev{};
     sev.sigev_notify = SIGEV_THREAD_ID;
     sev.sigev_signo = SIGPROF;
@@ -384,7 +390,7 @@ void TitleProfileArm() {
     its.it_interval.tv_nsec = its.it_value.tv_nsec = 1000000;
     timer_settime(g_profTimer, 0, &its, nullptr);
     g_profTid = tid;
-    LOGI("title-prof: sampling thread %d", int(tid));
+    LOGI("title-prof: sampling thread %d on its %s clock", int(tid), cpuClock ? "CPU" : "wall (RLIMIT_RTTIME is finite)");
 }
 
 void TitleProfileDump(uint64_t fromNs, unsigned frame, double ms) {
