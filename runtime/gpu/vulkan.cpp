@@ -3233,6 +3233,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         std::memcpy(vscLast_.data(), s.vsc.data(), sizeof(s.vsc));
         vscAlloc_ = vc; vscValid_ = true;
     }
+    // motion vectors come from opaque geometry: the draws that write depth (ext is free on Vulkan, no extension)
+    if (MotionDebug()) c.ext[3] = s.rs[kRsZEnable] && SimpleState(s, kMZWriteEnable) ? 1.0f : 0.0f;
     sameDc = dcValid_ && std::memcmp(&dcLast_, &c, sizeof(c)) == 0;
     if (sameDc) dc = dcAlloc_;
     else {

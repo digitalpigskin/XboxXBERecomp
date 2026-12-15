@@ -966,9 +966,9 @@ std::string PixelHlsl(const PixelKey& k) {
         body += "float4 outc = float4(lerp(fogin.rgb, cur.rgb, fogin.a), cur.a);\n";
     }
     body += "alphatest(outc.a);\n" + Hooks().Output();
-    // XBE_VK_DEBUG_MOTION: the colour is the motion since the last frame, in console pixels: red right, green
-    // down (0.5 still, full at 20 pixels), blue its length
-    body += "#ifdef XBE_MOTION\nif (i.mcur.z > 0.5) { float2 m = (i.mcur.xy / i.mcur.w - i.mprev.xy / i.mprev.w) * float2(0.5, -0.5) * surf.xy;\n"
+    // XBE_VK_DEBUG_MOTION: the colour of a depth-writing vertex program draw is its motion since the last frame, in
+    // console pixels: red right, green down (0.5 still, full at 20 pixels), blue its length
+    body += "#ifdef XBE_MOTION\nif (i.mcur.z > 0.5 && ext.w > 0.5 && i.mcur.w > 1e-6 && i.mprev.w > 1e-6) { float2 m = (i.mcur.xy / i.mcur.w - i.mprev.xy / i.mprev.w) * float2(0.5, -0.5) * surf.xy;\n"
             "  outc.rgb = float3(saturate(0.5 + m * 0.025), saturate(length(m) * 0.05)); }\n#endif\n";
     body += "return outc;\n}\n";
     s += body;
