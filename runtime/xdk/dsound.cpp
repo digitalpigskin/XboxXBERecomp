@@ -240,17 +240,21 @@ void Complete(Voice& v, Packet& pk, uint32_t status) {
 }
 
 // gain of voice channel c on host left and right. A hardware voice holds two channels and owns a run of slots,
-// which alternate left and right.
-void Levels(Voice& v, float g[2][2]) {
+// which alternate left and right; a buffer of more channels takes a hardware voice per pair, each with the next
+// run of slots (a 6-channel buffer on bins 0-5: channels 0-1 on 0 and 1, 2-3 on 2 and 3, 4-5 on 4 and 5).
+constexpr uint32_t kMaxChannels = 8;
+void Levels(Voice& v, float g[kMaxChannels][2]) {
     static const uint8_t kFront[2] = {0, 1};
     const uint8_t* bin = v.nbins ? v.bin : kFront;
     uint32_t n = v.nbins ? v.nbins : 2, voices = (std::max<uint32_t>(v.channels, 1) - 1) / 2 + 1;
     uint32_t per = std::max<uint32_t>(n / voices, 2), step = v.channels == 1 ? 1 : 2;
     bool speakers = false;
     for (uint32_t s = 0; s < n; s++) speakers |= bin[s] < 10 && bin[s] != 3;
-    for (uint32_t c = 0; c < 2; c++) {
+    const uint32_t channels = std::min(std::max<uint32_t>(v.channels, 1), kMaxChannels);
+    for (uint32_t c = 0; c < kMaxChannels; c++) {
         g[c][0] = g[c][1] = 0;
-        for (uint32_t s = c; c < v.channels && s < per && s < n; s += step) {
+        const uint32_t first = c / 2 * per;  // this channel's hardware voice's slots
+        for (uint32_t s = first + c % 2; c < channels && s < first + per && s < n; s += step) {
             uint32_t b = bin[s];
             if (speakers && (b == 3 || b > 9)) continue;  // sub and effect sends
             float x = Db(v.bin_mb[b]) * v.volume * v.headroom * Db(-600 * g_bin_headroom[b]);
@@ -286,7 +290,7 @@ void Levels(Voice& v, float g[2][2]) {
                       g_top[0] * g_front[1] - g_top[1] * g_front[0]};
     float side = rel ? d[0] : d[0] * right[0] + d[1] * right[1] + d[2] * right[2];
     float pan = dist > 1e-3f ? side / dist : 0.0f;
-    for (int c = 0; c < 2; c++) {
+    for (uint32_t c = 0; c < kMaxChannels; c++) {
         g[c][0] *= att * std::min(1.0f, 1.0f - pan);
         g[c][1] *= att * std::min(1.0f, 1.0f + pan);
     }
@@ -361,14 +365,15 @@ void Render(float* out, uint32_t frames) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     for (auto& [obj, v] : g_voices) {
         if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
-        float g[2][2];
+        float g[kMaxChannels][2];
         Levels(v, g);
+        const int nch = int(std::min(std::max<uint32_t>(v.channels, 1), kMaxChannels));
         uint32_t base = v.data + v.play_start;
         uint32_t notify_before = BytesOf(v, uint32_t(v.pos));
         double step = double(v.freq ? v.freq : v.rate) / audio::kRate;
         for (uint32_t i = 0; i < frames; i++) {
             uint32_t f = uint32_t(v.pos);
-            float a, b, a1, b1;  // this frame and the next, interpolated between
+            float x[kMaxChannels], x1[kMaxChannels];  // this frame and the next, interpolated between
             if (v.stream) {
                 while (!v.packets.empty() && f >= FramesOf(v, v.packets.front().size)) {
                     Packet pk = v.packets.front();
@@ -384,17 +389,13 @@ void Render(float* out, uint32_t frames) {
                     break;
                 }
                 Packet& pk = v.packets.front();
-                a = Sample(v, pk.data, f, 0);
-                b = Sample(v, pk.data, f, 1);
+                for (int c = 0; c < nch; c++) x[c] = Sample(v, pk.data, f, c);
                 if (f + 1 < FramesOf(v, pk.size)) {
-                    a1 = Sample(v, pk.data, f + 1, 0);
-                    b1 = Sample(v, pk.data, f + 1, 1);
+                    for (int c = 0; c < nch; c++) x1[c] = Sample(v, pk.data, f + 1, c);
                 } else if (v.packets.size() > 1) {
-                    a1 = Sample(v, v.packets[1].data, 0, 0);
-                    b1 = Sample(v, v.packets[1].data, 0, 1);
+                    for (int c = 0; c < nch; c++) x1[c] = Sample(v, v.packets[1].data, 0, c);
                 } else {
-                    a1 = a;
-                    b1 = b;
+                    for (int c = 0; c < nch; c++) x1[c] = x[c];
                 }
             } else {
                 uint32_t start = v.looping ? FramesOf(v, v.loop_start) : 0;
@@ -409,22 +410,25 @@ void Render(float* out, uint32_t frames) {
                     f = uint32_t(v.pos);
                 }
                 if (!v.data) break;
-                a = Sample(v, base, f, 0);
-                b = Sample(v, base, f, 1);
+                for (int c = 0; c < nch; c++) x[c] = Sample(v, base, f, c);
                 uint32_t next = f + 1 < end ? f + 1 : v.looping ? start : f;
-                a1 = Sample(v, base, next, 0);
-                b1 = Sample(v, base, next, 1);
+                for (int c = 0; c < nch; c++) x1[c] = Sample(v, base, next, c);
             }
             float t = float(v.pos - f);
-            a += (a1 - a) * t;
-            b += (b1 - b) * t;
+            float l = 0, r = 0;
+            for (int c = 0; c < nch; c++) {
+                float y = x[c] + (x1[c] - x[c]) * t;
+                l += y * g[c][0];
+                r += y * g[c][1];
+                if (c == 0) x[0] = y;
+            }
             if (g_vdump_on) {
                 auto& vb = g_vdump[v.obj];
                 vb.resize(frames, 0.0f);
-                vb[i] = a;
+                vb[i] = x[0];
             }
-            out[i * 2] += a * g[0][0] + b * g[1][0];
-            out[i * 2 + 1] += a * g[0][1] + b * g[1][1];
+            out[i * 2] += l;
+            out[i * 2 + 1] += r;
             v.pos += step;
         }
         // buffer notifications: the play cursor passed the offset, so the event is set
@@ -902,7 +906,7 @@ HLE_STDCALL(IDirectSound_CreateSoundBuffer, 4) { return NewBuffer(a[1], a[2]); }
 
 // XBE_TRACE_DSOUND_MIX: what a voice sounds like when it starts
 void TracePlay(Voice& v, uint32_t flags) {
-    float g[2][2];
+    float g[kMaxChannels][2];
     Levels(v, g);
     char buf[160] = {}; size_t off = 0;
     for (uint32_t i = 0; i < v.nbins && off + 16 < sizeof buf; i++)
