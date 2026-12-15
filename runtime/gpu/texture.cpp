@@ -368,7 +368,19 @@ void DecodeLevel(const TextureDesc& d, uint32_t level, uint32_t face, const uint
             }
         return;
     }
+    // A8R8G8B8 and X8R8G8B8 are the host's B8G8R8A8 already (X with alpha set): whole texels, no per-texel switch.
+    // Titles that write a texture every frame (a fight's 512x256 32-bit textures) spend the upload here.
+    const bool argb = d.format == 0x06 || d.format == 0x12, xrgb = d.format == 0x07 || d.format == 0x1E;
+    const uint32_t alpha = xrgb ? 0xFF000000u : 0;
     if (d.linear) {
+        if (argb || xrgb) {
+            for (uint32_t y = 0; y < h; y++) {
+                uint32_t* o = reinterpret_cast<uint32_t*>(&out[size_t(y) * w * 4]);
+                std::memcpy(o, src + size_t(y) * d.pitch, size_t(w) * 4);
+                if (alpha) for (uint32_t x = 0; x < w; x++) o[x] |= alpha;
+            }
+            return;
+        }
         for (uint32_t y = 0; y < h; y++)
             for (uint32_t x = 0; x < w; x++) Texel(d.format, src + y * d.pitch + x * bpp, &out[(y * w + x) * 4]);
         return;
@@ -379,6 +391,19 @@ void DecodeLevel(const TextureDesc& d, uint32_t level, uint32_t face, const uint
     for (uint32_t x = 0; x < w; x++) xo[x] = Deposit(x, mx);
     for (uint32_t y = 0; y < h; y++) yo[y] = Deposit(y, my);
     for (uint32_t k = 0; k < z; k++) zo[k] = Deposit(k, mz);
+    if (argb || xrgb) {
+        uint32_t* o = reinterpret_cast<uint32_t*>(out.data());
+        for (uint32_t k = 0; k < z; k++)
+            for (uint32_t y = 0; y < h; y++) {
+                const uint32_t base = yo[y] | zo[k];
+                for (uint32_t x = 0; x < w; x++) {
+                    uint32_t c;
+                    std::memcpy(&c, src + size_t(xo[x] | base) * 4, 4);
+                    *o++ = c | alpha;
+                }
+            }
+        return;
+    }
     for (uint32_t k = 0; k < z; k++)
         for (uint32_t y = 0; y < h; y++)
             for (uint32_t x = 0; x < w; x++) {
