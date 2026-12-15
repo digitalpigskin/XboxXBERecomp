@@ -560,6 +560,34 @@ private:
     static constexpr uint32_t kVisQueries = 512;
     uint32_t visNext_ = 0;
     std::vector<uint32_t> visCounted_;
+    // XBE_VIS_ASYNC (diagnostic, #160): a report is written once the GPU is past its draws instead of
+    // submitting and waiting at the report. Each segment copies the slots it counted into its frame's
+    // readback buffer when it is submitted (the next segment's pool reset clears them); a report waits,
+    // unwritten (the title sees it pending), until that segment's fence has signalled.
+    struct VisPending {
+        uint32_t guest_addr = 0, test_index = 0;
+        std::vector<uint32_t> slots;
+        double spp = 1.0;
+        int frame = -1;       // the frame whose readback buffer holds the last slot, -1: no slots
+        uint64_t gen = 0;     // the segment that counted the last slot
+        bool submitted = false;
+    };
+    bool visAsync_ = false;
+    std::vector<VisPending> visPending_;
+    std::vector<uint32_t> visSegSlots_;  // slots counted in the open segment, copied when it is submitted
+    uint64_t visSlotGen_[kVisQueries] = {};
+    int visSlotFrame_[kVisQueries] = {};
+    uint16_t visBusy_[kVisQueries] = {};  // pending reports that still have to read the slot
+    VkBuffer visRb_[kFrames] = {};
+    VkDeviceMemory visRbm_[kFrames] = {};
+    const uint64_t* visRbMap_[kFrames] = {};
+    bool visRbCoherent_[kFrames] = {};
+    double VisSpp() const;
+    void WriteVisReport(uint32_t guest_addr, uint32_t test_index, size_t counted, uint64_t total, double spp);
+    void DeliverVisReports();
+public:
+    bool VisibilityAsync() const override { return visAsync_; }
+private:
     // diagnostic counters: draws/vertices counted since the last clear
     uint32_t visDraws_ = 0, visVerts_ = 0;
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
@@ -840,6 +868,7 @@ void VulkanBackend::EnsureRecording() {
     if (recording_) return;
     Frame& f = Cur();
     if (f.fencePending) WaitFrame(f);
+    if (visAsync_) DeliverVisReports();  // this frame's last segment is done: its reports before its buffer is reused
     vkResetCommandBuffer(f.cmd, 0); vkResetDescriptorPool(device_, f.pool, 0); f.used = 0; f.sets = 0; f.gen = ++segmentGen_; f.uploadFlushMems.clear();
     passOpen_ = false;  // the reset command buffer holds no pass
     vscValid_ = dcValid_ = setValid_ = false;  // and none of the last segment's allocations
@@ -906,6 +935,18 @@ void VulkanBackend::Submit(bool wait, VkSemaphore waitSem, VkSemaphore signalSem
     if (!recording_) { if (wait && device_) vkQueueWaitIdle(queue_); return; }
     FlushPass();  // a segment may not end inside a render pass
     Frame& f = Cur();
+    if (visAsync_ && !visSegSlots_.empty()) {
+        // XBE_VIS_ASYNC: this segment's counts, kept past the next segment's pool reset
+        const int fi = int(&f - frames_);
+        for (uint32_t slot : visSegSlots_)
+            vkCmdCopyQueryPoolResults(f.cmd, visPool_, slot, 1, visRb_[fi], slot * sizeof(uint64_t), sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(f.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        visSegSlots_.clear();
+    }
     if (gpuTimePool_) vkCmdWriteTimestamp(f.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpuTimePool_, uint32_t(&f - frames_) * 2 + 1);
     // D7: every result is checked. On any failure the fence is left not pending and
     // submitCounter_ does not advance, so the next WaitFrame cannot block forever
@@ -953,6 +994,9 @@ void VulkanBackend::Submit(bool wait, VkSemaphore waitSem, VkSemaphore signalSem
     }
     f.fencePending = true;
     f.timed = gpuTimePool_ != VK_NULL_HANDLE;
+    if (visAsync_)
+        for (VisPending& r : visPending_)
+            if (r.frame == int(&f - frames_) && r.gen == f.gen) r.submitted = true;
     // D2: publish the submission only after vkQueueSubmit succeeded; DeliverLate
     // (title thread) reads this atomic and the per-slot VkFence, never a shared map.
     submitCounter_.fetch_add(1, std::memory_order_release);
@@ -968,7 +1012,7 @@ void VulkanBackend::VisibilityBegin() {}
 void VulkanBackend::VisibilityEnd() {}
 void VulkanBackend::VisibilityClear() {
     visCounted_.clear();
-    visNext_ = 0;
+    if (!visAsync_) visNext_ = 0;  // asynchronous: a pending report may still read the first slots
     visDraws_ = 0;
     visVerts_ = 0;
     if (XBE_GETENV("XBE_TRACE_VISIBILITY")) LOGI("visibility clear");
@@ -980,6 +1024,24 @@ void VulkanBackend::VisibilityReport(uint32_t guest_addr, uint32_t test_index) {
     static const bool legacyPending = XBE_GETENV("XBE_VIS_LEGACY") != nullptr;
     if (legacyPending) {
         if (XBE_GETENV("XBE_TRACE_VISIBILITY")) LOGI("visibility report legacy pending report=%08X", guest_addr);
+        return;
+    }
+    if (visAsync_) {
+        DeliverVisReports();
+        VisPending r;
+        r.guest_addr = guest_addr;
+        r.test_index = test_index;
+        r.slots = visCounted_;
+        r.spp = VisSpp();
+        r.submitted = true;  // no slots: nothing to wait for
+        for (uint32_t slot : r.slots) {
+            visBusy_[slot]++;
+            if (visSlotGen_[slot] >= r.gen) { r.gen = visSlotGen_[slot]; r.frame = visSlotFrame_[slot]; }
+        }
+        // the last slot's segment is submitted unless it is the one still recording
+        if (r.frame >= 0) r.submitted = !(recording_ && frames_[r.frame].gen == r.gen);
+        visPending_.push_back(std::move(r));
+        DeliverVisReports();
         return;
     }
     Flush();  // submit and wait: the counted draws have executed
@@ -1014,6 +1076,56 @@ void VulkanBackend::VisibilityReport(uint32_t guest_addr, uint32_t test_index) {
     if (XBE_GETENV("XBE_TRACE_VISIBILITY"))
         LOGI("visibility report test=%u report=%08X counted=%zu ready=%u pixels=%llu spp=%.3f count=%u",
              test_index, guest_addr, visCounted_.size(), ready, (unsigned long long)total, spp, count);
+}
+double VulkanBackend::VisSpp() const {
+    double spp = 1.0;
+    if (boundRt_ && boundRt_->gw && boundRt_->gh)
+        spp = double(boundRt_->w) * double(boundRt_->h) / (double(boundRt_->gw) * double(boundRt_->gh));
+    if (boundRt_ && boundRt_->ms.Valid()) spp *= msaa_;  // the query counts samples
+    return spp > 0.0 ? spp : 1.0;
+}
+void VulkanBackend::WriteVisReport(uint32_t guest_addr, uint32_t test_index, size_t counted, uint64_t total, double spp) {
+    uint32_t count = uint32_t(double(total) / spp + 0.5);
+    if (total && !count) count = 1;  // a one-pixel probe drew: visible (see VisibilityReport)
+    if (guest_addr) {
+        uint32_t* rp = static_cast<uint32_t*>(kernel::HostPtr(guest_addr));
+        rp[0] = uint32_t(presents_);
+        rp[1] = 0;
+        rp[2] = count;
+        std::atomic_thread_fence(std::memory_order_release);
+        rp[3] = 0;
+    }
+    if (XBE_GETENV("XBE_TRACE_VISIBILITY"))
+        LOGI("visibility report test=%u report=%08X counted=%zu pixels=%llu spp=%.3f count=%u (delivered)",
+             test_index, guest_addr, counted, (unsigned long long)total, spp, count);
+}
+// XBE_VIS_ASYNC: writes, in order, the pending reports whose last segment the GPU has finished
+void VulkanBackend::DeliverVisReports() {
+    size_t n = 0;
+    bool invalidated[kFrames] = {};
+    while (n < visPending_.size()) {
+        const VisPending& r = visPending_[n];
+        if (r.frame >= 0) {
+            const Frame& f = frames_[r.frame];
+            if (!r.submitted) break;
+            if (f.gen == r.gen && f.fencePending && vkGetFenceStatus(device_, f.fence) != VK_SUCCESS) break;
+        }
+        uint64_t total = 0;
+        for (uint32_t slot : r.slots) {
+            const int fi = visSlotFrame_[slot];
+            if (!visRbCoherent_[fi] && !invalidated[fi]) {
+                VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                range.memory = visRbm_[fi]; range.offset = 0; range.size = VK_WHOLE_SIZE;
+                vkInvalidateMappedMemoryRanges(device_, 1, &range);
+                invalidated[fi] = true;
+            }
+            total += visRbMap_[fi][slot];
+            visBusy_[slot]--;
+        }
+        WriteVisReport(r.guest_addr, r.test_index, r.slots.size(), total, r.spp);
+        n++;
+    }
+    visPending_.erase(visPending_.begin(), visPending_.begin() + n);
 }
 VulkanBackend::Alloc VulkanBackend::UploadAlloc(uint64_t size, uint64_t align) {
     // The ring belongs to the open segment: allocating after a submit but before the
@@ -1057,6 +1169,32 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
             visPool_ = VK_NULL_HANDLE;
             LOGE("vulkan: visibility query pool creation failed; reports stay pending");
         }
+    }
+    // Diagnostic for now (#160): XBE_VIS_ASYNC=1 writes each visibility report once the GPU is past its
+    // draws, instead of submitting and waiting for it at the report. Until then the title sees it pending.
+    if (visPool_ && XBE_GETENV("XBE_VIS_ASYNC")) {
+        visAsync_ = true;
+        for (int i = 0; i < kFrames && visAsync_; i++) {
+            VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bi.size = kVisQueries * sizeof(uint64_t);
+            bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            void* p = nullptr;
+            VkMemoryRequirements mr{};
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            if (vkCreateBuffer(device_, &bi, nullptr, &visRb_[i]) != VK_SUCCESS) { visAsync_ = false; break; }
+            vkGetBufferMemoryRequirements(device_, visRb_[i], &mr);
+            ai.allocationSize = mr.size;
+            ai.memoryTypeIndex = FindHostMemory(mr.memoryTypeBits, visRbCoherent_[i]);
+            if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(device_, &ai, nullptr, &visRbm_[i]) != VK_SUCCESS ||
+                vkBindBufferMemory(device_, visRb_[i], visRbm_[i], 0) != VK_SUCCESS ||
+                vkMapMemory(device_, visRbm_[i], 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS || !p) {
+                visAsync_ = false;
+                break;
+            }
+            visRbMap_[i] = static_cast<const uint64_t*>(p);
+        }
+        if (visAsync_) LOGI("vulkan: visibility reports delivered once the GPU is past them (XBE_VIS_ASYNC)");
+        else LOGW("vulkan: XBE_VIS_ASYNC readback buffers failed; visibility reports stay synchronous");
     }
     // Diagnostic: XBE_VK_TRACE_GPU_TIME=1 (with XBE_VK_TRACE_PACING=1) times every submitted
     // segment on the GPU with a pair of timestamps and adds the GPU busy time per present to the
@@ -3200,6 +3338,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     uint32_t visQuery = UINT32_MAX;
     if (visPool_ && SimpleState(s, kMCountEnable)) {
         visQuery = visNext_++ % kVisQueries;
+        // XBE_VIS_ASYNC: skip slots a pending report has still to read (the ring is 512 deep, reports wait a frame or two)
+        for (uint32_t n = 0; visAsync_ && visBusy_[visQuery] && n < kVisQueries; n++) visQuery = visNext_++ % kVisQueries;
         vkCmdBeginQuery(Cmd(), visPool_, visQuery, 0);
         ++visDraws_;
         visVerts_ += a.vertex_count;
@@ -3208,6 +3348,11 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (visQuery != UINT32_MAX) {
         vkCmdEndQuery(Cmd(), visPool_, visQuery);
         visCounted_.push_back(visQuery);
+        if (visAsync_) {
+            visSegSlots_.push_back(visQuery);
+            visSlotGen_[visQuery] = segmentGen_;
+            visSlotFrame_[visQuery] = int(&Cur() - frames_);
+        }
     }
     if (XBE_GETENV("XBE_TRACE_VISIBILITY") && s.vs && s.vs->pretransformed) {
         static uint64_t immediate = 0;
@@ -3633,6 +3778,7 @@ void VulkanBackend::PeriodicCapture(Target* front) {
 }
 void VulkanBackend::Present(const Surface& front) {
     VkPerfScope perfPresent{g_vkPerf.present};
+    if (visAsync_) DeliverVisReports();
     // Diagnostic: XBE_VK_TRACE_PACING=1 logs, about once a second, the host time between presents:
     // how many, their mean and longest, and how many took over 20 ms (a missed 60 Hz frame), and
     // each interval over 20 ms on its own line.
@@ -4047,6 +4193,11 @@ void VulkanBackend::Destroy() {
         vkDestroySemaphore(device_, f.imageAvailable, nullptr); vkDestroySemaphore(device_, f.renderFinished, nullptr); vkDestroyFence(device_, f.fence, nullptr);
     }
     if (visPool_) { vkDestroyQueryPool(device_, visPool_, nullptr); visPool_ = VK_NULL_HANDLE; }
+    for (int i = 0; i < kFrames; i++) {
+        if (visRbm_[i]) { if (visRbMap_[i]) vkUnmapMemory(device_, visRbm_[i]); vkFreeMemory(device_, visRbm_[i], nullptr); }
+        if (visRb_[i]) vkDestroyBuffer(device_, visRb_[i], nullptr);
+        visRb_[i] = VK_NULL_HANDLE; visRbm_[i] = VK_NULL_HANDLE; visRbMap_[i] = nullptr;
+    }
     if (gpuTimePool_) { vkDestroyQueryPool(device_, gpuTimePool_, nullptr); gpuTimePool_ = VK_NULL_HANDLE; }
     vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr); vkDestroyDescriptorSetLayout(device_, setLayout_, nullptr);
     vkDestroyCommandPool(device_, pool_, nullptr); vkDestroyDevice(device_, nullptr); device_ = VK_NULL_HANDLE;
