@@ -37,6 +37,11 @@ struct Target {
     DXGI_FORMAT fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
     float range = 1;         // colour held divided by it until the extension resolves the target
     uint64_t tag = ~0ull;    // the extension's
+    // MSAA: the multisampled image draws go to, with its own view; res is resolved from it when read
+    Microsoft::WRL::ComPtr<ID3D12Resource> ms;
+    D3D12_RESOURCE_STATES ms_state = D3D12_RESOURCE_STATE_COMMON;
+    uint32_t ms_view = 0;
+    bool ms_newer = false;  // ms holds draws res lacks
 };
 
 // what the renderer lends an extension, on the render thread
