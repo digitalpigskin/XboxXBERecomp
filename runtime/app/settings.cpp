@@ -63,6 +63,8 @@ void Load() {
     s.height = t["height"].value_or(s.height);
     s.render_percent = t["render_percent"].value_or(s.render_percent);
     s.fps_cap = t["fps_cap"].value_or(s.fps_cap);
+    if (uint32_t lock = t["frame_lock"].value_or(s.frame_lock); lock == 30 || lock == 60) s.frame_lock = lock;
+    else LOGW("settings: frame_lock %u is not 30 or 60; keeping %u", lock, s.frame_lock);
     s.vsync = t["vsync"].value_or(s.vsync);
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
     s.msaa = t["msaa"].value_or(s.msaa);
@@ -104,6 +106,7 @@ toml::table Table() {
                   {"height", int64_t(s.height)},
                   {"render_percent", int64_t(s.render_percent)},
                   {"fps_cap", int64_t(s.fps_cap)},
+                  {"frame_lock", int64_t(s.frame_lock)},
                   {"vsync", s.vsync},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"msaa", int64_t(s.msaa)},
