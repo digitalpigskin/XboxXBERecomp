@@ -560,7 +560,7 @@ private:
     static constexpr uint32_t kVisQueries = 512;
     uint32_t visNext_ = 0;
     std::vector<uint32_t> visCounted_;
-    // XBE_VIS_ASYNC (diagnostic, #160): a report is written once the GPU is past its draws instead of
+    // Visibility reports (#160; XBE_VIS_ASYNC=0 turns this off): a report is written once the GPU is past its draws instead of
     // submitting and waiting at the report. Each segment copies the slots it counted into its frame's
     // readback buffer when it is submitted (the next segment's pool reset clears them); a report waits,
     // unwritten (the title sees it pending), until that segment's fence has signalled.
@@ -1170,9 +1170,10 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
             LOGE("vulkan: visibility query pool creation failed; reports stay pending");
         }
     }
-    // Diagnostic for now (#160): XBE_VIS_ASYNC=1 writes each visibility report once the GPU is past its
-    // draws, instead of submitting and waiting for it at the report. Until then the title sees it pending.
-    if (visPool_ && XBE_GETENV("XBE_VIS_ASYNC")) {
+    // Each visibility report is written once the GPU is past its draws, instead of submitting and waiting
+    // for it at the report; until then the title sees it pending (#160). XBE_VIS_ASYNC=0 waits as before.
+    const char* visAsyncEnv = XBE_GETENV("XBE_VIS_ASYNC");  // XBE_VIS_ASYNC=0: visibility reports wait for the GPU, as before #160
+    if (visPool_ && !(visAsyncEnv && visAsyncEnv[0] == '0')) {
         visAsync_ = true;
         for (int i = 0; i < kFrames && visAsync_; i++) {
             VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
