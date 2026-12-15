@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -852,6 +853,10 @@ private:
     std::vector<uint32_t> free_dsv_;
     ComPtr<ID3D12RootSignature> root_;
     std::unordered_map<uint64_t, ComPtr<ID3DBlob>> blobs_;
+    // compiled shaders kept on disk between runs (shadercache/d3d12-dxbc-v1 beside the exe), like
+    // Vulkan's SPIR-V cache: D3DCompile otherwise takes about 1.4 s a run, in half-second hitches
+    std::filesystem::path dxbc_dir_;
+    bool dxbc_dir_ready_ = false;
     std::unordered_map<uint64_t, uint64_t> shader_src_;  // vertex and pixel program keys to source hash
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> psos_;
     std::unordered_map<uint64_t, uint32_t> samplers_;
@@ -1765,11 +1770,53 @@ ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const
     ComPtr<ID3DBlob> code;
     ComPtr<ID3DBlob> err;
     PerfScope perf_compile{g_perf.compile};
-    g_perf.shaders++;
     // the title's shaders read these (shaders.cpp); the renderer's own passes don't
     static const D3D_SHADER_MACRO reversed[] = {{"XBE_VS_REVERSED_DEPTH", "1"}, {"XBE_PS_REVERSED_DEPTH", "1"}, {nullptr, nullptr}};
+    constexpr UINT kFlags = D3DCOMPILE_OPTIMIZATION_LEVEL1;
+    // the file name carries everything the output depends on: source, entry and profile (hash),
+    // the reversed-depth macro, the flags and, against a collision, the source's length
+    std::filesystem::path file;
+    if (!dxbc_dir_ready_) {
+        dxbc_dir_ready_ = true;
+        std::error_code ec;
+        std::filesystem::path dir = app::ExeDir() / "shadercache" / "d3d12-dxbc-v1";
+        std::filesystem::create_directories(dir, ec);
+        if (!ec) dxbc_dir_ = dir;
+    }
+    if (!dxbc_dir_.empty()) {
+        char name[96];
+        std::snprintf(name, sizeof(name), "%016llx-%x-%x-%zu.dxbc", static_cast<unsigned long long>(hash),
+                      ReversedDepth() ? 1u : 0u, kFlags, src.size());
+        file = dxbc_dir_ / name;
+        if (std::ifstream f(file, std::ios::binary | std::ios::ate); f) {
+            std::streamoff n = f.tellg();
+            // a DXBC container starts with its magic and holds its own total size at byte 24
+            if (n >= 32 && SUCCEEDED(D3DCreateBlob(SIZE_T(n), &code))) {
+                f.seekg(0);
+                auto* p = static_cast<char*>(code->GetBufferPointer());
+                uint32_t total = 0;
+                if (f.read(p, n) && std::memcmp(p, "DXBC", 4) == 0 && (std::memcpy(&total, p + 24, 4), total == uint32_t(n))) {
+                    blobs_[hash] = code;
+                    return code.Get();
+                }
+            }
+            code.Reset();
+        }
+    }
+    g_perf.shaders++;
     HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, ReversedDepth() ? reversed : nullptr, nullptr, entry, profile,
-                            D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err);
+                            kFlags, 0, &code, &err);
+    if (SUCCEEDED(hr) && !file.empty()) {
+        // written aside and renamed, so a run cut short never leaves half a file under the real name
+        std::filesystem::path tmp = file;
+        tmp += ".tmp";
+        bool written = false;
+        if (std::ofstream f(tmp, std::ios::binary | std::ios::trunc); f)
+            written = bool(f.write(static_cast<const char*>(code->GetBufferPointer()), std::streamsize(code->GetBufferSize())));
+        std::error_code ec;
+        if (written) std::filesystem::rename(tmp, file, ec);
+        if (!written || ec) std::filesystem::remove(tmp, ec);
+    }
     if (FAILED(hr)) {
         LOGE("d3d12: %s compile failed: %s", profile, err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
         LOGE("%s", src.c_str());
