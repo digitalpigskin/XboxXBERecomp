@@ -132,7 +132,7 @@ std::filesystem::path PathFromUtf8(const std::string& utf8);
 std::string Utf8(const std::filesystem::path& path);
 std::filesystem::path HddDir();  // the emulated hard disk: hdd beside the executable, hddN for --instance N
 
-// The launcher (launcher_sdl.cpp, the SDL host only): a window before the game's, where the game's own UI
+// The launcher (launcher_sdl.cpp): a window before the game's, where the game's own UI
 // (GameInfo::launcher, drawn with ImGui) picks the game and anything else to settle before boot.
 struct Launcher {
     bool setup = false;  // the first call, before any frame: add fonts and style; draw nothing
@@ -200,7 +200,7 @@ struct GameInfo {
     // a PC window has no overscan and shows them as black bars at the top and bottom. The host
     // presents these rows alone, scaled to the output. Height 0 presents the whole frame.
     uint32_t picture_top = 0, picture_height = 0;
-    // SDL host only: the pointer in window coordinates and the right and middle buttons, sampled on
+    // the pointer in window coordinates and the right and middle buttons, sampled on
     // the event-loop thread each iteration (SDL_GetMouseState may only be called there). The game
     // caches them for its pad hook. Null: the mouse is not sampled.
     void (*mouse)(float x, float y, bool right, bool middle) = nullptr;

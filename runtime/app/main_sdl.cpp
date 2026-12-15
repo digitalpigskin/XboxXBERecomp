@@ -2,7 +2,6 @@
 // by app::kGame exactly as on Windows (app/main.cpp). The whole file is the
 // non-Windows counterpart of main.cpp and defines the same app:: symbols, so
 // exactly one of the two is ever linked (see cmake/XbeRecomp.cmake).
-#if !defined(_WIN32) || defined(XBE_HOST_SDL)
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -21,7 +20,7 @@
 #include <thread>
 
 #if defined(_WIN32)
-// Windows with the SDL host (XBE_HOST_SDL): SDL_main.h supplies WinMain for the
+// Windows: SDL_main.h supplies WinMain for the
 // WIN32-subsystem executable and calls main() below.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -774,4 +773,3 @@ int main(int argc, char** argv) {
     kernel::Shutdown(0);
 }
 
-#endif  // !defined(_WIN32)

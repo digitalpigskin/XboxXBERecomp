@@ -18,9 +18,7 @@
 #include <string_view>
 
 #include "app/app.h"
-#if !defined(_WIN32) || defined(XBE_HOST_SDL)
 #include "app/platform.h"  // app::HostAspect (Linux Hor+ widening)
-#endif
 #include "core/diag.h"
 #include "core/env.h"
 #include "gpu/backend.h"
@@ -396,13 +394,9 @@ float ZScale(const gpu::Surface& zs) {
 // Windows keeps its AspectWiden-based width in its own backend and its own
 // numbers below, unchanged.
 uint32_t WidenedFrameWidth() {
-#if defined(_WIN32) && !defined(XBE_HOST_SDL)
-    return 0;
-#else
     float aspect = app::HostAspect();
     if (aspect <= 0.0f) return 0;
     return std::max(g_frame_w, uint32_t(std::lround(float(g_frame_h) * aspect)));
-#endif
 }
 
 // The main frame is drawn wider than the console's so an ultrawide display shows more world. Only the main
@@ -414,14 +408,9 @@ uint32_t WidenedFrameWidth() {
 // 16:9, with ultrawide off, or when the backend draws the console's width (gpu::Backend::WidensFrame), and
 // then nothing below it runs.
 float FrameCentreShift() {
-#if defined(_WIN32) && !defined(XBE_HOST_SDL)
-    if (!g_frame_widened) return 0;
-    float dx = float(std::lround(g_frame_w * app::AspectWiden()) - long(g_frame_w)) * 0.5f;
-#else
     uint32_t wide_w = WidenedFrameWidth();
     if (!wide_w) return 0;
     float dx = (float(wide_w) - float(g_frame_w)) * 0.5f;
-#endif
     if (dx == 0) return 0;
     uint32_t w = 0, h = 0;
     gpu::SurfaceSize(g_state.rt.header ? g_state.rt : g_state.zs, w, h);
@@ -434,13 +423,9 @@ float FrameCentreShift() {
 // console's columns. 1 when widening is off or the current target is not the
 // frame (an off-screen pass keeps its own fold, scale 1 offset 0 included).
 float FrameFoldScale() {
-#if defined(_WIN32) && !defined(XBE_HOST_SDL)
-    return 1.0f;
-#else
     uint32_t wide_w = WidenedFrameWidth();
     if (!wide_w || FrameCentreShift() == 0) return 1.0f;
     return float(wide_w) / float(g_frame_w);
-#endif
 }
 
 // D3DMULTISAMPLE_TYPE: x samples in bits 4 to 7, y in bits 0 to 3, 0x1000 a multisampling type, 0x2000 a supersampling
@@ -704,8 +689,8 @@ void SetupPresentation(X86Context& ctx, uint32_t w, uint32_t h, uint32_t fmt, ui
     if (!g_backend) {
         g_backend = gpu::CreateBackend();
         bool ok = g_backend->Init(w, h);
-#if defined(_WIN32) && defined(XBE_HOST_SDL)
-        // the Windows SDL host builds both renderers: Vulkan that cannot start (no usable device) hands over
+#ifdef _WIN32
+        // Windows builds both renderers: Vulkan that cannot start (no usable device) hands over
         if (!ok && app::ActiveRenderer() == app::Renderer::Vulkan && app::NativeWindowHandle() && gpu::D3D12Available()) {
             LOGW("renderer: vulkan failed to start; falling back to d3d12");
             app::SetActiveRenderer(app::Renderer::D3D12);
