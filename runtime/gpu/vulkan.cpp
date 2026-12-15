@@ -3629,6 +3629,10 @@ void VulkanBackend::Present(const Surface& front) {
     // headless: swapPass_ is a RenderPassFor pass, which expects the image in COLOR_ATTACHMENT_OPTIMAL; offscreen_
     // starts UNDEFINED (the first present's VUID-vkCmdDraw-None-09600). A no-op after the first present.
     if (!haveSwap) Transition(offscreen_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    // The guest's last target pass may still be open: FlushPass otherwise runs only as a side effect of a
+    // layout transition, and when the front target and the present image are already in the layouts above
+    // none is recorded (vkCmdBeginRenderPass inside an active pass, then a crash in the driver's submit).
+    FlushPass();
     VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     bi.renderPass = swapPass_; bi.framebuffer = fb; bi.renderArea = {{0, 0}, {bbW_, bbH_}};
     VkClearValue clear{}; clear.color.float32[3] = 1; bi.clearValueCount = 1; bi.pClearValues = &clear;
