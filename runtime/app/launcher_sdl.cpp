@@ -134,6 +134,8 @@ bool Wanted() {
     if (!GameArgument().empty()) return false;
     // XBE_NO_LAUNCHER=1: straight into the game, as with --game
     if (const char* v = std::getenv("XBE_NO_LAUNCHER"); v && *v == '1') return false;
+    // a headless run (XBE_HEADLESS, or the older NCAA_HEADLESS) never shows the launcher
+    if (std::getenv("XBE_HEADLESS") || std::getenv("NCAA_HEADLESS")) return false;
     if (const char* d = std::getenv("SDL_VIDEODRIVER"); d && (std::strcmp(d, "dummy") == 0 || std::strcmp(d, "offscreen") == 0))
         return false;
     return !kGame.launcher_wanted || kGame.launcher_wanted();

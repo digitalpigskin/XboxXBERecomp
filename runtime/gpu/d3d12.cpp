@@ -303,6 +303,30 @@ D3D12_COMPARISON_FUNC Cmp(uint32_t v) {
     return D3D12_COMPARISON_FUNC(n + 1);
 }
 
+// Reversed depth, as the Vulkan renderer does it (on by default; XBE_VK_REVERSED_Z=0 turns it off for both): the host
+// depth buffer holds 1 - z (near 1, far 0). Titles keep their depths a few 24-bit steps from the far plane, where a
+// float32 step is as large as a console one, so the clip and divide arithmetic flipped coplanar layers drawn 2 steps
+// apart (the turf flashes, #81); near 0 float32 has precision to spare. Vertex shaders write the reversed depth
+// (XBE_VS_REVERSED_DEPTH), ordered depth tests swap direction, depth clears store 1 - z, depth bias changes sign, and
+// shadow compares flip their reference (XBE_PS_REVERSED_DEPTH) and swap direction. A depth copy (DepthCopy) moves the
+// stored values as they are, and depth is never read back to guest memory.
+bool ReversedDepth() {
+    static const bool on = [] { const char* v = XBE_GETENV("XBE_VK_REVERSED_Z"); return !(v && *v == '0'); }();
+    return on;
+}
+float HostDepth(float z) { return ReversedDepth() ? 1.0f - z : z; }
+// LESS <-> GREATER, LESS_EQUAL <-> GREATER_EQUAL; the rest keep their meaning
+D3D12_COMPARISON_FUNC DepthCmp(D3D12_COMPARISON_FUNC f) {
+    if (!ReversedDepth()) return f;
+    switch (f) {
+        case D3D12_COMPARISON_FUNC_LESS: return D3D12_COMPARISON_FUNC_GREATER;
+        case D3D12_COMPARISON_FUNC_LESS_EQUAL: return D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        case D3D12_COMPARISON_FUNC_GREATER: return D3D12_COMPARISON_FUNC_LESS;
+        case D3D12_COMPARISON_FUNC_GREATER_EQUAL: return D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        default: return f;
+    }
+}
+
 // D3DSTENCILOP, GL values
 D3D12_STENCIL_OP StencilOp(uint32_t v) {
     switch (v) {
@@ -1244,7 +1268,7 @@ bool D3D12Backend::CreateTargetResource(Target& t, const Surface& s) {
         td.Format = DXGI_FORMAT_R24G8_TYPELESS;
         td.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         cv.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
-        cv.DepthStencil.Depth = 1;
+        cv.DepthStencil.Depth = HostDepth(1);
         t.state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
     } else {
         td.Format = t.fmt;
@@ -1267,9 +1291,8 @@ bool D3D12Backend::CreateTargetView(Target& t) {
         dv.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
         dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
         dev_->CreateDepthStencilView(t.res.Get(), &dv, Cpu(dsv_heap_.Get(), t.view, dsv_inc_));
-        float one = 1;
         cl_->ClearDepthStencilView(Cpu(dsv_heap_.Get(), t.view, dsv_inc_),
-                                   D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, one, 0, 0, nullptr);
+                                   D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, HostDepth(1), 0, 0, nullptr);
     } else {
         dev_->CreateRenderTargetView(t.res.Get(), nullptr, Cpu(rtv_heap_.Get(), t.view, rtv_inc_));
         float black[4] = {0, 0, 0, 0};
@@ -1583,7 +1606,9 @@ ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const
     ComPtr<ID3DBlob> err;
     PerfScope perf_compile{g_perf.compile};
     g_perf.shaders++;
-    HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, entry, profile,
+    // the title's shaders read these (shaders.cpp); the renderer's own passes don't
+    static const D3D_SHADER_MACRO reversed[] = {{"XBE_VS_REVERSED_DEPTH", "1"}, {"XBE_PS_REVERSED_DEPTH", "1"}, {nullptr, nullptr}};
+    HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, ReversedDepth() ? reversed : nullptr, nullptr, entry, profile,
                             D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err);
     if (FAILED(hr)) {
         LOGE("d3d12: %s compile failed: %s", profile, err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
@@ -1729,7 +1754,7 @@ constexpr uint32_t kCullCw = 0x900;          // D3DCULL_CW
 void FillDepthStencilDesc(const PsoKey& k, D3D12_DEPTH_STENCIL_DESC& ds) {
     ds.DepthEnable = k.zen;
     ds.DepthWriteMask = k.zwrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
-    ds.DepthFunc = Cmp(k.zfunc);
+    ds.DepthFunc = DepthCmp(Cmp(k.zfunc));
     ds.StencilEnable = k.sten;
     ds.StencilReadMask = UINT8(k.smask);
     ds.StencilWriteMask = UINT8(k.swmask);
@@ -1756,8 +1781,9 @@ void D3D12Backend::FillPipelineDesc(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps,
     d.RasterizerState.FillMode = k.fill == kFillWireframe ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
     d.RasterizerState.CullMode = k.cull ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
     d.RasterizerState.FrontCounterClockwise = k.ccw;
-    d.RasterizerState.DepthBias = k.zbias;
-    d.RasterizerState.SlopeScaledDepthBias = k.zslope;
+    // a push back is toward 0 in reversed depth
+    d.RasterizerState.DepthBias = ReversedDepth() ? -k.zbias : k.zbias;
+    d.RasterizerState.SlopeScaledDepthBias = ReversedDepth() ? -k.zslope : k.zslope;
     d.RasterizerState.DepthClipEnable = TRUE;
     FillDepthStencilDesc(k, d.DepthStencilState);
     d.PrimitiveTopologyType = TopologyType(k.topo);
@@ -2067,7 +2093,8 @@ D3D12_SAMPLER_DESC StageSampler(const State& s, int i, const DrawTextures& stage
         static const uint8_t swap[8] = {0, 4, 2, 6, 1, 5, 3, 7};
         sd.Filter = lin(min) || lin(mag) ? D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT
                                          : D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT;
-        sd.ComparisonFunc = D3D12_COMPARISON_FUNC(swap[Cmp(s.rs[kRsShadowFunc]) - 1] + 1);
+        // reference and stored value are both 1 - z in reversed depth
+        sd.ComparisonFunc = DepthCmp(D3D12_COMPARISON_FUNC(swap[Cmp(s.rs[kRsShadowFunc]) - 1] + 1));
         sd.MaxAnisotropy = 0;
     }
     return sd;
@@ -2938,7 +2965,7 @@ void D3D12Backend::ClearTarget(Target& t, const State& s, const ClearArgs& c, st
         Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         D3D12_CLEAR_FLAGS cf = D3D12_CLEAR_FLAGS(((c.flags & kClearZ) ? D3D12_CLEAR_FLAG_DEPTH : 0) |
                                                  ((c.flags & kClearStencil) ? D3D12_CLEAR_FLAG_STENCIL : 0));
-        cl_->ClearDepthStencilView(Cpu(dsv_heap_.Get(), t.view, dsv_inc_), cf, std::clamp(c.z, 0.0f, 1.0f),
+        cl_->ClearDepthStencilView(Cpu(dsv_heap_.Get(), t.view, dsv_inc_), cf, HostDepth(std::clamp(c.z, 0.0f, 1.0f)),
                                    UINT8(c.stencil), UINT(rs.size()), rs.data());
     } else {
         // pixels the CPU wrote before this clear go in first, a later upload would paint over the clear
