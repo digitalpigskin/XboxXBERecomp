@@ -533,7 +533,7 @@ void OpenGameWindow(bool apply) {
     SDL_DestroySemaphore(done);
 }
 
-void Pace() {
+void Pace(uint32_t vblanks) {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
     uint32_t cap = Get().fps_cap;
@@ -545,7 +545,8 @@ void Pace() {
     // XBE_TIME_SCALE: the cap is in game frames; the host period divides by the
     // virtual clock speed so, e.g., cap 60 at scale 2 runs 120 host fps.
     const double scale = kernel::TimeScale();
-    auto period = std::chrono::nanoseconds(uint64_t(1000000000ull / (cap * scale)));
+    // a title presenting every second vblank (D3DRS_PRESENTATIONINTERVAL 2) holds each frame for two periods
+    auto period = std::chrono::nanoseconds(uint64_t(1000000000ull * std::max<uint32_t>(vblanks, 1) / (cap * scale)));
     next += period;
     if (next < now - period) next = now;
     while (clock::now() + std::chrono::milliseconds(2) < next) std::this_thread::sleep_for(std::chrono::milliseconds(1));

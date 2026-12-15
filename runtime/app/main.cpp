@@ -222,7 +222,7 @@ std::recursive_mutex& UiLock() {
 void ApplyDisplay() { PostMessageW(g_hwnd, kApplyDisplay, 0, 0); }
 void OpenGameWindow(bool apply) { SendMessageW(g_hwnd, kOpenWindow, apply, 0); }
 
-void Pace() {
+void Pace(uint32_t vblanks) {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
     uint32_t cap = Get().fps_cap;
@@ -234,7 +234,8 @@ void Pace() {
     // as on SDL: the cap is in game frames, so the host period divides by the virtual clock speed (cap 60 at 8x runs
     // 480 host fps). Without it the Win32 host held a fast clock (kernel::SetTimeScale) to 60 frames a second.
     const double scale = kernel::TimeScale();
-    auto period = std::chrono::nanoseconds(uint64_t(1000000000ull / (cap * scale)));
+    // a title presenting every second vblank (D3DRS_PRESENTATIONINTERVAL 2) holds each frame for two periods
+    auto period = std::chrono::nanoseconds(uint64_t(1000000000ull * std::max<uint32_t>(vblanks, 1) / (cap * scale)));
     next += period;
     if (next < now - period) next = now;
     while (clock::now() + std::chrono::milliseconds(2) < next) Sleep(1);

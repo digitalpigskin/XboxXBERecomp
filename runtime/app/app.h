@@ -21,7 +21,14 @@ struct Settings {
     uint32_t render_percent = 100;   // of the output height
     uint32_t fps_cap = 60;           // 0 unlimited
     bool vsync = true;
-    uint32_t aniso = 0;              // 0 as the game asks
+    uint32_t aniso = 0;              // 0 as the game asks; else at least this where the game filters with mips or asks for it
+    // Multisampling of the frame-sized colour and depth targets: 0 or 1 draws them as the console did; 2, 4 or 8
+    // smooths edges and lines thinner than a pixel (#145)
+    uint32_t msaa = 0;
+    // texture packs (gpu/texture_pack.h): draw textures/<hash>.png in place of the title's own, and write the
+    // title's textures to textures/dump for making one. Both off by default; either may change while running.
+    bool texture_pack = false;
+    bool texture_dump = false;
     // the shape the frame is drawn and shown at: auto is the real output aspect, else 4:3, 16:9, 16:10, 21:9 or 32:9
     std::string aspect_ratio = "auto";
     bool ultrawide = true;  // false: the frame stays 16:9 and every number below is exactly what it was
@@ -201,6 +208,6 @@ struct GameInfo {
 extern const GameInfo kGame;
 
 // sleeps out the rest of the frame for the fps cap
-void Pace();
+void Pace(uint32_t vblanks = 1);  // the frame limiter: one game frame of vblanks at the cap
 
 }  // namespace app
