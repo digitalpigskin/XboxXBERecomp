@@ -37,7 +37,7 @@ struct VOut {
     [[vk::builtin("PointSize")]] float psize : PSIZE;  // Vulkan vertex stage only: point lists must write it
 #endif
 #ifdef XBE_MOTION
-    // motion vectors (XBE_VK_DEBUG_MOTION): clip position with this frame's constants and with the last frame's
+    // motion vectors (XBE_VK_MOTION): clip position with this frame's constants and with the last frame's
     float4 mcur : TEXCOORD6;
     float4 mprev : TEXCOORD7;
 #endif
@@ -254,7 +254,7 @@ const char* kVsEpilogue = R"(
     o.pos = q;
 #ifdef XBE_MOTION
 #ifdef XBE_MOTION_PREV
-    o.mcur = float4(q.xy, 1, q.w);  // z 1: a vertex program's, the debug view colours it
+    o.mcur = float4(q.xy, 1, q.w);  // z 1: a vertex program's, which has motion
 #else
     precise float4 mPrevPos = oPos;  // fixed function and pretransformed: no motion
     o.mcur = float4(q.xy, 0, q.w);
@@ -890,7 +890,8 @@ std::string PixelHlsl(const PixelKey& k) {
         const char* type = t.shadow ? "Texture2D<float>" : t.kind == kTex3D ? "Texture3D" : t.kind == kTexCube ? "TextureCube" : "Texture2D";
         s += F("%s tex%d : register(t%d);\n%s smp%d : register(s%d);\n", type, i, i, t.shadow ? "SamplerComparisonState" : "SamplerState", i, i);
     }
-    s += F("float4 main(VOut i, bool front : SV_IsFrontFace%s) : SV_Target {\n", k.console_depth ? ", out float cdepth : SV_Depth" : "");
+    s += F("float4 main(VOut i, bool front : SV_IsFrontFace%s\n#ifdef XBE_MOTION\n, out float2 omotion : SV_Target1\n#endif\n) : SV_Target {\n#ifdef XBE_MOTION\nomotion = 0;\n#endif\n",
+           k.console_depth ? ", out float cdepth : SV_Depth" : "");
     // the host depth (normal or reversed) times zscale is the console's depth step count, or zscale less it
     if (k.console_depth) s += "    cdepth = round(i.pos.z * surf.w) / surf.w;\n";
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
@@ -966,10 +967,10 @@ std::string PixelHlsl(const PixelKey& k) {
         body += "float4 outc = float4(lerp(fogin.rgb, cur.rgb, fogin.a), cur.a);\n";
     }
     body += "alphatest(outc.a);\n" + Hooks().Output();
-    // XBE_VK_DEBUG_MOTION: the colour of a depth-writing vertex program draw is its motion since the last frame, in
-    // console pixels: red right, green down (0.5 still, full at 20 pixels), blue its length
-    body += "#ifdef XBE_MOTION\nif (i.mcur.z > 0.5 && ext.w > 0.5 && i.mcur.w > 1e-6 && i.mprev.w > 1e-6) { float2 m = (i.mcur.xy / i.mcur.w - i.mprev.xy / i.mprev.w) * float2(0.5, -0.5) * surf.xy;\n"
-            "  outc.rgb = float3(saturate(0.5 + m * 0.025), saturate(length(m) * 0.05)); }\n#endif\n";
+    // XBE_MOTION: the motion attachment, from where this pixel is to where it was last frame in UV units of the
+    // viewport; a vertex program draw's (mcur.z 1), none for fixed function yet. The pipeline writes it only for
+    // draws that write depth.
+    body += "#ifdef XBE_MOTION\nif (i.mcur.z > 0.5 && i.mcur.w > 1e-6 && i.mprev.w > 1e-6) omotion = (i.mprev.xy / i.mprev.w - i.mcur.xy / i.mcur.w) * float2(0.5, -0.5);\n#endif\n";
     body += "return outc;\n}\n";
     s += body;
     return k.quad ? QuadHlsl(std::move(s)) : s;
