@@ -193,6 +193,10 @@ struct GameInfo {
     // a PC window has no overscan and shows them as black bars at the top and bottom. The host
     // presents these rows alone, scaled to the output. Height 0 presents the whole frame.
     uint32_t picture_top = 0, picture_height = 0;
+    // SDL host only: the pointer in window coordinates and the right and middle buttons, sampled on
+    // the event-loop thread each iteration (SDL_GetMouseState may only be called there). The game
+    // caches them for its pad hook. Null: the mouse is not sampled.
+    void (*mouse)(float x, float y, bool right, bool middle) = nullptr;
 };
 extern const GameInfo kGame;
 

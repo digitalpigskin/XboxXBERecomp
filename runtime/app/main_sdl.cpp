@@ -42,7 +42,6 @@
 
 #include "app/app.h"
 #include "app/platform.h"
-#include "common/input_kbm.h"  // kbm::NoteMouse (D11 mouse cache)
 #include "core/input.h"
 #include "core/log.h"
 #include "gpu/backend.h"  // gpu::g_capture (F3)
@@ -107,13 +106,14 @@ bool Relaunched() {
 }
 
 // D11: window thread only. SDL_GetMouseState is main-thread-only, so it is sampled
-// here, in the event loop, and published through kbm::NoteMouse's atomics; guest
-// polling threads read that cache and never call SDL_GetMouseState themselves.
+// here, in the event loop, and handed to the game's GameInfo::mouse; guest polling
+// threads read the game's cache and never call SDL_GetMouseState themselves.
 void CacheMouseState() {
+    if (!app::kGame.mouse) return;
     float x = 0.0f, y = 0.0f;
     SDL_MouseButtonFlags buttons = SDL_GetMouseState(&x, &y);
-    kbm::NoteMouse(x, y, (buttons & SDL_BUTTON_MASK(SDL_BUTTON_RIGHT)) != 0,
-                   (buttons & SDL_BUTTON_MASK(SDL_BUTTON_MIDDLE)) != 0);
+    app::kGame.mouse(x, y, (buttons & SDL_BUTTON_MASK(SDL_BUTTON_RIGHT)) != 0,
+                     (buttons & SDL_BUTTON_MASK(SDL_BUTTON_MIDDLE)) != 0);
 }
 
 void CacheClientSize() {
