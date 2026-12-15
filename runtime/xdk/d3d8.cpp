@@ -1059,6 +1059,20 @@ void TraceTitleFrame(uint64_t paceNs) {
 }
 // One frame to the window, shared by D3DDevice_Swap and XDK 3925's D3DDevice_Present (name, for the log): the gamma
 // ramp left pending, the back buffer shown, the frame buffers' memory rotated, the swap count incremented and returned.
+// The vblanks this swap is held for. D3DRS_PRESENTATIONINTERVAL is a deferred state: titles store it in the
+// library's table inline and the library's Swap reads it there. 0 (default) and 1 are every vblank, 2 to 4 every
+// second to fourth; the IMMEDIATE forms (bit 31) only stop waiting for the vblank, so the count still holds.
+uint32_t PresentVblanks() {
+    const uint32_t at = kRsMap.title[gpu::kRsPresentationInterval];
+    if (at == xdk::kAbsent) return 1;
+    const uint32_t v = R32(kRenderState + at * 4) & 0x7FFFFFFF;
+    static uint32_t last = 1;
+    const uint32_t n = v >= 2 && v <= 4 ? v : 1;
+    if (n != last) LOG_FIRST(16, "d3d: presentation interval %u at present %u", n, g_presents.load());
+    last = n;
+    return n;
+}
+
 uint32_t PresentFrame(const char* name) {
     app::SplashFirstFrame();
     // handed over from the previous instance: the window opens on the second frame, the first picture with
@@ -1090,7 +1104,7 @@ uint32_t PresentFrame(const char* name) {
     }
     if (g_backend) g_backend->Present(SurfaceOf(g_buffers[1]));
     const auto paceStart = std::chrono::steady_clock::now();
-    app::Pace();
+    app::Pace(PresentVblanks());
     TraceTitleFrame(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - paceStart).count()));
     // like the XDK, the surfaces stay put and their memory rotates: titles keep back buffer pointers and copy its data
     uint32_t last = g_buffers[g_buffer_count - 1], data = R32(last + 4), lk = R32(last + 8);
