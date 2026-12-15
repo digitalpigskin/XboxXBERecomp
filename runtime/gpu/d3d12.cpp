@@ -930,6 +930,23 @@ private:
     ComPtr<ID3D12Resource> vis_rb_;    // their counts, read back at a report
     std::vector<uint32_t> vis_counted_;  // the slots counted since the last clear
     uint32_t vis_next_ = 0;
+    // XBE_VIS_ASYNC: a report waits here, unwritten, until the fence of the segment that counted its draws passes
+    struct VisPending {
+        uint32_t guest_addr = 0, test_index = 0;
+        std::vector<uint32_t> slots;
+        double spp = 1.0;
+        uint64_t fence = 0;
+    };
+    std::vector<VisPending> vis_pending_;
+    std::vector<uint16_t> vis_busy_;  // per slot: pending reports that still have to read it
+    bool vis_async_ = false;
+    uint32_t NextVisSlot();
+    void WriteVisReport(const VisPending& r, uint64_t total);
+    uint64_t SumVisSlots(const std::vector<uint32_t>& slots);
+    void DeliverVisReports(bool all);
+public:
+    bool VisibilityAsync() const override { return vis_async_; }
+private:
     std::vector<Probe> probes_;
     uint32_t probe_x_ = 0;  // the pixel last probed, in its target's pixels
     uint32_t probe_y_ = 0;
@@ -1143,6 +1160,12 @@ void D3D12Backend::CreateFrames() {
         vis_q_.Reset();
         vis_rb_.Reset();
         LOGE("d3d12: visibility queries not made; reports stay pending");
+    } else {
+        // Diagnostic for now (#160): XBE_VIS_ASYNC=1 writes each visibility report once the GPU is past its draws,
+        // instead of submitting and waiting for it at the report. Until then the title sees the report pending.
+        vis_async_ = XBE_GETENV("XBE_VIS_ASYNC") != nullptr;
+        vis_busy_.assign(kVisQueries, 0);
+        if (vis_async_) LOGI("d3d12: visibility reports delivered once the GPU is past them (XBE_VIS_ASYNC)");
     }
 }
 
@@ -3257,7 +3280,7 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     // a visibility test counts the pixels its draws pass while count enable is set
     uint32_t vis_slot = UINT32_MAX;
     if (vis_q_ && SimpleState(s, kMCountEnable)) {
-        vis_slot = vis_next_++ % kVisQueries;
+        vis_slot = NextVisSlot();
         cl_->BeginQuery(vis_q_.Get(), D3D12_QUERY_TYPE_OCCLUSION, vis_slot);
     }
     { PerfScope perf_geom{g_perf.geom}; DrawGeometry(a); }
@@ -4260,6 +4283,7 @@ void D3D12Backend::Present(const Surface& front) {
     frame_++;
     ReleaseOldTextures();
     ResetFrame();
+    if (vis_async_) DeliverVisReports(false);  // ResetFrame may have waited past some
     CountFps();
     if (diag::Perf()) LogPerf();
     ApplySettings();
@@ -4267,7 +4291,7 @@ void D3D12Backend::Present(const Surface& front) {
 
 void D3D12Backend::VisibilityClear() {
     vis_counted_.clear();
-    vis_next_ = 0;
+    if (!vis_async_) vis_next_ = 0;  // asynchronous: slots a pending report reads must not be reused at once
     if (XBE_GETENV("XBE_TRACE_VISIBILITY")) LOGI("visibility clear");
 }
 
@@ -4276,32 +4300,62 @@ void D3D12Backend::VisibilityClear() {
 // fragment was visible, though a one-pixel probe (a sun or light flare) covers fewer host fragments than spp.
 void D3D12Backend::VisibilityReport(uint32_t guest_addr, uint32_t test_index) {
     if (!vis_q_) return;
+    VisPending r;
+    r.guest_addr = guest_addr;
+    r.test_index = test_index;
     // host fragments per console pixel of the bound target, read before the flush forgets it
-    double spp = 1.0;
     if (bound_rt_ && bound_rt_->gw && bound_rt_->gh)
-        spp = double(bound_rt_->w) * double(bound_rt_->h) / (double(bound_rt_->gw) * double(bound_rt_->gh));
-    spp *= bound_samples_;  // the query counts samples
-    if (!(spp > 0.0)) spp = 1.0;
-    Flush();  // submit and wait: the counted draws and their resolves have executed
-    uint64_t total = 0;
-    if (!vis_counted_.empty()) {
-        void* m = nullptr;
-        D3D12_RANGE read{0, kVisQueries * sizeof(uint64_t)};
-        if (SUCCEEDED(vis_rb_->Map(0, &read, &m))) {
-            const uint8_t* p = static_cast<const uint8_t*>(m);
-            for (uint32_t slot : vis_counted_) {
-                uint64_t v;
-                std::memcpy(&v, p + slot * sizeof(uint64_t), sizeof(v));
-                total += v;
-            }
-            D3D12_RANGE none{0, 0};
-            vis_rb_->Unmap(0, &none);
-        }
+        r.spp = double(bound_rt_->w) * double(bound_rt_->h) / (double(bound_rt_->gw) * double(bound_rt_->gh));
+    r.spp *= bound_samples_;  // the query counts samples
+    if (!(r.spp > 0.0)) r.spp = 1.0;
+    if (vis_async_) {
+        // the counted draws and their resolves are in the open segment, which the next Submit signals as
+        // fence_value_ + 1; their slots stay reserved until the report has read them
+        DeliverVisReports(false);
+        r.slots = vis_counted_;
+        r.fence = fence_value_ + 1;
+        for (uint32_t slot : r.slots) vis_busy_[slot]++;
+        vis_pending_.push_back(std::move(r));
+        return;
     }
-    uint32_t count = uint32_t(double(total) / spp + 0.5);
+    Flush();  // submit and wait: the counted draws and their resolves have executed
+    r.slots = vis_counted_;
+    WriteVisReport(r, SumVisSlots(r.slots));
+}
+
+uint32_t D3D12Backend::NextVisSlot() {
+    uint32_t slot = vis_next_++ % kVisQueries;
+    if (vis_busy_[slot]) {
+        // a pending report still has to read this slot: finish every report first (rare; the ring is 512 deep)
+        Flush();
+        DeliverVisReports(true);
+    }
+    return slot;
+}
+
+uint64_t D3D12Backend::SumVisSlots(const std::vector<uint32_t>& slots) {
+    uint64_t total = 0;
+    if (slots.empty()) return 0;
+    void* m = nullptr;
+    D3D12_RANGE read{0, kVisQueries * sizeof(uint64_t)};
+    if (SUCCEEDED(vis_rb_->Map(0, &read, &m))) {
+        const uint8_t* p = static_cast<const uint8_t*>(m);
+        for (uint32_t slot : slots) {
+            uint64_t v;
+            std::memcpy(&v, p + slot * sizeof(uint64_t), sizeof(v));
+            total += v;
+        }
+        D3D12_RANGE none{0, 0};
+        vis_rb_->Unmap(0, &none);
+    }
+    return total;
+}
+
+void D3D12Backend::WriteVisReport(const VisPending& r, uint64_t total) {
+    uint32_t count = uint32_t(double(total) / r.spp + 0.5);
     if (total && !count) count = 1;
-    if (guest_addr) {
-        uint32_t* rp = static_cast<uint32_t*>(kernel::HostPtr(guest_addr));
+    if (r.guest_addr) {
+        uint32_t* rp = static_cast<uint32_t*>(kernel::HostPtr(r.guest_addr));
         rp[0] = uint32_t(presents_);
         rp[1] = 0;
         rp[2] = count;
@@ -4309,8 +4363,22 @@ void D3D12Backend::VisibilityReport(uint32_t guest_addr, uint32_t test_index) {
         rp[3] = 0;
     }
     if (XBE_GETENV("XBE_TRACE_VISIBILITY"))
-        LOGI("visibility report test=%u report=%08X counted=%zu pixels=%llu spp=%.3f count=%u", test_index, guest_addr,
-             vis_counted_.size(), (unsigned long long)total, spp, count);
+        LOGI("visibility report test=%u report=%08X counted=%zu pixels=%llu spp=%.3f count=%u%s", r.test_index, r.guest_addr,
+             r.slots.size(), (unsigned long long)total, r.spp, count, vis_async_ ? " (delivered)" : "");
+}
+
+// XBE_VIS_ASYNC: writes the pending reports whose segment the GPU has finished (all of them after a Flush), in order
+void D3D12Backend::DeliverVisReports(bool all) {
+    if (vis_pending_.empty()) return;
+    const uint64_t done = fence_->GetCompletedValue();
+    size_t n = 0;
+    while (n < vis_pending_.size() && (all || vis_pending_[n].fence <= done)) {
+        const VisPending& r = vis_pending_[n];
+        WriteVisReport(r, SumVisSlots(r.slots));
+        for (uint32_t slot : r.slots) vis_busy_[slot]--;
+        n++;
+    }
+    vis_pending_.erase(vis_pending_.begin(), vis_pending_.begin() + n);
 }
 
 void D3D12Backend::ApplySettings() {
