@@ -175,7 +175,10 @@ Mode Desktop() {
 Mode Output() {
     const Settings& s = Get();
     if (s.width && s.height) return {s.width, s.height};
-    return Desktop();
+    Mode desk = Desktop();
+    // a window with no size set: three quarters of the display each way, so its frame and title bar fit on screen
+    if (s.display_mode == DisplayMode::Windowed) return {std::max(desk.width * 3 / 4 & ~1u, 2u), std::max(desk.height * 3 / 4 & ~1u, 2u)};
+    return desk;
 }
 
 namespace {
