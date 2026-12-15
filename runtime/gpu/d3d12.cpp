@@ -2074,8 +2074,9 @@ D3D12_SAMPLER_DESC StageSampler(const State& s, int i, const DrawTextures& stage
     sd.Filter = D3D12_FILTER(fmin << 4 | fmag << 2 | fmip);
     bool anisotropic = min == kTexfAnisotropic || mag == kTexfAnisotropic;
     uint32_t an = anisotropic ? std::max<uint32_t>(t[kTssMaxAnisotropy], 1) : 1;
-    // forced only where the title filters across mip levels and the texture has them
-    if (aniso && lin(min) && mip && stages.sv[i].Texture2D.MipLevels > 1 && !stages.info[i].shadow) an = aniso;
+    // forced where the title asks for anisotropy or filters across mip levels the texture has; the setting
+    // is a floor, never lowering the title's own request
+    if (aniso && (anisotropic || (lin(min) && mip && stages.sv[i].Texture2D.MipLevels > 1)) && !stages.info[i].shadow) an = std::max(an, aniso);
     if (an > 1) {
         sd.Filter = D3D12_FILTER_ANISOTROPIC;
         sd.MaxAnisotropy = std::min<uint32_t>(an, 16);

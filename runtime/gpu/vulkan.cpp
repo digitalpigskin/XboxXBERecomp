@@ -1766,7 +1766,8 @@ VkSampler VulkanBackend::StageSamplerFor(const State& s, int i, const DrawTextur
     ci.borderColor = (bc[0] || bc[1] || bc[2] || bc[3]) ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
     bool anisoWanted = t[kTssMinFilter] == 3 || t[kTssMagFilter] == 3;
     uint32_t an = anisoWanted ? std::max<uint32_t>(t[kTssMaxAnisotropy], 1) : 1;
-    if (!anisoWanted && app::Get().aniso && lin(t[kTssMinFilter]) && t[kTssMipFilter] && !stages.info[i].shadow) an = app::Get().aniso;
+    // the setting is a floor: it raises the title's own request too, never lowers it
+    if (app::Get().aniso && (anisoWanted || (lin(t[kTssMinFilter]) && t[kTssMipFilter])) && !stages.info[i].shadow) an = std::max(an, app::Get().aniso);
     if (an > 1 && anisotropy_) { ci.anisotropyEnable = VK_TRUE; ci.maxAnisotropy = std::min<uint32_t>(an, 16); }
     if (stages.info[i].shadow) {
         static const uint8_t swap[8] = {0, 4, 2, 6, 1, 5, 3, 7};
