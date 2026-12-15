@@ -185,6 +185,16 @@ bool ReversedDepth() {
     static const bool on = [] { const char* v = XBE_GETENV("XBE_VK_REVERSED_Z"); return !(v && *v == '0'); }();  // XBE_VK_REVERSED_Z=0: normal depth; Vulkan only, reversed by default (#81)
     return on;
 }
+// XBE_VK_DEBUG_MOTION=1: draw each pixel's motion since the last frame instead of its colour (shaders.cpp,
+// XBE_MOTION). The groundwork for temporal upscalers, which need per-pixel motion vectors.
+bool MotionDebug() {
+    static const bool on = [] {
+        const char* v = XBE_GETENV("XBE_VK_DEBUG_MOTION");
+        g_vs_motion = v && *v && *v != '0';
+        return g_vs_motion;
+    }();
+    return on;
+}
 VkCompareOp DepthCmpOp(uint32_t v) {
     const VkCompareOp op = CmpOp(v);
     if (!ReversedDepth()) return op;
@@ -518,6 +528,13 @@ private:
     // re-allocating a set for every one cost 10 ms a frame. EnsureRecording clears these: an allocation
     // is only valid in the segment that records its use.
     std::array<std::array<float, 4>, 192> vscLast_{}; Alloc vscAlloc_{}; bool vscValid_ = false;
+    // MotionDebug: each draw's vertex constants by draw key (MotionKey), this frame's and the last frame's
+    using VsConstants = std::array<std::array<float, 4>, 192>;
+    std::unordered_map<uint64_t, VsConstants> motionCur_, motionPrev_;
+    std::unordered_map<uint64_t, uint32_t> motionSeen_;
+    uint64_t motionFrame_ = ~0ull;
+    std::array<uint32_t, 4> motionStat_{}; float motionSum_ = 0, motionMax_ = 0;  // XBE_VK_TRACE_MOTION: draws, matched, moved, over 50 px
+    uint64_t MotionKey(const State& s, uint32_t prim, uint32_t start, uint32_t count);
     DrawConstants dcLast_{}; Alloc dcAlloc_{}; bool dcValid_ = false;
     std::array<VkImageView, 4> viewLast_{}; std::array<VkSampler, 4> samplerLast_{};
     VkDescriptorSet setLast_ = VK_NULL_HANDLE; bool setValid_ = false;
@@ -1045,6 +1062,7 @@ VulkanBackend::Alloc VulkanBackend::UploadAlloc(uint64_t size, uint64_t align) {
 }
 // ---- Init ----
 bool VulkanBackend::Init(uint32_t width, uint32_t height) {
+    if (MotionDebug()) LOGI("vulkan: motion vector debug view (XBE_VK_DEBUG_MOTION)");  // and g_vs_motion, before any shader
     guestW_ = width; guestH_ = height;
     { std::lock_guard lock(g_handover_lock); instance_ = g_instance ? g_instance : VulkanInstance(); surface_ = g_surface; }
     if (!instance_) return false;
@@ -1426,9 +1444,10 @@ bool VulkanBackend::BindTargets(const State& s) {
 VkShaderModule VulkanBackend::CompileModule(const std::string& hlsl, const char* entry, bool fragment, uint64_t& hash) {
     // A vertex shader drawn as a point list must write PointSize (VUID-VkGraphicsPipelineCreateInfo-topology-08773).
     // 1 pixel, as on the D3D12 path; shaders.cpp adds the output under this define, so pixel shaders are unchanged.
-    const std::string src = fragment ? (ReversedDepth() ? "#define XBE_PS_REVERSED_DEPTH 1\n" + hlsl : hlsl)
-                                     : std::string("#define XBE_VS_POINTSIZE 1\n") +
-                                           (ReversedDepth() ? "#define XBE_VS_REVERSED_DEPTH 1\n" : "") + hlsl;
+    const std::string src = std::string(MotionDebug() ? "#define XBE_MOTION 1\n" : "") +
+                            (fragment ? (ReversedDepth() ? "#define XBE_PS_REVERSED_DEPTH 1\n" + hlsl : hlsl)
+                                      : std::string("#define XBE_VS_POINTSIZE 1\n") +
+                                            (ReversedDepth() ? "#define XBE_VS_REVERSED_DEPTH 1\n" : "") + hlsl);
     uint64_t seed = Hash(entry, std::strlen(entry), fragment ? 0x7073ull : 0x7673ull);
     hash = Hash(src.data(), src.size(), seed);
     auto it = modules_.find(hash); if (it != modules_.end()) return it->second;
@@ -2039,7 +2058,7 @@ VkDescriptorSet VulkanBackend::AllocDrawSet(VkBuffer vcBuf, uint64_t vcOff, VkBu
     VkResult ar = vkAllocateDescriptorSets(device_, &ai, &set);
     if (ar != VK_SUCCESS) { LOG_FIRST(16, "vulkan: vkAllocateDescriptorSets failed: VkResult %d (%u sets in this segment)", int(ar), Cur().sets); return VK_NULL_HANDLE; }
     Cur().sets++;
-    VkDescriptorBufferInfo bi[2] = {{vcBuf, vcOff, sizeof(float) * 4 * 192}, {dcBuf, dcOff, sizeof(DrawConstants)}};
+    VkDescriptorBufferInfo bi[2] = {{vcBuf, vcOff, sizeof(float) * 4 * 192 * (MotionDebug() ? 2 : 1)}, {dcBuf, dcOff, sizeof(DrawConstants)}};
     VkDescriptorImageInfo ii[8]{}; VkWriteDescriptorSet w[10]{};
     for (int i = 0; i < 10; i++) { w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[i].dstSet = set; w[i].dstBinding = uint32_t(i); w[i].descriptorCount = 1; }
     w[0].descriptorType = w[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; w[0].pBufferInfo = &bi[0]; w[1].pBufferInfo = &bi[1];
@@ -2510,6 +2529,22 @@ void VulkanBackend::LogDraw(const State& s, uint32_t prim, uint32_t count, const
     }
     std::sort(reads.begin(), reads.end()); reads.erase(std::unique(reads.begin(), reads.end()), reads.end());
     for (int r : reads) LOGI("vk-draw:  c[%d] (D3D c%d) = (%.4f, %.4f, %.4f, %.4f)", r, r - 96, double(s.vsc[size_t(r)][0]), double(s.vsc[size_t(r)][1]), double(s.vsc[size_t(r)][2]), double(s.vsc[size_t(r)][3]));
+}
+// A draw's identity from one frame to the next: its shader, vertices, indices, target and range, and how many
+// draws with all of those came before it this frame.
+uint64_t VulkanBackend::MotionKey(const State& s, uint32_t prim, uint32_t start, uint32_t count) {
+    if (motionFrame_ != presents_) {
+        if (motionStat_[0])  // XBE_VK_TRACE_MOTION
+            LOGI("motion present %llu: %u program draws, %u matched, %u moved, %u over 50 px, mean %.2f px, max %.1f px",
+                 (unsigned long long)motionFrame_, motionStat_[0], motionStat_[1], motionStat_[2], motionStat_[3],
+                 motionStat_[1] ? double(motionSum_ / float(motionStat_[1])) : 0.0, double(motionMax_));
+        motionStat_ = {}; motionSum_ = motionMax_ = 0;
+        motionPrev_.swap(motionCur_); motionCur_.clear(); motionSeen_.clear();
+        motionFrame_ = presents_;
+    }
+    const uint32_t id[7] = {s.vs_handle, s.streams[0].vb, s.streams[1].vb, s.index_data, prim, start, count};
+    const uint64_t base = Hash(id, sizeof(id));
+    return Hash(&motionSeen_[base], sizeof(uint32_t), base) + motionSeen_[base]++;
 }
 void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
     // XBE_FAST_UNTIL=<present>: preamble fast-forward. Skip all host draw work
@@ -3162,7 +3197,35 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     bool sameVsc, sameDc;
     EnsureSetRoom();  // before the constants: a flush here restarts the upload ring
     sameVsc = vscValid_ && std::memcmp(vscLast_.data(), s.vsc.data(), sizeof(s.vsc)) == 0;
-    if (sameVsc) vc = vscAlloc_;
+    if (MotionDebug()) {
+        // this frame's constants, then the ones the same draw had last frame (or these again: no motion)
+        sameVsc = false;
+        vc = UploadAlloc(sizeof(s.vsc) * 2, 256);
+        if (!vc.cpu) { g_vkPerf.skipped++; return; }
+        const uint64_t key = MotionKey(s, prim, start, count);
+        auto prev = motionPrev_.find(key);
+        std::memcpy(vc.cpu, s.vsc.data(), sizeof(s.vsc));
+        std::memcpy(static_cast<uint8_t*>(vc.cpu) + sizeof(s.vsc), prev != motionPrev_.end() ? prev->second.data() : s.vsc.data(), sizeof(s.vsc));
+        motionCur_[key] = s.vsc;
+        vscValid_ = false;
+        // XBE_VK_TRACE_MOTION=1: per frame, how many vertex program draws found last frame's, and how far their first
+        // vertex moved (in console pixels, evaluated on the CPU)
+        static const bool traceMotion = XBE_GETENV("XBE_VK_TRACE_MOTION") != nullptr;
+        if (traceMotion && sh.prog && a.vertex_count) {
+            motionStat_[0]++;
+            if (prev != motionPrev_.end()) {
+                motionStat_[1]++;
+                float in[16][4] = {}, o0[16][4] = {}, o1[16][4] = {}; std::vector<int> rd;
+                for (int r = 0; r < 16; r++) if ((a.regs >> r) & 1) ReadVertexRegister(a, r, 0, in[r]);
+                EvalVertexProgram(s.vs->program, a.regs, in, s.vsc, o0, rd);
+                EvalVertexProgram(s.vs->program, a.regs, in, prev->second, o1, rd);
+                float dx = o0[0][0] - o1[0][0], dy = o0[0][1] - o1[0][1], d = std::sqrt(dx * dx + dy * dy);
+                if (d > 0.01f) motionStat_[2]++;
+                if (d > 50) motionStat_[3]++;
+                motionMax_ = std::max(motionMax_, d); motionSum_ += d;
+            }
+        }
+    } else if (sameVsc) vc = vscAlloc_;
     else {
         vc = UploadAlloc(sizeof(s.vsc), 256);
         if (!vc.cpu) { g_vkPerf.skipped++; return; }
