@@ -263,7 +263,9 @@ public:
         c.b = test_index;
         cur_->cmds.push_back(c);
         // The inner backend flushes, reads the query and writes guest memory;
-        // wait for it so the title's result poll sees the value in order.
+        // wait for it so the title's result poll sees the value in order. An
+        // asynchronous inner backend writes the report later itself: no wait.
+        if (inner_->VisibilityAsync()) return;
         Wait(Submit(), WaitFor::Flush, "visibility report");
     }
 

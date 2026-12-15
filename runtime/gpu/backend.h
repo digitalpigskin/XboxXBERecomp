@@ -46,6 +46,9 @@ public:
     virtual void VisibilityBegin() {}
     virtual void VisibilityEnd() {}
     virtual void VisibilityReport(uint32_t /*guest_addr*/, uint32_t /*test_index*/) {}
+    // true when VisibilityReport returns without waiting on the GPU and writes the report once it is done, so a
+    // caller on another thread need not wait for it either (XBE_VIS_ASYNC)
+    virtual bool VisibilityAsync() const { return false; }
     // the frame target is drawn app::AspectWiden() wider for an ultrawide output (Hor+): the XDK layer then moves the
     // title's horizontal centre to the widened frame's centre. False draws the console's width and moves nothing.
     // Asked of the backend CreateBackend made, once, before the render thread's wrapper takes it.

@@ -20,6 +20,9 @@ struct Settings {
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
     uint32_t render_percent = 100;   // of the output height
     uint32_t fps_cap = 60;           // 0 unlimited
+    // 30: the title still takes its steps at the cap, but only frames ending two or more vblanks after the last one
+    // shown are drawn and shown (xdk/d3d8.cpp), for a GPU that cannot draw 60 a second. 60 draws every frame.
+    uint32_t frame_lock = 60;
     bool vsync = true;
     uint32_t aniso = 0;              // 0 as the game asks; else at least this where the game filters with mips or asks for it
     // Multisampling of the frame-sized colour and depth targets: 0 or 1 draws them as the console did; 2, 4 or 8

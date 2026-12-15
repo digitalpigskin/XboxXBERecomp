@@ -1058,6 +1058,14 @@ uint32_t PresentVblanks() {
     return n;
 }
 
+// The frame lock (Settings::frame_lock 30): a frame ending less than two vblanks after the last one shown is not
+// drawn or shown. The title still runs every frame and is paced as before, so it keeps its speed (it steps a fixed
+// time each frame); state still follows every call, and the draws that count visible pixels still run, because
+// titles read those counts.
+bool g_skip_frame = false;
+uint32_t g_skip_vblanks = 0;  // of the frames skipped since the last one shown
+bool SkipDraw() { return g_skip_frame && !g_state.simple[gpu::kMCountEnable >> 2]; }
+
 uint32_t PresentFrame(const char* name) {
     app::SplashFirstFrame();
     // handed over from the previous instance: the window opens on the second frame, the first picture with
@@ -1087,9 +1095,19 @@ uint32_t PresentFrame(const char* name) {
             }
         }
     }
-    if (g_backend) g_backend->Present(SurfaceOf(g_buffers[1]));
+    const uint32_t vblanks = PresentVblanks();
+    if (g_backend && !g_skip_frame) g_backend->Present(SurfaceOf(g_buffers[1]));
+    // the next frame is shown when it ends two vblanks or more after this one (if shown) or the last one shown,
+    // taking its interval to be this one's
+    if (app::Get().frame_lock == 30) {
+        g_skip_vblanks = g_skip_frame ? g_skip_vblanks + vblanks : 0;
+        g_skip_frame = g_skip_vblanks + vblanks < 2;
+        LOG_FIRST(1, "d3d: frame lock 30: every frame ending two vblanks after the last one shown is drawn");
+    } else {
+        g_skip_frame = false;
+    }
     const auto paceStart = std::chrono::steady_clock::now();
-    app::Pace(PresentVblanks());
+    app::Pace(vblanks);
     TraceTitleFrame(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - paceStart).count()));
     // like the XDK, the surfaces stay put and their memory rotates: titles keep back buffer pointers and copy its data
     uint32_t last = g_buffers[g_buffer_count - 1], data = R32(last + 4), lk = R32(last + 8);
@@ -1120,13 +1138,13 @@ HLE_STDCALL(D3DDevice_Present, 4) {
 HLE_STDCALL(D3DDevice_Clear, 6) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     const uint8_t* rects = a[0] && a[1] ? static_cast<const uint8_t*>(HostPtr(a[1])) : nullptr;
-    if (g_backend) g_backend->Clear(g_state, a[0], rects, a[2], a[3], ArgF(a, 4), a[5]);
+    if (g_backend && !g_skip_frame) g_backend->Clear(g_state, a[0], rects, a[2], a[3], ArgF(a, 4), a[5]);
     return 0;
 }
 
 HLE_STDCALL(D3DDevice_CopyRects, 5) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-    if (g_backend) g_backend->Copy(SurfaceOf(a[0]), SurfaceOf(a[3]), a[2], a[1], a[4]);
+    if (g_backend && !g_skip_frame) g_backend->Copy(SurfaceOf(a[0]), SurfaceOf(a[3]), a[2], a[1], a[4]);
     return 0;
 }
 
@@ -1655,7 +1673,7 @@ HLE_STDCALL(D3DDevice_DrawVertices, 3) {
     Walk(Dev(kDevPush));  // constants/attributes pushed inline since the last drain apply to this draw
     SyncDeferred();
     TracePanelDraw(R32(ctx.esp), "DrawVertices", a[0], a[1]);
-    if (g_backend) g_backend->Draw(g_state, a[0], a[1], a[2], nullptr);
+    if (g_backend && !SkipDraw()) g_backend->Draw(g_state, a[0], a[1], a[2], nullptr);
     return 0;
 }
 
@@ -1674,7 +1692,7 @@ HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
     bool no_depth_3d = XBE_GETENV("XBE_NO_DEPTH_3D") && caller == 0x222D61u;
     if (no_depth_3d) Set(g_state.rs[gpu::kRsZEnable], 0);
     TracePanelDraw(caller, "DrawIndexedVertices", a[0], a[1]);
-    if (g_backend) g_backend->Draw(g_state, a[0], 0, a[1], indices);
+    if (g_backend && !SkipDraw()) g_backend->Draw(g_state, a[0], 0, a[1], indices);
     if (no_depth_3d) Set(g_state.rs[gpu::kRsZEnable], saved_zen);
     return 0;
 }
@@ -1711,6 +1729,7 @@ void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride
     if (!g_backend || !count || !stride) return;
     Walk(Dev(kDevPush));  // constants/attributes pushed inline since the last drain apply to this draw
     SyncDeferred();
+    if (SkipDraw()) return;
     auto stream = g_state.streams[0];
     Set(g_state.streams[0], {UpVertices(vertices, count * stride), stride});
     g_backend->Draw(g_state, prim, 0, count, nullptr);
