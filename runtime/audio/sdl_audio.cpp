@@ -1,5 +1,4 @@
-// mixer output through SDL3 audio (non-Windows counterpart of xaudio2.cpp)
-#if !defined(_WIN32) || defined(XBE_HOST_SDL)
+// mixer output through SDL3 audio
 
 #include <SDL3/SDL_audio.h>
 #include <SDL3/SDL_error.h>
@@ -21,10 +20,9 @@
 namespace audio {
 namespace {
 
-// Mirrors xaudio2.cpp's format: 48 kHz interleaved stereo IEEE float, rendered
-// in kRate/100-frame (10 ms, 480-frame) chunks. XAudio2 polls BuffersQueued < 3
-// before submitting another 10 ms buffer; here SDL's get-callback is the pull,
-// and the stream's own buffer already bounds latency, so each callback is
+// 48 kHz interleaved stereo IEEE float, rendered in kRate/100-frame (10 ms,
+// 480-frame) chunks. SDL's get-callback is the pull, and the stream's own
+// buffer already bounds latency, so each callback is
 // satisfied in full. R14: a three-chunk cap under-filled any device period
 // above 30 ms (a 2048-frame PipeWire/Pulse quantum is 42.7 ms), leaving SDL to
 // pad a gap of silence every period; the cap now only bounds a runaway
@@ -34,7 +32,7 @@ constexpr uint32_t kChannels = 2;
 constexpr int kChunkBytes = int(kFrames * kChannels * sizeof(float));  // 3840
 constexpr int kMaxChunksPerCallback = 20;
 
-// Host-side proof counters, same meaning as in xaudio2.cpp: what actually
+// Host-side proof counters: what actually
 // reached the device, and the mixed output's peak since the last log line.
 std::atomic<uint64_t> g_submitted{0}, g_rendered{0};
 std::atomic<float> g_peak{0.0f};
@@ -137,7 +135,7 @@ void CloseStream(Output* o) {
     o->device = 0;
 }
 
-// Detached for the process lifetime, like the XAudio2 thread: owns the
+// Detached for the process lifetime: owns the
 // stream, retries a failed open (a machine may gain a device later), and
 // reopens on device loss. SDL_EVENT_AUDIO_DEVICE_REMOVED is owned by the
 // app layer's event pump, so nothing is pulled from the event queue here;
@@ -200,4 +198,3 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
 
 }  // namespace audio
 
-#endif  // !defined(_WIN32)

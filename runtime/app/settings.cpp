@@ -1,16 +1,6 @@
 #include <mutex>
 // the settings file beside the exe
-#if defined(_WIN32) && !defined(XBE_HOST_SDL)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
 #include <SDL3/SDL.h>
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -22,9 +12,7 @@
 #include <toml++/toml.hpp>
 
 #include "app/app.h"
-#if !defined(_WIN32) || defined(XBE_HOST_SDL)
 #include "app/platform.h"
-#endif
 #include "core/log.h"
 
 namespace app {
@@ -151,11 +139,7 @@ std::filesystem::path HddDir() {
 }
 
 namespace {
-#if defined(_WIN32) && !defined(XBE_HOST_SDL)
-std::atomic<Renderer> g_renderer{Renderer::D3D12};  // the Win32 host has only Direct3D 12
-#else
-std::atomic<Renderer> g_renderer{Renderer::Vulkan};  // the SDL host settles it at start (main_sdl.cpp)
-#endif
+std::atomic<Renderer> g_renderer{Renderer::Vulkan};  // settled at start (main_sdl.cpp)
 }  // namespace
 
 Renderer ActiveRenderer() { return g_renderer.load(std::memory_order_relaxed); }
@@ -172,16 +156,6 @@ void LogSettings() {
 }
 
 Mode Desktop() {
-#if defined(_WIN32) && !defined(XBE_HOST_SDL)
-    HMONITOR mon = MonitorFromWindow(static_cast<HWND>(Window()), MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFOEXW mi{};
-    mi.cbSize = sizeof(mi);
-    DEVMODEW dm{};
-    dm.dmSize = sizeof(dm);
-    if (GetMonitorInfoW(mon, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_REGISTRY_SETTINGS, &dm))
-        return {dm.dmPelsWidth, dm.dmPelsHeight};
-    return {uint32_t(GetSystemMetrics(SM_CXSCREEN)), uint32_t(GetSystemMetrics(SM_CYSCREEN))};
-#else
     // The same answer through SDL3: the bounds of the display the window is on, the
     // primary display before the window exists. platform::DesktopSize() (the same calls
     // over the current display mode) is the fallback when SDL has no display to name yet,
@@ -193,7 +167,6 @@ Mode Desktop() {
         return {uint32_t(bounds.w), uint32_t(bounds.h)};
     platform::Size desk = platform::DesktopSize();
     return {desk.width, desk.height};
-#endif
 }
 
 Mode Output() {
@@ -226,13 +199,8 @@ Shape Shaped() {
     static std::atomic<float> target{16.0f / 9.0f};
     const Settings& s = Get();
     uint64_t mode = uint64_t(s.width) << 32 | s.height;
-#if defined(_WIN32) && !defined(XBE_HOST_SDL)
-    // Windows has no platform::ClientSize(); its shape follows the settings mode as before.
-    uint64_t draw = mode;
-#else
     platform::Size drawable = platform::ClientSize();
     uint64_t draw = uint64_t(drawable.width) << 32 | drawable.height;
-#endif
     uint32_t pick = ChosenAspect() << 1 | uint32_t(s.ultrawide);
     bool changed = mode_key.exchange(mode) != mode;
     changed |= draw_key.exchange(draw) != draw;

@@ -2,7 +2,6 @@
 // HLSL (as gpu/shaders.cpp emits it) to SPIR-V, at run time. Split out of vulkan.cpp so the
 // shader-compiler choice lives in one place: DXC (libdxcompiler) first, glslang's HLSL front
 // end as the fallback. See spirv.cpp for which one a build got and why.
-#if !defined(_WIN32) || defined(XBE_HOST_SDL)
 
 #include <cstdint>
 #include <filesystem>
@@ -36,4 +35,3 @@ const char* SpirvCompilerName();
 
 }  // namespace gpu
 
-#endif  // !defined(_WIN32)

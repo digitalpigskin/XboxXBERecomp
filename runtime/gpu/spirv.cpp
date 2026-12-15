@@ -9,7 +9,6 @@
 // Both are asked for the one descriptor layout vulkan.cpp binds: cbuffers b0/b1 at bindings
 // 0/1, textures t0..t3 at 2..5, samplers s0..s3 at 6..9, descriptor set 0. DXC gets it from
 // -fvk-b/t/s-shift; glslang from setShiftBinding with HLSL IO mapping on.
-#if !defined(_WIN32) || defined(XBE_HOST_SDL)
 
 #include "gpu/spirv.h"
 
@@ -19,7 +18,7 @@
 #include <system_error>
 #include <unordered_map>
 #if defined(_WIN32)
-// Windows with the SDL host (XBE_HOST_SDL): dxcompiler.dll, from the Vulkan SDK, through LoadLibrary
+// Windows: dxcompiler.dll, from the Vulkan SDK, through LoadLibrary
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -371,4 +370,3 @@ const char* SpirvCompilerName() {
 
 }  // namespace gpu
 
-#endif  // !defined(_WIN32)

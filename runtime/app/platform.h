@@ -11,12 +11,7 @@
 // exists. NativeHandle()/SdlWindow() return nullptr before creation.
 #include <cstdint>
 
-#if defined(_WIN32) && !defined(XBE_HOST_SDL)
-// Keep the header free of <windows.h>: HWND is only ever passed through as
-// the opaque NativeWindow below, exactly as app::Window() already does.
-#else
 struct SDL_Window;
-#endif
 
 namespace app::platform {
 
@@ -26,11 +21,9 @@ namespace app::platform {
 using NativeWindow = void*;
 NativeWindow NativeHandle();
 
-#if !defined(_WIN32) || defined(XBE_HOST_SDL)
 // The typed SDL window, for SDL_Vulkan_CreateSurface and the ImGui SDL3
 // backend. Nullptr before the window is created and after it is destroyed.
 SDL_Window* SdlWindow();
-#endif
 
 struct Size {
     uint32_t width = 0;

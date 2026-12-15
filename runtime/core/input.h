@@ -13,7 +13,7 @@ struct Pad {
 
 // window thread, before boot. host_pumps_events: the host's window loop alone pumps and drains SDL's
 // event queue and passes controller plug events to OnDeviceEvent; Poll then only refreshes pad state.
-// Without it (the Win32 host has no SDL event loop) Poll pumps the queue itself.
+// Without it (a host with no SDL event loop) Poll pumps the queue itself.
 void Init(bool host_pumps_events = false);
 // window thread: SDL_EVENT_GAMEPAD_ADDED / SDL_EVENT_GAMEPAD_REMOVED and the event's gdevice.which
 void OnDeviceEvent(uint32_t type, uint32_t which);
