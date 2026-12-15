@@ -78,6 +78,8 @@ void Load() {
     s.vsync = t["vsync"].value_or(s.vsync);
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
     s.msaa = t["msaa"].value_or(s.msaa);
+    s.texture_pack = t["texture_pack"].value_or(s.texture_pack);
+    s.texture_dump = t["texture_dump"].value_or(s.texture_dump);
     std::string aspect = t["aspect_ratio"].value_or(s.aspect_ratio);
     for (const NamedAspect& a : kAspects)
         if (aspect == a.key) s.aspect_ratio = aspect;
@@ -117,6 +119,8 @@ toml::table Table() {
                   {"vsync", s.vsync},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"msaa", int64_t(s.msaa)},
+                  {"texture_pack", s.texture_pack},
+                  {"texture_dump", s.texture_dump},
                   {"aspect_ratio", s.aspect_ratio},
                   {"ultrawide", s.ultrawide},
                   {"join_ip", s.join_ip},

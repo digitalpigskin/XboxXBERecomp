@@ -45,6 +45,7 @@
 #include "gpu/shaders.h"
 #include "gpu/spirv.h"
 #include "gpu/texture.h"
+#include "gpu/texture_pack.h"
 #include "gpu/vertex.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -270,6 +271,8 @@ struct Target {
 struct Tex {
     ImageRes res; TextureDesc d; VkFormat fmt = VK_FORMAT_UNDEFINED;
     uint32_t levels = 1; uint64_t sig = 0, frame = 0, palette = 0; uint8_t flags = 0;
+    uint64_t repl = 0;  // the texture pack image in the place of the title's (its content hash), 0 for none
+    uint32_t gen = 0;   // texture_pack::Generation at the last upload
 };
 bool ChangedTarget(const Target& t) {
     if (t.drawn || t.read.empty()) return false;
@@ -448,6 +451,7 @@ private:
     VkImageView BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi, DrawTextures& stages);
     bool CreateTexImage(Tex& tx, const TextureDesc& d, const FormatInfo& fi);
     void UploadTexImage(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p, const uint32_t* colours);
+    bool UploadReplacement(Tex& tx, const TextureDesc& d, const texture_pack::Image& img, uint64_t hash);
     ImageRes Feedback(Target& t);
     void FillConstants(const State& s, const DrawShaders& sh, const DrawTextures& stages, GuestExtent size, DrawConstants& c);
     VkDescriptorSet AllocDrawSet(VkBuffer vcBuf, uint64_t vcOff, VkBuffer dcBuf, uint64_t dcOff,
@@ -1624,6 +1628,33 @@ void VulkanBackend::UploadTexImage(Tex& tx, const TextureDesc& d, const FormatIn
     }
     Transition(tx.res, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
+// a texture pack image in the place of the title's texture: BGRA8 at the image's own size, its own levels. tx.d
+// stays the title's, so the texture is still known by its address and shape.
+bool VulkanBackend::UploadReplacement(Tex& tx, const TextureDesc& d, const texture_pack::Image& img, uint64_t hash) {
+    if (tx.repl == hash && tx.res.Valid()) return true;
+    const uint64_t frame = tx.frame, palette = tx.palette, sig = tx.sig; const uint32_t gen = tx.gen;
+    if (tx.res.Valid()) DeferDestroyImage(tx.res);
+    tx = Tex{}; tx.d = d; tx.fmt = VK_FORMAT_B8G8R8A8_UNORM; tx.levels = uint32_t(img.levels.size());
+    tx.res = CreateImage(img.width, img.height, tx.fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT, 1, VK_IMAGE_TYPE_2D, tx.levels, true);
+    if (!tx.res.Valid()) return false;
+    g_vkPerf.newtex++;
+    tx.frame = frame; tx.palette = palette; tx.sig = sig; tx.gen = gen; tx.repl = hash;
+    Transition(tx.res, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    for (uint32_t l = 0; l < tx.levels; l++) {
+        const std::vector<uint8_t>& px = img.levels[l];
+        Alloc a = UploadAlloc(px.size(), 16); if (!a.cpu) return false;
+        std::memcpy(a.cpu, px.data(), px.size());
+        g_vkPerf.texups++; g_vkPerf.texupBytes += px.size();
+        VkBufferImageCopy region{}; region.bufferOffset = a.off;
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; region.imageSubresource.mipLevel = l;
+        region.imageSubresource.layerCount = 1;
+        region.imageExtent = {std::max(1u, img.width >> l), std::max(1u, img.height >> l), 1};
+        vkCmdCopyBufferToImage(Cmd(), a.buffer, tx.res.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    }
+    Transition(tx.res, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    return true;
+}
 struct StagePalette { uint32_t colours[256] = {}; uint32_t va = 0; uint64_t hash = 0; };
 void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePalette& palette) {
     if (d.format != 0x0B || !s.palettes[size_t(stage)]) return;
@@ -1655,11 +1686,29 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     Tex& tx = textures_[key];
     uint32_t total = TotalSize(d); bool same = SameTexture(tx, d);
     if (!same && !CreateTexImage(tx, d, fi)) { textures_.erase(key); return VK_NULL_HANDLE; }
-    if (tx.frame != presents_ + 1 || !same || tx.palette != palette.hash) {
+    const uint32_t packGen = texture_pack::Generation();
+    if (tx.frame != presents_ + 1 || !same || tx.palette != palette.hash || tx.gen != packGen) {
         tx.frame = presents_ + 1; tx.palette = palette.hash;
         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
         uint64_t sig = MemSig(d.data, total) ^ DirtyEpoch(d.data) ^ palette.hash;
-        if (sig != tx.sig || !same) { tx.sig = sig; UploadTexImage(tx, d, fi, p, palette.va ? palette.colours : nullptr); }
+        if (sig != tx.sig || !same || tx.gen != packGen) {
+            tx.sig = sig; tx.gen = packGen;
+            const uint32_t* colours = palette.va ? palette.colours : nullptr;
+            bool replaced = false;
+            // texture packs (texture_pack.h): the content hash names the texture for the dump and the pack
+            if ((app::Get().texture_pack || app::Get().texture_dump) && texture_pack::Eligible(d)) {
+                const uint64_t h = texture_pack::ContentHash(d, p, colours);
+                texture_pack::Dump(h, d.data, d, p, colours);
+                if (auto img = texture_pack::Find(h, d.levels > 1)) replaced = UploadReplacement(tx, d, *img, h);
+            }
+            if (!replaced) {
+                if (tx.repl || !tx.res.Valid()) {  // back from a pack image to the title's own shape
+                    if (!CreateTexImage(tx, d, fi)) { textures_.erase(key); return VK_NULL_HANDLE; }
+                    tx.frame = presents_ + 1; tx.palette = palette.hash; tx.sig = sig; tx.gen = packGen;
+                }
+                UploadTexImage(tx, d, fi, p, colours);
+            }
+        }
         if (XBE_GETENV("XBE_VK_DUMP_TEX") && !fi.depth && !fi.compressed && d.depth >= 1) {
             uint32_t fw = 0, fh = 0;
             if (const char* f = XBE_GETENV("XBE_DUMP_TEX_SIZE")) std::sscanf(f, "%ux%u", &fw, &fh);
