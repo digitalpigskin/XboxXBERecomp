@@ -3733,6 +3733,27 @@ void VulkanBackend::PeriodicCapture(Target* front) {
             }
         }
     }
+    if (front->mv.Valid()) {  // XBE_VK_MOTION: the motion attachment as XBE_VK_DEBUG_MOTION shows it, red right, green down
+        std::vector<uint8_t> px;
+        if (ReadBackImage(front->mv, front->w, front->h, px)) {
+            auto half = [](uint16_t h) {
+                uint32_t e = (h >> 10) & 31, m = h & 1023; float v = e ? std::ldexp(float(m | 1024), int(e) - 25) : std::ldexp(float(m), -24);
+                return (h & 0x8000) ? -v : v;
+            };
+            for (size_t i = 0; i < px.size(); i += 4) {
+                uint16_t r, g; std::memcpy(&r, &px[i], 2); std::memcpy(&g, &px[i + 2], 2);
+                float mx = half(r) * 16, my = half(g) * 16;
+                px[i + 2] = uint8_t(std::clamp(0.5f + mx, 0.0f, 1.0f) * 255); px[i + 1] = uint8_t(std::clamp(0.5f + my, 0.0f, 1.0f) * 255);
+                px[i] = uint8_t(std::clamp(std::sqrt(mx * mx + my * my) * 2, 0.0f, 1.0f) * 255); px[i + 3] = 0xFF;
+            }
+            char mname[64]; std::snprintf(mname, sizeof(mname), "front_%05llu_motion.bmp", (unsigned long long)presents_);
+            if (FILE* f = std::fopen((dir / mname).string().c_str(), "wb")) {
+                uint8_t hd[54] = {'B', 'M'}; auto put = [&](int o, uint32_t v) { std::memcpy(hd + o, &v, 4); };
+                put(2, 54 + uint32_t(px.size())); put(10, 54); put(14, 40); put(18, front->w); put(22, uint32_t(-int32_t(front->h))); hd[26] = 1; hd[28] = 32; put(34, uint32_t(px.size()));
+                std::fwrite(hd, 1, 54, f); std::fwrite(px.data(), 1, px.size(), f); std::fclose(f);
+            }
+        }
+    }
     LOGI("vulkan: periodic front capture %s (present %llu, guest %ux%u host %ux%u drawn=%d)", (dir / name).string().c_str(), (unsigned long long)presents_, front->gw, front->gh, front->w, front->h, int(front->drawn));
 }
 void VulkanBackend::Present(const Surface& front) {
