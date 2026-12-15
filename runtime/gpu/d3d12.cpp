@@ -21,6 +21,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -479,8 +480,16 @@ bool LatchCpuWrite(Target& t) {
     return true;
 }
 
+// a range of one of the texture heaps, heap -1 for a committed resource
+struct TexRange {
+    int heap = -1;
+    uint64_t off = 0;
+    uint64_t size = 0;
+};
+
 struct Tex {
     ComPtr<ID3D12Resource> res;
+    TexRange range;
     TextureDesc d;
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
     uint32_t levels = 1;
@@ -611,8 +620,25 @@ private:
         uint64_t used = 0;
         uint64_t fence = 0;
         std::vector<ComPtr<ID3D12Resource>> garbage;
+        std::vector<TexRange> freed;  // texture-heap ranges of resources in garbage, free once the GPU is past them
         uint32_t srv = 0;
     };
+    // Textures are placed in shared heaps rather than each made committed: a committed texture took about
+    // 0.6 ms to make, and a scene change makes 100-170 at once (a 100-250 ms hitch). First fit over each
+    // heap's free ranges, which merge with their neighbours when freed (as Vulkan's sub-allocation, SDK #57)
+    struct TexHeap {
+        ComPtr<ID3D12Heap> heap;
+        std::map<uint64_t, uint64_t> free;  // offset to size
+    };
+    static constexpr uint64_t kTexHeapSize = 64ull << 20;
+    std::vector<TexHeap> tex_heaps_;
+    bool PlaceTexture(const D3D12_RESOURCE_DESC& td, Tex& tx);
+    void FreeTexRange(const TexRange& r);
+    void RetireTexture(Tex& tx);
+    void FreeFrameRanges(Frame& f) {
+        for (const TexRange& r : f.freed) FreeTexRange(r);
+        f.freed.clear();
+    }
     struct Alloc {
         ID3D12Resource* res;
         uint64_t off;
@@ -1161,6 +1187,7 @@ void D3D12Backend::Submit(bool wait) {
         WaitFence(fence_value_);
         f.alloc->Reset();
         f.garbage.clear();
+        FreeFrameRanges(f);
         f.used = 0;
         f.srv = 0;
         cl_->Reset(f.alloc.Get(), nullptr);
@@ -2068,7 +2095,7 @@ bool SameTexture(const Tex& tx, const TextureDesc& d) {
 // false when the texture could not be made, its entry dropped
 bool D3D12Backend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key) {
     g_perf.newtex++;
-    if (tx.res) CurrentFrame().garbage.push_back(tx.res);
+    RetireTexture(tx);
     tx = Tex{};
     tx.d = d;
     tx.fmt = HostFormat(fi.host);
@@ -2090,8 +2117,10 @@ bool D3D12Backend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo
     td.MipLevels = UINT16(tx.levels);
     td.Format = tx.fmt;
     td.SampleDesc.Count = 1;
-    HRESULT hr = dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                               IID_PPV_ARGS(&tx.res));
+    HRESULT hr = S_OK;
+    if (!PlaceTexture(td, tx))
+        hr = dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                           IID_PPV_ARGS(&tx.res));
     if (FAILED(hr)) {
         LOG_FIRST(8, "d3d12: %ux%u texture %08X format %X not made, hr %08lX, the stages it is on read nothing", w, h,
                   d.data, d.format, (unsigned long)hr);
@@ -2099,6 +2128,83 @@ bool D3D12Backend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo
         return false;
     }
     return true;
+}
+
+// the texture made in a range of a shared heap; false leaves it to a committed resource (too big, no room)
+bool D3D12Backend::PlaceTexture(const D3D12_RESOURCE_DESC& desc, Tex& tx) {
+    D3D12_RESOURCE_DESC td = desc;
+    // small textures may sit on 4 KiB boundaries; the runtime says which can
+    td.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+    D3D12_RESOURCE_ALLOCATION_INFO ai = dev_->GetResourceAllocationInfo(0, 1, &td);
+    if (ai.Alignment != D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
+        td.Alignment = 0;
+        ai = dev_->GetResourceAllocationInfo(0, 1, &td);
+    }
+    if (ai.SizeInBytes == UINT64_MAX || ai.SizeInBytes > kTexHeapSize / 2) return false;
+    const uint64_t align = ai.Alignment;
+    const uint64_t size = (ai.SizeInBytes + align - 1) & ~(align - 1);
+    auto try_heap = [&](int h) -> bool {
+        auto& fr = tex_heaps_[size_t(h)].free;
+        for (auto it = fr.begin(); it != fr.end(); ++it) {
+            uint64_t start = (it->first + align - 1) & ~(align - 1);
+            uint64_t end = it->first + it->second;
+            if (start + size > end) continue;
+            ComPtr<ID3D12Resource> r;
+            if (FAILED(dev_->CreatePlacedResource(tex_heaps_[size_t(h)].heap.Get(), start, &td,
+                                                  D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&r))))
+                return false;
+            uint64_t head = it->first;
+            fr.erase(it);
+            if (start > head) fr[head] = start - head;
+            if (end > start + size) fr[start + size] = end - (start + size);
+            tx.res = std::move(r);
+            tx.range = {h, start, size};
+            return true;
+        }
+        return false;
+    };
+    for (int h = 0; h < int(tex_heaps_.size()); h++)
+        if (try_heap(h)) return true;
+    D3D12_HEAP_DESC hd{};
+    hd.SizeInBytes = kTexHeapSize;
+    hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+    TexHeap th;
+    if (FAILED(dev_->CreateHeap(&hd, IID_PPV_ARGS(&th.heap)))) return false;
+    th.free[0] = kTexHeapSize;
+    tex_heaps_.push_back(std::move(th));
+    LOG_FIRST(16, "d3d12: texture heap %zu made (%llu MiB each)", tex_heaps_.size(),
+              static_cast<unsigned long long>(kTexHeapSize >> 20));
+    return try_heap(int(tex_heaps_.size()) - 1);
+}
+
+void D3D12Backend::FreeTexRange(const TexRange& r) {
+    if (r.heap < 0 || size_t(r.heap) >= tex_heaps_.size()) return;
+    auto& fr = tex_heaps_[size_t(r.heap)].free;
+    uint64_t off = r.off, size = r.size;
+    auto next = fr.lower_bound(off);
+    if (next != fr.end() && next->first == off + size) {
+        size += next->second;
+        next = fr.erase(next);
+    }
+    if (next != fr.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second == off) {
+            prev->second += size;
+            return;
+        }
+    }
+    fr[off] = size;
+}
+
+// the texture's resource goes with this frame's garbage, and its heap range is free once the GPU is past the frame
+void D3D12Backend::RetireTexture(Tex& tx) {
+    if (!tx.res) return;
+    Frame& f = CurrentFrame();
+    f.garbage.push_back(std::move(tx.res));
+    if (tx.range.heap >= 0) f.freed.push_back(tx.range);
+    tx.range = {};
 }
 
 void CopyLevelRows(uint8_t* out, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp, UINT rows, UINT64 row_size,
@@ -3912,7 +4018,7 @@ void D3D12Backend::ReleaseOldTextures() {
     if (presents_ % kSweepEvery != 0 || textures_.size() <= kTexturesKept) return;
     for (auto it = textures_.begin(); it != textures_.end();) {
         if (it->second.frame + kIdleFrames < presents_) {
-            CurrentFrame().garbage.push_back(it->second.res);
+            RetireTexture(it->second);
             it = textures_.erase(it);
         } else {
             ++it;
@@ -3929,6 +4035,7 @@ void D3D12Backend::ResetFrame() {
     }
     f.alloc->Reset();
     f.garbage.clear();
+    FreeFrameRanges(f);
     f.used = 0;
     f.srv = 0;
     cl_->Reset(f.alloc.Get(), nullptr);
