@@ -94,7 +94,8 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
         }
     }
     // a function that registers an SEH frame (mov fs:[0], ...) may be where a C++ catch resumes: the CRT's jump to
-    // the continuation throws X86Resume, caught by the innermost such frame whose stack holds the resume esp
+    // the continuation throws X86Resume, caught by the innermost such frame whose stack holds the resume esp; a
+    // function that calls _setjmp3 is where a longjmp resumes, the same way
     bool seh = false;
     for (uint32_t va : body) {
         ZydisDecodedInstruction in;
@@ -103,6 +104,7 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
             ops[0].mem.segment == ZYDIS_REGISTER_FS && ops[0].mem.base == ZYDIS_REGISTER_NONE &&
             ops[0].mem.index == ZYDIS_REGISTER_NONE && ops[0].mem.disp.value == 0)
             seh = true;
+        if (an_.setjmp_calls.count(va)) seh = true;  // a longjmp resumes after this call (SetjmpContinuations)
     }
     std::string out;
     out += F("X86_FUNC(__imp__%s) {\n", FuncName(entry).c_str());

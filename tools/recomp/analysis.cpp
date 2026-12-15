@@ -544,6 +544,7 @@ void Analysis::Run() {
         }
     }
     EhContinuations();
+    SetjmpContinuations();
     // every direct call from decoded code names a function
     for (bool changed = true; changed;) {
         changed = false;
@@ -579,6 +580,25 @@ void Analysis::MakeFunction(uint32_t va) {
     std::vector<uint32_t> calls;
     if (cov == 0) Walk(va, true, &calls);
     functions.insert(va);
+}
+
+// setjmp/longjmp: a longjmp resumes after the call of _setjmp3 that filled its jmp_buf, in the middle of the caller.
+// Each such return address becomes an entry and a continuation, as a C++ catch continuation is; the host's longjmp
+// throws X86Resume there, and the function that made the call catches it (CodeGen gives it a resume frame).
+void Analysis::SetjmpContinuations() {
+    auto it = cfg.symbols.find("_setjmp3");
+    if (it == cfg.symbols.end() || !it->second) return;
+    const uint32_t setjmp = it->second;
+    std::vector<std::pair<uint32_t, uint32_t>> calls;
+    for (auto& [va, insn] : insns_)
+        if (insn.flow == Flow::Call && insn.target == setjmp) calls.push_back({va, va + insn.len});
+    for (auto [va, ret] : calls) {
+        MakeFunction(ret);
+        if (!functions.count(ret)) continue;
+        continuations.insert(ret);
+        setjmp_calls.insert(va);
+    }
+    std::fprintf(stderr, "setjmp: %zu call sites resume through continuations\n", setjmp_calls.size());
 }
 
 // MSVC C++ EH: a frame's handler thunk is "mov eax, FuncInfo; jmp __CxxFrameHandler". Its catch blocks and unwind
