@@ -3563,7 +3563,12 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             LOGI("visibility Vulkan immediate calls=%llu present=%llu pretransformed=%u regs=%04X prim=%u count=%u",
                  (unsigned long long)immediate, (unsigned long long)presents_, unsigned(a.pretransformed), a.regs, prim, count);
     }
-    if (cap_) std::fprintf(cap_, "%04u draw rt %08X ds %08X prim %u count %u vs %08X\n", capI_++, s.rt.data, boundDs_ ? s.zs.data : 0, prim, count, s.vs_handle);
+    // the depth and alpha-test state ride along, so a capture can tell an overlay's depth offset (z-fighting) from alpha-test edges
+    if (cap_) std::fprintf(cap_, "%04u draw rt %08X ds %08X prim %u count %u vs %08X | z en %u func %X write %u offset %u %g slope %g | alphatest %u func %X ref %u | tex0 %08X\n",
+                           capI_++, s.rt.data, boundDs_ ? s.zs.data : 0, prim, count, s.vs_handle,
+                           s.rs[kRsZEnable], SimpleState(s, kMZFunc), SimpleState(s, kMZWriteEnable), SimpleState(s, kMSolidOffsetEnable),
+                           double(BitsF(SimpleState(s, kMDepthOffset))), double(BitsF(SimpleState(s, kMSlopeScale))),
+                           SimpleState(s, kMAlphaTestEnable), SimpleState(s, kMAlphaFunc), SimpleState(s, kMAlphaRef), s.textures[0]);
 }
 // ---- Clear ----
 struct ScaledRectI { int32_t x0, y0, x1, y1; };
