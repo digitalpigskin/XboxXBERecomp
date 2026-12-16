@@ -215,8 +215,12 @@ Shape Shaped() {
     changed |= pick_key.exchange(pick) != pick;
     if (changed) {
         Mode m = Output();
-        bool w = m.width * 2 >= m.height * 3;  // 3:2 or wider
         uint32_t chosen = pick >> 1;
+        // an explicit aspect_ratio decides what the console is told, so 4:3 is the console's own framing (shown
+        // pillarboxed on a wide output) and 16:9 is widescreen on a narrow one (letterboxed); auto: the output's
+        // shape, 3:2 or wider being widescreen. Before this a chosen 4:3 on a wide output still told the title
+        // widescreen, and Vulkan then showed that 16:9 picture squeezed to 4:3.
+        bool w = chosen ? kAspects[chosen].aspect >= 1.5f : m.width * 2 >= m.height * 3;
         float aspect = chosen ? kAspects[chosen].aspect
                               : (m.height ? float(m.width) / float(m.height) : 16.0f / 9.0f);
         // a 16:9 output divides out to exactly 1: every number downstream stays what it was
