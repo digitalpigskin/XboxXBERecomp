@@ -28,6 +28,9 @@ struct Settings {
     // Multisampling of the frame-sized colour and depth targets: 0 or 1 draws them as the console did; 2, 4 or 8
     // smooths edges and lines thinner than a pixel (#145)
     uint32_t msaa = 0;
+    // Temporal upscaling (Vulkan): the frame-sized targets are drawn a fraction of a pixel apart each frame and
+    // gathered over frames along the motion of the scene, to the output resolution. Read at start; needs msaa 0 or 1.
+    bool temporal_upscaling = false;
     // texture packs (gpu/texture_pack.h): draw textures/<hash>.png in place of the title's own, and write the
     // title's textures to textures/dump for making one. Both off by default; either may change while running.
     bool texture_pack = false;

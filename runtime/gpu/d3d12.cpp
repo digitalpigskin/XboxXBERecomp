@@ -1186,6 +1186,7 @@ void D3D12Backend::LoadSettings() {
         ext_->Settings();
         ext_->Reset(*this);
     }
+    if (app::Get().temporal_upscaling) LOG_FIRST(1, "d3d12: temporal_upscaling is Vulkan only for now; off");
     if (uint32_t want = app::Get().msaa; want > 1 && msaa_ == 1) {
         if (ext_) LOGI("d3d12: msaa off: an extension draws these targets");  // it may read res directly
         else {
