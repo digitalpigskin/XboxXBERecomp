@@ -42,6 +42,11 @@ struct Target {
     D3D12_RESOURCE_STATES ms_state = D3D12_RESOURCE_STATE_COMMON;
     uint32_t ms_view = 0;
     bool ms_newer = false;  // ms holds draws res lacks
+    // XBE_VK_MOTION on D3D12: each pixel's motion since the last frame (R16G16_FLOAT), the draws' second render target
+    Microsoft::WRL::ComPtr<ID3D12Resource> mv;
+    D3D12_RESOURCE_STATES mv_state = D3D12_RESOURCE_STATE_COMMON;
+    uint32_t mv_view = 0;
+    float jit[2] = {0, 0};  // temporal upscaling: the jitter its draws had, in render pixels
 };
 
 // what the renderer lends an extension, on the render thread
