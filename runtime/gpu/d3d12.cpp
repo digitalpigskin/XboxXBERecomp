@@ -791,6 +791,7 @@ private:
     void ResizeSwap();
     // ResizeSwap's HDR output steps, in call order (Init runs QueryDisplay and ReportOutput with HDR off)
     bool DisplayChanged(HWND hwnd) const;
+    static uint32_t SwapHeight(HWND hwnd, const RECT& client);
     void RemakeSwap(HWND hwnd, uint32_t w, uint32_t h, app::HdrMode want);
     void ReleaseComposite();
     bool QueryDisplay(HWND hwnd);
@@ -1125,8 +1126,9 @@ bool D3D12Backend::CreateSwapChain(HWND hwnd) {
     RECT rc;
     GetClientRect(hwnd, &rc);
     bb_w_ = std::max<LONG>(rc.right - rc.left, 1);
-    bb_h_ = std::max<LONG>(rc.bottom - rc.top, 1);
+    bb_h_ = SwapHeight(hwnd, rc);
     DXGI_SWAP_CHAIN_DESC1 sd{};
+    sd.Scaling = DXGI_SCALING_NONE;  // a back buffer a row short of the window (SwapHeight) is shown 1:1, not stretched
     sd.Width = bb_w_;
     sd.Height = bb_h_;
     sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -3718,7 +3720,7 @@ void D3D12Backend::ResizeSwap() {
     RECT rc;
     GetClientRect(hwnd, &rc);
     uint32_t w = std::max<LONG>(rc.right - rc.left, 1);
-    uint32_t h = std::max<LONG>(rc.bottom - rc.top, 1);
+    uint32_t h = SwapHeight(hwnd, rc);
     // remade for a new HDR setting too, and while HDR is wanted for the window's display; with HDR off only a new size
     // gets past here, as before
     app::HdrMode want = app::HdrWanted();
@@ -3733,6 +3735,26 @@ void D3D12Backend::ResizeSwap() {
     CreateBackBufferViews();
     bb_w_ = w;
     bb_h_ = h;
+}
+
+// The back buffer's height for a window whose client area is `client`: the client's, except a row short when the
+// client covers its whole monitor (borderless, or a window as large as the display). A swap chain the size of the
+// monitor is promoted by Windows to independent flip, and on some drivers that switch stalls presents: about 8
+// frames in, Present blocks for some 2 s, then frame 9 waits on a back buffer that doesn't come back until
+// WaitFence's watchdog resizes the window, about 5 s in all (#104, #119; 6 of 20 windowed 1920x1080 starts and 4 of
+// 21 borderless on one machine, none on Vulkan). A row short, the desktop compositor keeps drawing the window and
+// that switch never happens (0 in 60 such starts, and 90 s runs). The window itself still covers the monitor, so the
+// taskbar stays hidden (a window a pixel short shows it); the missing bottom row is black (DXGI_SCALING_NONE).
+// The cost: a composed window gets neither independent flip's tearing (V-sync off can't tear at full screen) nor
+// variable refresh in borderless, which matters on a high-refresh or VRR display; the title's own frame lock (30
+// or 60) keeps it from running past 60 either way, and switching to a full buffer later would only move the stall.
+uint32_t D3D12Backend::SwapHeight(HWND hwnd, const RECT& client) {
+    const LONG w = client.right - client.left, h = client.bottom - client.top;
+    MONITORINFO mi{sizeof mi};
+    if (h > 1 && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi) &&
+        w >= mi.rcMonitor.right - mi.rcMonitor.left && h >= mi.rcMonitor.bottom - mi.rcMonitor.top)
+        return uint32_t(h - 1);
+    return uint32_t(std::max<LONG>(h, 1));
 }
 
 // the window went to another monitor, or DXGI's displays changed since display_ was read (HDR switched in Windows, a
