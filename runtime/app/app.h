@@ -78,6 +78,9 @@ struct Mode {
 };
 Mode Desktop();
 Mode Output();
+// Output() in pixels: on a scaled display (e.g. 125 %) the window is sized in the desktop's
+// logical units but drawn at full resolution, so its pixel size is Output() x the density
+Mode OutputPixels();
 float RenderScale(uint32_t guest_height);
 // the output is 3:2 or wider: the console reports a widescreen TV and the frame is shown 16:9, else 4:3 as on a 4:3 TV
 bool Widescreen();

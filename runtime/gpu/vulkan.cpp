@@ -111,7 +111,7 @@ void DestroyVkMessenger() {
 VkExtent2D DrawableExtent() {
     app::platform::Size s = app::platform::ClientSize();
     if (s.width && s.height) return {s.width, s.height};
-    auto out = app::Output();
+    auto out = app::OutputPixels();
     return {out.width, out.height};
 }
 

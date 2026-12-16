@@ -295,8 +295,9 @@ void ApplyNow() {
     // size change lands through the compositor's configure, so the drawable here can
     // still be the old size: the SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED log below and the
     // backend's "swapchain %ux%u (window drawable ...)" line are the settled answer.
-    LOGI("display: %s, settings %ux%u, output %ux%u, fullscreen mode set %d, window drawable now %ux%u",
-         mode_name, s.width, s.height, out.width, out.height, int(mode_set),
+    Mode px = OutputPixels();
+    LOGI("display: %s, settings %ux%u, output %ux%u (%ux%u pixels), fullscreen mode set %d, window drawable now %ux%u",
+         mode_name, s.width, s.height, out.width, out.height, px.width, px.height, int(mode_set),
          g_client_w.load(std::memory_order_relaxed), g_client_h.load(std::memory_order_relaxed));
 }
 
@@ -655,6 +656,8 @@ int main(int argc, char** argv) {
     if (!headless) {
         // Direct3D 12 makes its swap chain on the window's HWND; only Vulkan needs SDL's Vulkan window
         SDL_WindowFlags flags = app::ActiveRenderer() == app::Renderer::Vulkan ? SDL_WINDOW_VULKAN : SDL_WindowFlags(0);
+        // full-resolution pixels on a scaled display, as the launcher's window already asks for
+        flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
         if (app::Get().display_mode == app::DisplayMode::Windowed) flags |= SDL_WINDOW_RESIZABLE;
         else if (app::Get().display_mode == app::DisplayMode::Borderless) flags |= SDL_WINDOW_BORDERLESS;
         if (splash || handover) flags |= SDL_WINDOW_HIDDEN;

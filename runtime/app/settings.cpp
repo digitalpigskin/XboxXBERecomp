@@ -271,8 +271,17 @@ float HostAspect() {
     return target > 16.0f / 9.0f + 1e-4f ? target : 0.0f;
 }
 
+Mode OutputPixels() {
+    Mode m = Output();
+    float density = 1.0f;
+    if (SDL_Window* window = platform::SdlWindow()) density = SDL_GetWindowPixelDensity(window);
+    else if (const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetPrimaryDisplay())) density = mode->pixel_density;
+    if (!(density > 1.0f && density <= 4.0f)) return m;
+    return {uint32_t(m.width * density + 0.5f) & ~1u, uint32_t(m.height * density + 0.5f) & ~1u};
+}
+
 float RenderScale(uint32_t guest_height) {
-    float h = Output().height * (Get().render_percent / 100.0f);
+    float h = OutputPixels().height * (Get().render_percent / 100.0f);
     return guest_height ? std::max(h / guest_height, 0.1f) : 1.0f;
 }
 
