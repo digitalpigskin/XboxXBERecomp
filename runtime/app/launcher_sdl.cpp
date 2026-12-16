@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/input.h"
 #include "app/app.h"
 #include "core/log.h"
 
@@ -199,6 +200,7 @@ bool RunLauncher() {
         LOGW("launcher: SDL failed to start (%s), going straight to the game", SDL_GetError());
         return true;
     }
+    input::StartTestPads();  // testing only (XBE_TEST_PADS)
     // the size of the game window's default, 16:9 at two thirds of the desktop's height
     int w = 1280, h = 720;
     if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay()); mode && mode->h > 0) {
@@ -257,6 +259,7 @@ bool RunLauncher() {
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ScriptedKeys(frame);
+        input::TickTestPads();
         ImGui::NewFrame();
         kGame.launcher(launcher);
         ImGui::Render();
@@ -277,6 +280,7 @@ bool RunLauncher() {
     g_launcher_window = nullptr;
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
+    input::StopTestPads();
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);  // video stays up: main's SDL_Init comes next
     if (play) Save();
     return play;

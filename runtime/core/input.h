@@ -15,10 +15,17 @@ struct Pad {
 // event queue and passes controller plug events to OnDeviceEvent; Poll then only refreshes pad state.
 // Without it (a host with no SDL event loop) Poll pumps the queue itself.
 void Init(bool host_pumps_events = false);
-// window thread: SDL_EVENT_GAMEPAD_ADDED / SDL_EVENT_GAMEPAD_REMOVED and the event's gdevice.which
+// window thread: SDL_EVENT_GAMEPAD_ADDED / _REMOVED and SDL_EVENT_JOYSTICK_ADDED (to name an unmapped
+// joystick), with the event's gdevice.which
 void OnDeviceEvent(uint32_t type, uint32_t which);
 // the controller on that port, then GameInfo::pad
 Pad Poll(int port);
 void Rumble(int port, uint16_t left, uint16_t right);
+// Testing (XBE_TEST_PADS, XBE_TEST_PADS_SCRIPT, XBE_TEST_PADS_CMD): virtual pads for the launcher, which runs
+// before Init with its own gamepad subsystem. Start after that subsystem is up, tick once a frame, stop before
+// it shuts down; Init attaches them again for the game. Without XBE_TEST_PADS all three do nothing.
+void StartTestPads();
+void TickTestPads();
+void StopTestPads();
 
 }  // namespace input
