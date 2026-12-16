@@ -67,6 +67,20 @@ void Load();
 void Save();
 void LogSettings();  // every setting, as the settings file has them
 void LogSystem();    // the machine and the settings, at a run's start
+// What the machine has, for recommending settings (hardware.cpp): read on the window thread with SDL's video up
+// (the launcher's), before the renderer starts. Logged locally; nothing is sent anywhere.
+struct Hardware {
+    enum class Gpu { Unknown, Discrete, Integrated, Software };
+    Gpu gpu = Gpu::Unknown;
+    std::string gpu_name;
+    uint64_t gpu_mib = 0;  // the largest device-local heap; shared with the system on an integrated GPU
+    uint64_t ram_mib = 0;
+    uint32_t cpus = 0;     // logical processors
+    uint32_t display_w = 0, display_h = 0;  // the primary display in pixels
+    float refresh = 0;     // Hz, 0 unknown
+    bool steam_deck = false, big_picture = false;
+};
+Hardware DetectHardware();
 uint64_t ThreadCpuNs();  // CPU time the calling thread has used, in ns (diagnostics)
 // XBE_PROF_TITLE (Linux): samples the calling thread's instruction pointer every ~1 ms of its CPU time.
 // TitleProfileArm targets the calling thread (call it once a frame from the presenting thread);
