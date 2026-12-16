@@ -449,7 +449,9 @@ void Render(float* out, uint32_t frames) {
     for (uint32_t i = 0; i < frames * 2; i++) out[i] = std::clamp(out[i], -1.0f, 1.0f);
     // Mixer-side proof: peak of what was just mixed, plus a throttled census.
     for (uint32_t i = 0; i < frames * 2; i++) g_stat_peak = std::max(g_stat_peak, std::fabs(out[i]));
-    if (++g_stat_renders % 500 == 0) {
+    // XBE_TRACE_DSOUND=1: a census of the mixer every 500 renders (voices, queued data, peak level)
+    static const bool census = XBE_GETENV("XBE_TRACE_DSOUND") != nullptr;
+    if (++g_stat_renders % 500 == 0 && census) {
         uint32_t live = 0, playing = 0, queued_pk = 0;
         uint64_t queued_bytes = 0;
         for (auto& [obj, v] : g_voices) {

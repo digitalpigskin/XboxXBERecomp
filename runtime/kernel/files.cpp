@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstdlib>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -132,6 +133,12 @@ void FillNetworkInfo(uint32_t out, const fs::path& p) {
 
 void FillNetworkInfo(uint32_t out, const Disc::Entry& e) {
     FillNetworkInfo(out, MountedDisc()->Time(), e.dir ? 0 : e.size, e.dir);
+}
+
+// XBE_TRACE_FILEIO=1 also logs each file the title opens (the first 400); a missing file is always logged
+bool TraceOpens() {
+    static const bool on = std::getenv("XBE_TRACE_FILEIO") != nullptr;
+    return on;
 }
 
 bool WildMatch(const std::string& pat, const std::string& s) {
@@ -317,7 +324,7 @@ uint32_t OpenOnDisc(const Disc::Entry* e, const std::string& name, uint32_t hand
     f->dir = e->dir;
     W32(handle_out, NewHandle(f));
     IoStatus(iosb, kSuccess, 1);
-    LOG_FIRST(400, "open %s", name.c_str());
+    if (TraceOpens()) LOG_FIRST(400, "open %s", name.c_str());
     return kSuccess;
 }
 
@@ -439,7 +446,7 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
     f->delete_on_close = options & 0x1000;  // FILE_DELETE_ON_CLOSE
     W32(handle_out, NewHandle(f));
     IoStatus(iosb, kSuccess, info);
-    LOG_FIRST(400, "open %s", name.c_str());
+    if (TraceOpens()) LOG_FIRST(400, "open %s", name.c_str());
     if (std::getenv("XBE_TRACE_FILEIO"))
         LOGE("FILEIO open %s handle=%08X", name.c_str(), R32(handle_out));
     return kSuccess;
