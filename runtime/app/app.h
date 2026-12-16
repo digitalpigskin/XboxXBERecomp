@@ -155,6 +155,10 @@ struct Launcher {
     bool Picked(std::string& path);  // true once with the choice (also "" when the dialog was cancelled)
     void Play();  // leave the launcher and boot the game, from Settings::game when set
     void Quit();  // leave without starting the game
+    // Set at setup to handle the window's close button: the host then sets close_requested instead of quitting, and
+    // the launcher asks (and clears it). A quit from the system (a shutdown, SIGTERM or SIGINT) still quits at once.
+    bool confirm_close = false;
+    bool close_requested = false;
     // the host's side
     int state = 0;  // 0 running, 1 play, 2 quit
 };
