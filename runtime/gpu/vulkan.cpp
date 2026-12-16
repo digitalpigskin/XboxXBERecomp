@@ -576,7 +576,9 @@ private:
                      bool gamma, bool alpha, uint32_t taps, float mul, bool over, const std::array<float, 4>* viewportRect,
                      bool swap = false);
     ImageRes ShrinkImage(ImageRes& src, uint32_t w, uint32_t h, uint32_t taps, float mul, ImageRes* reuse = nullptr);
-    bool ReadBackImage(ImageRes& src, uint32_t w, uint32_t h, std::vector<uint8_t>& out);
+    bool ReadBackImage(ImageRes& src, uint32_t w, uint32_t h, std::vector<uint8_t>& out, uint32_t bpp = 4);
+    bool SaveShown(ImageRes& img, const std::filesystem::path& file);
+    std::filesystem::path shownCapture_;  // where this present's capture saves the upscaled frame as shown
     ImageRes PrepareCopySource(Target& t, ImageRes* reuseDown);
     bool DepthCopyDraw(const State& s);
     void UploadGammaRamp();
@@ -3715,9 +3717,9 @@ void HostReadBarrier(VkCommandBuffer cmd, VkBuffer buf) {
     b.buffer = buf; b.offset = 0; b.size = VK_WHOLE_SIZE;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &b, 0, nullptr);
 }
-bool VulkanBackend::ReadBackImage(ImageRes& src, uint32_t w, uint32_t h, std::vector<uint8_t>& out) {
+bool VulkanBackend::ReadBackImage(ImageRes& src, uint32_t w, uint32_t h, std::vector<uint8_t>& out, uint32_t bpp) {
     VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE;
-    VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; ci.size = uint64_t(w) * h * 4; ci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; ci.size = uint64_t(w) * h * bpp; ci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     // D6: every step is checked; a failure returns false with nothing mapped, instead
     // of memcpy'ing from a null map of memory bound through a guessed type 0.
     if (vkCreateBuffer(device_, &ci, nullptr, &buf) != VK_SUCCESS) return false;
@@ -3740,8 +3742,29 @@ bool VulkanBackend::ReadBackImage(ImageRes& src, uint32_t w, uint32_t h, std::ve
         range.memory = mem; range.offset = 0; range.size = VK_WHOLE_SIZE;
         if (vkInvalidateMappedMemoryRanges(device_, 1, &range) != VK_SUCCESS) { vkUnmapMemory(device_, mem); vkDestroyBuffer(device_, buf, nullptr); vkFreeMemory(device_, mem, nullptr); return false; }
     }
-    out.resize(size_t(w) * h * 4); std::memcpy(out.data(), p, out.size());
+    out.resize(size_t(w) * h * bpp); std::memcpy(out.data(), p, out.size());
     vkUnmapMemory(device_, mem); vkDestroyBuffer(device_, buf, nullptr); vkFreeMemory(device_, mem, nullptr); return true;
+}
+// the upscaled frame (kHistoryFormat, RGBA half floats) as a 32-bit BMP, as it is shown before the gamma ramp
+bool VulkanBackend::SaveShown(ImageRes& img, const std::filesystem::path& file) {
+    std::vector<uint8_t> raw;
+    if (!ReadBackImage(img, img.w, img.h, raw, 8)) return false;
+    auto half = [](uint16_t v) {
+        const uint32_t e = (v >> 10) & 31, m = v & 1023;
+        const float f = e == 0 ? std::ldexp(float(m), -24) : e == 31 ? 1.0f : std::ldexp(float(m | 1024), int(e) - 25);
+        return (v & 0x8000) ? 0.0f : f;
+    };
+    std::vector<uint8_t> px(size_t(img.w) * img.h * 4);
+    for (size_t i = 0; i < px.size() / 4; i++) {
+        uint16_t c[4]; std::memcpy(c, &raw[i * 8], 8);
+        for (int k = 0; k < 3; k++) px[i * 4 + 2 - k] = uint8_t(std::lround(std::min(half(c[k]), 1.0f) * 255.0f));  // RGBA to BGRA
+        px[i * 4 + 3] = 0xFF;
+    }
+    FILE* f = std::fopen(file.string().c_str(), "wb"); if (!f) return false;
+    uint8_t hd[54] = {'B', 'M'}; auto put = [&](int o, uint32_t v) { std::memcpy(hd + o, &v, 4); };
+    put(2, 54 + uint32_t(px.size())); put(10, 54); put(14, 40); put(18, img.w); put(22, uint32_t(-int32_t(img.h))); hd[26] = 1; hd[28] = 32; put(34, uint32_t(px.size()));
+    const bool written = std::fwrite(hd, 1, 54, f) == 54 && std::fwrite(px.data(), 1, px.size(), f) == px.size();
+    return std::fclose(f) == 0 && written;
 }
 ImageRes VulkanBackend::PrepareCopySource(Target& t, ImageRes* reuseDown) {
     Resolved(t);
@@ -3926,7 +3949,7 @@ ImageRes* VulkanBackend::Upscale(Target& t) {
     taaI_ ^= 1; taaValid_ = true;
     if (!taaOut_.Valid() || taaOut_.w != w || taaOut_.h != h) {
         if (taaOut_.Valid()) DeferDestroyImage(taaOut_);
-        taaOut_ = CreateImage(w, h, kHistoryFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+        taaOut_ = CreateImage(w, h, kHistoryFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
         if (!taaOut_.Valid()) return &next;
     }
     FlushPass(); EnsureSetRoom();
@@ -4100,10 +4123,13 @@ void VulkanBackend::PeriodicCapture(Target* front) {
             }
         }
     }
+    char sname[64]; std::snprintf(sname, sizeof(sname), "front_%05llu_shown.bmp", (unsigned long long)presents_);
+    shownCapture_ = dir / sname;  // the upscaled frame, once Upscale has drawn it
     LOGI("vulkan: periodic front capture %s (present %llu, guest %ux%u host %ux%u drawn=%d)", (dir / name).string().c_str(), (unsigned long long)presents_, front->gw, front->gh, front->w, front->h, int(front->drawn));
 }
 void VulkanBackend::Present(const Surface& front) {
     VkPerfScope perfPresent{g_vkPerf.present};
+    shownCapture_.clear();  // set below by this present's captures only
     if (visAsync_) DeliverVisReports();
     // Diagnostic: XBE_VK_TRACE_PACING=1 logs, about once a second, the host time between presents:
     // how many, their mean and longest, and how many took over 20 ms (a missed 60 Hz frame), and
@@ -4190,6 +4216,7 @@ void VulkanBackend::Present(const Surface& front) {
     if (cap_) {
         CapStep(Surface{});
         if (Target* f = FindTarget(front, false)) CapSaveColor(*f, "final");
+        shownCapture_ = capDir_ / "final_shown.bmp";  // the upscaled frame, once Upscale has drawn it
         std::fclose(cap_); cap_ = nullptr;
         LOGI("vulkan: frame captured to %s", capDir_.string().c_str());
     } else if (g_capture.exchange(false) && !diag::CaptureDir().empty()) {
@@ -4274,6 +4301,10 @@ void VulkanBackend::Present(const Surface& front) {
         waitSem = Cur().imageAvailable;
     }
     ImageRes* shown = t && taau_ && t->mv.Valid() && !MotionView() ? Upscale(*t) : nullptr;
+    if (!shownCapture_.empty()) {  // a capture this present: with temporal upscaling, the frame as shown as well
+        if (shown && SaveShown(*shown, shownCapture_)) LOGI("vulkan: upscaled frame captured to %s", shownCapture_.string().c_str());
+        shownCapture_.clear();
+    }
     if (t) PrepareBlitSource(shown ? *shown : MotionView() && t->mv.Valid() ? t->mv : Resolved(*t), gamma_);
     EnsureRecording();
     VkFramebuffer fb = haveSwap ? swapFbs_[imageIndex] : offscreenFb_;
