@@ -35,7 +35,9 @@ struct Settings {
     // title's textures to textures/dump for making one. Both off by default; either may change while running.
     bool texture_pack = false;
     bool texture_dump = false;
-    // the shape the frame is drawn and shown at: auto is the real output aspect, else 4:3, 16:9, 16:10, 21:9 or 32:9
+    // the shape the frame is drawn and shown at: auto is the real output aspect, else 4:3, 16:9, 16:10, 21:9 or 32:9.
+    // A chosen shape also sets what the title is told: 4:3 is the console's framing, the others widescreen.
+    // Set before the title starts (settings file, launcher); nothing changes it while the title runs.
     std::string aspect_ratio = "auto";
     bool ultrawide = true;  // false: the frame stays 16:9 and every number below is exactly what it was
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks

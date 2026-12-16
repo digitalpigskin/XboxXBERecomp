@@ -1,5 +1,6 @@
 // XAPI functions that talk to hardware: controller ports and the hard disk cache partition
 #include <chrono>
+#include <cstdlib>
 
 #include "core/input.h"
 #include "xdk/hle.h"
@@ -120,7 +121,9 @@ HLE_STDCALL(XInputGetState, 2) {
         p.rx != h.last.rx || p.ry != h.last.ry)
         h.packet++;
     h.last = p;
-    if (buttons_changed)
+    // XBE_TRACE_PAD=1: every change of what a controller reports
+    static const bool trace_pad = std::getenv("XBE_TRACE_PAD") != nullptr;
+    if (buttons_changed && trace_pad)
         LOGI("xapi: XInputGetState port=%u packet=%u wButtons=0x%04X analog=%02X %02X %02X %02X %02X %02X %02X %02X", port,
              h.packet, p.buttons, p.analog[0], p.analog[1], p.analog[2], p.analog[3], p.analog[4], p.analog[5], p.analog[6],
              p.analog[7]);

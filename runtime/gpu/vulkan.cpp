@@ -660,6 +660,11 @@ private:
     Target* drawDs_ = nullptr;
     uint32_t guestW_ = 640, guestH_ = 480, bbW_ = 0, bbH_ = 0;
     float scale_ = 1.0f, widen_ = 1.0f, hostAspect_ = 0.0f;
+    // Frame-sized targets are this much wider than scale_ makes them: the title projects a 16:9 picture into its
+    // 4:3 buffer (anamorphic), so at a 16:9 present the buffer is rendered at the present's full width instead of
+    // being stretched there. 1 for a 4:3 present, a widened (Hor+) frame, or XBE_FULL_WIDTH=0.
+    float anamorphic_ = 1.0f;
+    float AnamorphicX() const;
     ImageRes lut_;
     uint8_t ramp_[768] = {};
     bool rampDirty_ = false, gamma_ = false;
@@ -1329,7 +1334,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     lut_ = CreateImage(256, 1, kBgra, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     for (int i = 0; i < 256; i++) ramp_[i] = ramp_[256 + i] = ramp_[512 + i] = uint8_t(i);
     rampDirty_ = true;
-    scale_ = app::RenderScale(guestH_); widen_ = app::AspectWiden(); hostAspect_ = app::HostAspect();
+    scale_ = app::RenderScale(guestH_); widen_ = app::AspectWiden(); hostAspect_ = app::HostAspect(); anamorphic_ = AnamorphicX();
     {
         VkPhysicalDeviceProperties props; vkGetPhysicalDeviceProperties(physical_, &props);
         char key[192];
@@ -1359,7 +1364,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
         g_handles.minImageCount = std::max<uint32_t>(uint32_t(swapImages_.size()), 2);
         g_handles.imageCount = uint32_t(swapImages_.size()); g_handles.msaaSamples = VK_SAMPLE_COUNT_1_BIT; g_handles.surface = surface_;
     }
-    LOGI("vulkan: %ux%u guest, %ux%u window, render scale %.3f, HLSL->SPIR-V by %s", width, height, bbW_, bbH_, scale_, SpirvBackendName());
+    LOGI("vulkan: %ux%u guest, %ux%u window, render scale %.3f, frame width x%.3f, HLSL->SPIR-V by %s", width, height, bbW_, bbH_, scale_, anamorphic_, SpirvBackendName());
     return true;
 }
 bool VulkanBackend::CreateDeviceAndSwap() {
@@ -1521,6 +1526,14 @@ void VulkanBackend::ResizeSwapIfNeeded(bool force) {
 // XDK layer centres both the 3-D fold and the 2-D screen matrix by the same dx
 // (sdk/runtime/xdk/d3d8.cpp FrameCentreShift), and BlitFrame presents the
 // widened target whole. Off (aspect 0) every number here is the console's.
+float VulkanBackend::AnamorphicX() const {
+    static const bool off = [] { const char* v = XBE_GETENV("XBE_FULL_WIDTH"); return v && v[0] == '0'; }();
+    if (off || app::HostAspect() > 0.0f || !guestW_ || !guestH_) return 1.0f;
+    // what the title projects (16:9 or 4:3) over the buffer's shape, never narrower than the buffer: the same
+    // rule as Direct3D 12, so a forced aspect_ratio stretches the picture but does not widen the targets past it
+    float picture = app::Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
+    return std::max(1.0f, picture * float(guestH_) / float(guestW_));
+}
 uint32_t VulkanBackend::WidenedGuestWidth() const {
     float aspect = app::HostAspect();
     if (aspect <= 0.0f) return guestW_;
@@ -1563,7 +1576,8 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     Target t; t.depth = depth; t.gw = slot.gw; t.gh = slot.gh;
     uint32_t gw = IsFrameTarget(t) ? WidenedGuestWidth() : t.gw;
     t.dx = (gw - t.gw) / 2.0f;
-    t.w = std::max(1u, uint32_t(std::lround(gw * scale_))); t.h = std::max(1u, uint32_t(std::lround(t.gh * scale_)));
+    const float ax = IsFrameTarget(t) && t.dx == 0 ? anamorphic_ : 1.0f;
+    t.w = std::max(1u, uint32_t(std::lround(gw * scale_ * ax))); t.h = std::max(1u, uint32_t(std::lround(t.gh * scale_)));
     if (depth) t.res = CreateImage(t.w, t.h, depthFormat_, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
     else t.res = CreateImage(t.w, t.h, kBgra, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     if (!t.res.Valid()) return nullptr;
@@ -1995,7 +2009,7 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
     if (!t.depth && LatchCpuWrite(t)) { Surface su; su.header = s.textures[size_t(stage)]; UploadTarget(t, su); }
     info.kind = kTex2D;
     Target* rt = FindTarget(s.rt, false);
-    float k = float(t.w) / (t.gw * stages.k[stage]);
+    float k = float(t.h) / (t.gh * stages.k[stage]);  // the vertical ratio: a full-width frame target is wider still
     if (!t.depth && box && k > 1.01f && rt && rt != &t && (t.gw > rt->gw || t.gh > rt->gh)) { stages.wide[stage] = k; info.flags |= kTexWide; }
     if (feedback) { ImageRes fb = Feedback(t); return fb.Valid() ? fb.SampleView() : VK_NULL_HANDLE; }
     Resolved(t);
@@ -2372,10 +2386,10 @@ void VulkanBackend::SetViewportScissor(const State& s, GuestExtent size, uint32_
     float W = float(targetW), H = float(targetH);
     VkViewport vp{0, H, W, -H, 0, 1};  // negative height: shaders emit D3D clip space
     if (!boundVpValid_ || std::memcmp(&boundViewport_, &vp, sizeof(vp)) != 0) { vkCmdSetViewport(Cmd(), 0, 1, &vp); boundViewport_ = vp; boundVpValid_ = true; }
-    float sc = W / size.w;
-    int32_t x0 = int32_t((s.viewport.x + size.dx) * sc), y0 = int32_t(s.viewport.y * sc);
-    int32_t x1 = int32_t((s.viewport.x + s.viewport.w + size.dx) * sc), y1 = int32_t((s.viewport.y + s.viewport.h) * sc);
-    if (s.scissor_count) { x0 = std::max(x0, int32_t((s.scissors[0] + size.dx) * sc)); y0 = std::max(y0, int32_t(s.scissors[1] * sc)); x1 = std::min(x1, int32_t((s.scissors[2] + size.dx) * sc)); y1 = std::min(y1, int32_t(s.scissors[3] * sc)); }
+    float sc = W / size.w, sy = H / size.h;  // separate: a full-width frame target is wider than it is tall
+    int32_t x0 = int32_t((s.viewport.x + size.dx) * sc), y0 = int32_t(s.viewport.y * sy);
+    int32_t x1 = int32_t((s.viewport.x + s.viewport.w + size.dx) * sc), y1 = int32_t((s.viewport.y + s.viewport.h) * sy);
+    if (s.scissor_count) { x0 = std::max(x0, int32_t((s.scissors[0] + size.dx) * sc)); y0 = std::max(y0, int32_t(s.scissors[1] * sy)); x1 = std::min(x1, int32_t((s.scissors[2] + size.dx) * sc)); y1 = std::min(y1, int32_t(s.scissors[3] * sy)); }
     if (size.dx != 0) { if (x0 <= int32_t(size.dx * sc)) x0 = 0; if (x1 >= int32_t((float(size.w) - size.dx) * sc)) x1 = int32_t(W); }
     int32_t cx0 = std::clamp<int32_t>(x0, 0, int32_t(W)), cy0 = std::clamp<int32_t>(y0, 0, int32_t(H));
     int32_t cx1 = std::clamp<int32_t>(x1, 0, int32_t(W)), cy1 = std::clamp<int32_t>(y1, 0, int32_t(H));
@@ -2446,7 +2460,7 @@ void BuildPsoKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, T
         if (k.sten) { k.sfunc = SimpleState(s, kMStencilFunc); k.smask = SimpleState(s, kMStencilMask) & 0xFF; k.swmask = SimpleState(s, kMStencilWriteMask) & 0xFF; k.sfail = s.rs[kRsStencilFail]; k.szfail = SimpleState(s, kMStencilZFail); k.spass = SimpleState(s, kMStencilPass); }
         if (a.topology == Topology::Triangles && SimpleState(s, kMSolidOffsetEnable)) {
             k.zbias = int32_t(std::lround(BitsF(SimpleState(s, kMDepthOffset)) * 16777215.0f / s.zscale));
-            k.zslope = BitsF(SimpleState(s, kMSlopeScale)) * (ds ? float(ds->w) / ds->gw : 1.0f);
+            k.zslope = BitsF(SimpleState(s, kMSlopeScale)) * (ds ? float(ds->h) / ds->gh : 1.0f);
         }
         // XBE_VK_ZBIAS_INDEXED=<index count>:<steps>[,...]: push a triangle draw with exactly that many
         // indices back by <steps> depth steps (the units of k.zbias) when it tests LESS or LEQUAL and
@@ -3496,11 +3510,11 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 // ---- Clear ----
 struct ScaledRectI { int32_t x0, y0, x1, y1; };
 ScaledRectI ScaledRectOf(const Target& t, int x0, int y0, int x1, int y1) {
-    float gw = float(t.gw) + t.dx * 2; float sc = float(t.w) / gw;
+    float gw = float(t.gw) + t.dx * 2; float sc = float(t.w) / gw, sy = float(t.h) / float(t.gh);
     int32_t rx0 = int32_t((x0 + t.dx) * sc), rx1 = int32_t((x1 + t.dx) * sc);
     if (t.dx != 0) { if (x0 <= 0) rx0 = 0; if (x1 >= int(t.gw)) rx1 = int32_t(t.w); }
-    return {std::clamp<int32_t>(rx0, 0, int32_t(t.w)), std::clamp<int32_t>(int32_t(y0 * sc), 0, int32_t(t.h)),
-            std::clamp<int32_t>(rx1, 0, int32_t(t.w)), std::clamp<int32_t>(int32_t(y1 * sc), 0, int32_t(t.h))};
+    return {std::clamp<int32_t>(rx0, 0, int32_t(t.w)), std::clamp<int32_t>(int32_t(y0 * sy), 0, int32_t(t.h)),
+            std::clamp<int32_t>(rx1, 0, int32_t(t.w)), std::clamp<int32_t>(int32_t(y1 * sy), 0, int32_t(t.h))};
 }
 void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) {
     VkPerfScope perfClear{g_vkPerf.clear}; g_vkPerf.clears++;
@@ -3730,6 +3744,7 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
     // Host pixels per guest pixel across the whole (possibly widened) target;
     // a guest x lands at (x + dx) * scale inside a widened frame target.
     float srcScale = float(srcT->w) / (float(srcT->gw) + srcT->dx * 2), dstScale = float(dstT->w) / (float(dstT->gw) + dstT->dx * 2);
+    float srcScaleY = float(srcT->h) / float(srcT->gh), dstScaleY = float(dstT->h) / float(dstT->gh);  // a full-width target's x and y differ
     // a multisampled destination takes the copy as a draw: a transfer into res would be lost at its next resolve
     if (srcT->w == dstT->w && srcT->h == dstT->h && !dstT->ms.Valid()) {
         Transition(srcT->res, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL); Transition(dstT->res, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -3740,11 +3755,11 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
             region.extent = {std::min(srcT->w, dstT->w), std::min(srcT->h, dstT->h), 1};
             if (listed) {
                 GuestRectI r = ReadGuestRect(srcRects, i);
-                region.srcOffset = {int32_t((r.left + srcT->dx) * srcScale), int32_t(uint32_t(r.top) * srcScale), 0};
-                region.dstOffset = {int32_t((r.left + dstT->dx) * dstScale), int32_t(uint32_t(r.top) * dstScale), 0};
-                if (dstPoints) { GuestPointI p = ReadGuestPoint(dstPoints, i); region.dstOffset = {int32_t((p.x + dstT->dx) * dstScale), int32_t(uint32_t(p.y) * dstScale), 0}; }
+                region.srcOffset = {int32_t((r.left + srcT->dx) * srcScale), int32_t(uint32_t(r.top) * srcScaleY), 0};
+                region.dstOffset = {int32_t((r.left + dstT->dx) * dstScale), int32_t(uint32_t(r.top) * dstScaleY), 0};
+                if (dstPoints) { GuestPointI p = ReadGuestPoint(dstPoints, i); region.dstOffset = {int32_t((p.x + dstT->dx) * dstScale), int32_t(uint32_t(p.y) * dstScaleY), 0}; }
                 region.extent.width = std::min(uint32_t(std::max<int32_t>(0, r.right - r.left)) * uint32_t(srcScale), srcT->w);
-                region.extent.height = std::min(uint32_t(std::max<int32_t>(0, r.bottom - r.top)) * uint32_t(srcScale), srcT->h);
+                region.extent.height = std::min(uint32_t(std::max<int32_t>(0, r.bottom - r.top)) * uint32_t(srcScaleY), srcT->h);
                 if (!region.extent.width || !region.extent.height) continue;
                 if (region.dstOffset.x < 0 || region.dstOffset.y < 0) continue;
                 region.extent.width = std::min(region.extent.width, dstT->w - uint32_t(region.dstOffset.x));
@@ -3760,7 +3775,7 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
             if (x1 <= x0 || y1 <= y0) continue;
             float srcWide = float(srcT->gw) + srcT->dx * 2;
             float uv[4] = {(x0 + srcT->dx) / srcWide, y0 / srcT->gh, (x1 - x0) / srcWide, (y1 - y0) / srcT->gh};
-            std::array<float, 4> vp{(dx + dstT->dx) * dstScale, dy * dstScale, (x1 - x0) * dstScale, (y1 - y0) * dstScale};
+            std::array<float, 4> vp{(dx + dstT->dx) * dstScale, dy * dstScaleY, (x1 - x0) * dstScale, (y1 - y0) * dstScaleY};
             PrepareBlitSource(srcT->res, false);
             VkFramebuffer fb; BeginTargetPass(dstT, nullptr, fb);
             BlitToImage(kBgra, dstT->w, dstT->h, srcT->res, uv, false, true, uint32_t(std::ceil(std::max(srcScale / dstScale, 1.0f) - 1e-3f)), 1.0f, false, &vp);
@@ -4299,11 +4314,11 @@ void VulkanBackend::CountFps() {
     if (el >= 0.5) { fps_ = fpsN_ / el; fpsN_ = 0; fpsT_ = now; }
 }
 void VulkanBackend::ApplySettings() {
-    float want = app::RenderScale(guestH_); float wide = app::AspectWiden(); float aspect = app::HostAspect();
-    if (std::fabs(want - scale_) > 1e-4f || std::fabs(wide - widen_) > 1e-4f || std::fabs(aspect - hostAspect_) > 1e-4f) {
+    float want = app::RenderScale(guestH_); float wide = app::AspectWiden(); float aspect = app::HostAspect(); float ana = AnamorphicX();
+    if (std::fabs(want - scale_) > 1e-4f || std::fabs(wide - widen_) > 1e-4f || std::fabs(aspect - hostAspect_) > 1e-4f || std::fabs(ana - anamorphic_) > 1e-4f) {
         Flush();
         for (auto& [key, tg] : targets_) { DeferDestroyImage(tg.res); DeferDestroyImage(tg.fb); DeferDestroyImage(tg.ms); DeferDestroyImage(tg.mv); }
-        targets_.clear(); scale_ = want; widen_ = wide; hostAspect_ = aspect; boundRt_ = boundDs_ = nullptr; taaValid_ = false;
+        targets_.clear(); scale_ = want; widen_ = wide; hostAspect_ = aspect; anamorphic_ = ana; boundRt_ = boundDs_ = nullptr; taaValid_ = false;
     }
 }
 bool VulkanBackend::CapSaveColorAs(Target& t, const std::filesystem::path& file, bool opaque) {

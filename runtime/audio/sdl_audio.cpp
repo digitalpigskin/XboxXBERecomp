@@ -7,6 +7,7 @@
 #include <SDL3/SDL_timer.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <atomic>
 #include <cmath>
 #include <chrono>
@@ -72,7 +73,9 @@ void SDLCALL OnGet(void* userdata, SDL_AudioStream* stream, int additional_amoun
             return;
         }
         uint64_t sub = g_submitted.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (sub % 500 == 0) {
+        // XBE_TRACE_AUDIO=1: what SDL took and the mixer rendered, every 500 chunks
+        static const bool trace = std::getenv("XBE_TRACE_AUDIO") != nullptr;
+        if (sub % 500 == 0 && trace) {
             float pk = g_peak.exchange(0.0f, std::memory_order_relaxed);
             // no SDL_GetAudioStreamQueued here: the stream lock is already
             // held in this callback, so asking would re-enter it
