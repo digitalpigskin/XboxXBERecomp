@@ -37,6 +37,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     add_compile_options("$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-ffile-prefix-map=${CMAKE_BINARY_DIR}=build>"
                         "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.>")
 endif()
+# On Windows the linker also records where the debug symbols (.pdb) were written; keep only the file's name.
+if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    add_link_options("$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-Wl,/pdbaltpath:%_PDB%>")
+endif()
 include(FetchContent)
 set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
