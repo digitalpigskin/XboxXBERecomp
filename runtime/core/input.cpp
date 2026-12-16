@@ -2,8 +2,11 @@
 #include "core/input.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <iterator>
 #include <mutex>
+#include <string>
 
 #include <SDL3/SDL.h>
 
@@ -20,14 +23,213 @@ bool g_sdl = false;
 bool g_host_pumps = false;
 SDL_Gamepad* g_pads[4] = {};
 
+const char* TypeName(SDL_GamepadType t) {
+    switch (t) {
+    case SDL_GAMEPAD_TYPE_XBOX360: return "xbox360";
+    case SDL_GAMEPAD_TYPE_XBOXONE: return "xboxone";
+    case SDL_GAMEPAD_TYPE_PS3: return "ps3";
+    case SDL_GAMEPAD_TYPE_PS4: return "ps4";
+    case SDL_GAMEPAD_TYPE_PS5: return "ps5";
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: return "switch-pro";
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return "joycon";
+    case SDL_GAMEPAD_TYPE_STANDARD: return "standard";
+    default: return "unknown";
+    }
+}
+
+// A controller takes the lowest free port when it is plugged in and keeps it until it is unplugged. Its player
+// index is set to the port, so pads whose lights SDL drives (PlayStation and Switch over HIDAPI) show the player;
+// an Xbox pad's ring follows Windows' own slot, which no backend lets SDL set.
 void AddPad(SDL_JoystickID id) {
     for (SDL_Gamepad* pad : g_pads)
         if (pad && SDL_GetGamepadID(pad) == id) return;
     SDL_Gamepad** slot = std::find(std::begin(g_pads), std::end(g_pads), nullptr);
-    if (slot == std::end(g_pads)) return;
+    if (slot == std::end(g_pads)) {
+        const char* name = SDL_GetGamepadNameForID(id);
+        LOGW("input: %s not used: all four ports are taken", name ? name : "a controller");
+        return;
+    }
+    const int port = int(slot - g_pads);
     *slot = SDL_OpenGamepad(id);
-    const char* name = *slot ? SDL_GetGamepadName(*slot) : SDL_GetError();
-    LOGI("input: controller %d %s: %s", int(slot - g_pads) + 1, *slot ? "plugged in" : "failed to open", name ? name : "");
+    if (!*slot) {
+        LOGW("input: controller %d failed to open: %s", port + 1, SDL_GetError());
+        return;
+    }
+    SDL_SetGamepadPlayerIndex(*slot, port);
+    const char* name = SDL_GetGamepadName(*slot);
+    char guid[33] = {};
+    SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, sizeof guid);
+    // a Steam Input virtual pad has a Steam handle: the player's Steam controller configuration applies
+    const bool steam = SDL_GetGamepadSteamHandle(*slot) != 0;
+    LOGI("input: controller %d plugged in: %s (%s, %04X:%04X%s, guid %s)", port + 1, name ? name : "(unnamed)",
+         TypeName(SDL_GetGamepadType(*slot)), SDL_GetGamepadVendor(*slot), SDL_GetGamepadProduct(*slot),
+         steam ? ", Steam Input" : "", guid);
+}
+
+// a joystick SDL has no controller mapping for cannot be read as a pad: say so, and how to add one
+void NoteJoystick(SDL_JoystickID id) {
+    if (SDL_IsGamepad(id)) return;
+    const char* name = SDL_GetJoystickNameForID(id);
+    char guid[33] = {};
+    SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, sizeof guid);
+    LOGW("input: %s (guid %s) has no controller mapping, so it is not used. Add a line for it to "
+         "gamecontrollerdb.txt next to settings.toml, or map it in Steam Input",
+         name ? name : "a joystick", guid);
+}
+
+// gamecontrollerdb.txt next to the settings file: mappings for controllers SDL does not know, in SDL's format.
+// SDL already reads SDL_GAMECONTROLLERCONFIG (which Steam sets with the player's own mappings) at start.
+void LoadUserMappings() {
+    std::string path = app::Utf8(app::ExeDir() / "gamecontrollerdb.txt");
+    SDL_IOStream* io = SDL_IOFromFile(path.c_str(), "rb");
+    if (!io) return;
+    int n = SDL_AddGamepadMappingsFromIO(io, true);
+    if (n < 0) LOGW("input: %s: %s", path.c_str(), SDL_GetError());
+    else LOGI("input: %d controller mappings from %s", n, path.c_str());
+}
+
+// XBE_TEST_PADS=N (testing): N virtual controllers (1 to 4) attached at start, for checking ports with no hardware.
+// XBE_TEST_PADS_SCRIPT, e.g. "8:2+start,9:2-start,12:1x,16:1+": at second 8 controller 2 presses Start, at 9 lets
+// go; at 12 controller 1 is unplugged, at 16 plugged in again. Run from Poll on whichever thread reads pads.
+struct TestPad {
+    SDL_JoystickID id = 0;
+    SDL_Joystick* joy = nullptr;
+};
+TestPad g_test[4];
+int g_test_count = 0;
+
+void AttachTestPad(int i) {
+    SDL_VirtualJoystickDesc d;
+    SDL_INIT_INTERFACE(&d);
+    d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    d.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    // the name's start goes into the GUID SDL matches mappings by: names alike there would share one mapping, name too
+    static const char* kNames[] = {"Pad 1 (test)", "Pad 2 (test)", "Pad 3 (test)", "Pad 4 (test)"};
+    d.name = kNames[i];
+    g_test[i].id = SDL_AttachVirtualJoystick(&d);
+    g_test[i].joy = g_test[i].id ? SDL_OpenJoystick(g_test[i].id) : nullptr;
+    if (!g_test[i].joy) LOGW("input: test pad %d: %s", i + 1, SDL_GetError());
+}
+
+void DetachTestPad(int i) {
+    if (g_test[i].joy) SDL_CloseJoystick(g_test[i].joy);
+    if (g_test[i].id) SDL_DetachVirtualJoystick(g_test[i].id);
+    g_test[i] = {};
+}
+
+void StartTestPadsLocked() {
+    const char* v = std::getenv("XBE_TEST_PADS");
+    if (!v) return;
+    g_test_count = std::clamp(std::atoi(v), 0, 4);
+    for (int i = 0; i < g_test_count; i++)
+        if (!g_test[i].joy) AttachTestPad(i);
+    LOGI("input: %d test pads attached", g_test_count);
+}
+
+// XBE_TEST_PADS_CMD=<file> (testing): live presses on test pad 1, for a tester driving the launcher and the game
+// from outside. The file holds one line, "<n> <inputs> <seconds>": a new <n> presses <inputs> (SDL button names
+// joined by +, e.g. a, b, start, back, dpup, leftshoulder; lt / rt for a full trigger; lsup / lsdown / lsleft /
+// lsright for the left stick, rsup ... for the right) for <seconds>, then lets go. Read every 50 ms at most.
+struct Held {
+    std::string inputs;
+    uint64_t until = 0;
+};
+Held g_held;
+
+void ApplyInputs(const std::string& inputs, bool down) {
+    SDL_Joystick* joy = g_test[0].joy;
+    if (!joy) return;
+    size_t at = 0;
+    while (at <= inputs.size()) {
+        size_t end = inputs.find('+', at);
+        std::string in = inputs.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        at = end == std::string::npos ? inputs.size() + 1 : end + 1;
+        if (in.empty()) continue;
+        const int16_t full = down ? 32767 : 0, neg = down ? -32768 : 0;
+        if (in == "lt") SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, down ? 32767 : -32768);
+        else if (in == "rt") SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, down ? 32767 : -32768);
+        else if (in == "lsup") SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTY, neg);
+        else if (in == "lsdown") SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTY, full);
+        else if (in == "lsleft") SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, neg);
+        else if (in == "lsright") SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, full);
+        else if (in == "rsup") SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHTY, neg);
+        else if (in == "rsdown") SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHTY, full);
+        else if (in == "rsleft") SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHTX, neg);
+        else if (in == "rsright") SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHTX, full);
+        else if (SDL_GamepadButton b = SDL_GetGamepadButtonFromString(in.c_str()); b != SDL_GAMEPAD_BUTTON_INVALID)
+            SDL_SetJoystickVirtualButton(joy, b, down);
+        else if (down) LOGW("input: test command input \"%s\" unknown", in.c_str());
+    }
+}
+
+void RunTestCommands() {
+    static const char* path = std::getenv("XBE_TEST_PADS_CMD");
+    if (!path || !g_test[0].joy) return;
+    static uint64_t last_read = 0;
+    static long last_n = -1;
+    const uint64_t now = SDL_GetTicks();
+    if (g_held.until && now >= g_held.until) {
+        ApplyInputs(g_held.inputs, false);
+        g_held = {};
+    }
+    if (now - last_read < 50) return;
+    last_read = now;
+    FILE* f = std::fopen(path, "r");
+    if (!f) return;
+    long n = -1;
+    char inputs[128] = {};
+    double seconds = 0.2;
+    int got = std::fscanf(f, "%ld %127s %lf", &n, inputs, &seconds);
+    std::fclose(f);
+    if (got < 2 || n == last_n) return;
+    last_n = n;
+    if (g_held.until) ApplyInputs(g_held.inputs, false);
+    g_held = {inputs, now + uint64_t(std::clamp(seconds, 0.05, 30.0) * 1000.0)};
+    ApplyInputs(g_held.inputs, true);
+    LOGI("input: test command %ld %s %.2f", n, inputs, seconds);
+}
+
+void RunTestScript();  // below
+
+void TickTestPadsLocked() {
+    if (!g_test_count) return;
+    RunTestScript();
+    RunTestCommands();
+}
+
+// the script's steps not yet run; each is "second:pad" then + / - and a button name, or x (unplug) / + alone (plug)
+void RunTestScript() {
+    static std::string script = [] {
+        const char* s = std::getenv("XBE_TEST_PADS_SCRIPT");
+        return std::string(s ? s : "");
+    }();
+    static uint64_t start = SDL_GetTicks();
+    while (!script.empty()) {
+        size_t end = script.find(',');
+        std::string step = script.substr(0, end);
+        unsigned sec = 0, pad = 0;
+        char rest[32] = {};
+        if (std::sscanf(step.c_str(), "%u:%u%31s", &sec, &pad, rest) < 3 || pad < 1 || pad > 4) {
+            LOGW("input: test script step \"%s\" not understood", step.c_str());
+        } else if (SDL_GetTicks() - start < sec * 1000ull) {
+            return;
+        } else {
+            const int i = int(pad) - 1;
+            std::string r = rest;
+            if (r == "x") DetachTestPad(i);
+            else if (r == "+" && !g_test[i].joy) AttachTestPad(i);
+            else if (g_test[i].joy && (r[0] == '+' || r[0] == '-')) {
+                SDL_GamepadButton b = SDL_GetGamepadButtonFromString(r.c_str() + 1);
+                if (b == SDL_GAMEPAD_BUTTON_INVALID) LOGW("input: test script button \"%s\" unknown", r.c_str() + 1);
+                else SDL_SetJoystickVirtualButton(g_test[i].joy, b, r[0] == '+');
+            }
+            LOGI("input: test script %s", step.c_str());
+        }
+        script = end == std::string::npos ? std::string() : script.substr(end + 1);
+    }
 }
 
 void RemovePad(SDL_JoystickID id) {
@@ -45,6 +247,7 @@ void UpdatePads() {
     uint64_t now = SDL_GetTicks();
     if (!g_sdl || now == last) return;
     last = now;
+    TickTestPadsLocked();
     if (g_host_pumps) {
         // SDL_PumpEvents is for the main thread, and draining the queue here would take the
         // window's events (quit, close, focus, keys) from the window loop. SDL_UpdateGamepads
@@ -57,20 +260,20 @@ void UpdatePads() {
     while (SDL_PeepEvents(&e, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) == 1) {
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) AddPad(e.gdevice.which);
         else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) RemovePad(e.gdevice.which);
+        else if (e.type == SDL_EVENT_JOYSTICK_ADDED) NoteJoystick(e.jdevice.which);
     }
 }
 
 }  // namespace
 
 void Init(bool host_pumps_events) {
-    // WGI reads the triggers apart and HIDAPI takes PlayStation and Switch pads. Reads come from the guest's threads,
-    // so SDL's own thread takes the device notices.
+    // Reads come from the guest's threads, so SDL's own thread takes the device notices.
+    // Windows backends are SDL's defaults: HIDAPI takes PlayStation and Switch pads, XInput takes Xbox pads (triggers
+    // apart), and DirectInput takes every other pad (generic pads, arcade sticks), skipping the XInput ones, so each
+    // pad is listed once. Turning XInput and DirectInput off for WGI dropped DirectInput-only pads entirely, and
+    // DirectInput alone would claim Xbox pads with both triggers on one axis (game repo issue #181).
     SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-    SDL_SetHint(SDL_HINT_JOYSTICK_WGI, "1");
-    SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, "0");
-    SDL_SetHint(SDL_HINT_XINPUT_ENABLED, "0");
-    SDL_SetHint(SDL_HINT_JOYSTICK_DIRECTINPUT, "0");
     if (!SDL_Init(SDL_INIT_GAMEPAD)) {
         LOGE("input: SDL failed to start, no controllers: %s", SDL_GetError());
         return;
@@ -80,11 +283,33 @@ void Init(bool host_pumps_events) {
     std::lock_guard lock(g_lock);
     g_sdl = true;
     g_host_pumps = host_pumps_events;
+    LoadUserMappings();
+    StartTestPadsLocked();
     int count = 0;
+    if (SDL_JoystickID* ids = SDL_GetJoysticks(&count)) {
+        for (int i = 0; i < count; i++) NoteJoystick(ids[i]);
+        SDL_free(ids);
+    }
     if (SDL_JoystickID* ids = SDL_GetGamepads(&count)) {
         for (int i = 0; i < count; i++) AddPad(ids[i]);
         SDL_free(ids);
     }
+}
+
+void StartTestPads() {
+    std::lock_guard lock(g_lock);
+    StartTestPadsLocked();
+}
+
+void TickTestPads() {
+    std::lock_guard lock(g_lock);
+    TickTestPadsLocked();
+}
+
+void StopTestPads() {
+    std::lock_guard lock(g_lock);
+    for (int i = 0; i < 4; i++) DetachTestPad(i);
+    g_held = {};
 }
 
 void OnDeviceEvent(uint32_t type, uint32_t which) {
@@ -92,6 +317,7 @@ void OnDeviceEvent(uint32_t type, uint32_t which) {
     if (!g_sdl) return;
     if (type == SDL_EVENT_GAMEPAD_ADDED) AddPad(SDL_JoystickID(which));
     else if (type == SDL_EVENT_GAMEPAD_REMOVED) RemovePad(SDL_JoystickID(which));
+    else if (type == SDL_EVENT_JOYSTICK_ADDED) NoteJoystick(SDL_JoystickID(which));
 }
 
 Pad Poll(int port) {

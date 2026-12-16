@@ -400,8 +400,8 @@ bool HandleEvent(const SDL_Event& e) {  // window thread; true: quit
         SDL_SignalSemaphore(req->done);
         return false;
     }
-    if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) {
-        input::OnDeviceEvent(e.type, e.gdevice.which);
+    if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED || e.type == SDL_EVENT_JOYSTICK_ADDED) {
+        input::OnDeviceEvent(e.type, e.gdevice.which);  // gdevice and jdevice share their layout
         return false;
     }
     if (e.type == SDL_EVENT_QUIT) return true;
@@ -728,6 +728,7 @@ int main(int argc, char** argv) {
     if (!headless && app::g_window) {
         if (app::ActiveRenderer() == app::Renderer::D3D12) ImGui_ImplSDL3_InitForD3D(app::g_window);
         else ImGui_ImplSDL3_InitForVulkan(app::g_window);
+        ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);  // any player's pad drives the panel
         app::g_imgui_sdl.store(true, std::memory_order_relaxed);
     }
     // ImGui_ImplVulkan_Init waits for the backend's device: TryInitImGuiVulkan

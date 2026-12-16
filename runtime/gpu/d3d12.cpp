@@ -32,6 +32,7 @@
 #include <backends/imgui_impl_dx12.h>
 
 #include "app/app.h"
+#include "app/platform.h"  // app::HostAspect, for the full-width frame factor
 #include "core/diag.h"
 #include "core/env.h"
 #include "core/log.h"
@@ -1010,6 +1011,11 @@ private:
     uint32_t bb_h_ = 0;
     float scale_ = 1.0f;
     float widen_ = 1.0f;  // the frame target's width over the console's, latched with scale_
+    // Frame-sized targets are this much wider than scale_ makes them: the title projects a 16:9 picture into its
+    // 4:3 buffer (anamorphic), so the buffer is rendered at that picture's full width instead of being stretched
+    // to it at present. 1 for a 4:3 picture, a widened (Hor+) frame, or XBE_FULL_WIDTH=0.
+    float anamorphic_ = 1.0f;
+    float AnamorphicX() const;
     // surfaces locked without a wait: copies in flight, the newest finished one goes to guest memory
     struct Late {
         ComPtr<ID3D12Resource> rb[kFrames];
@@ -1071,7 +1077,7 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     if (app::HdrWanted() == app::HdrMode::Off) {
         ReportOutput(app::HdrMode::Off, QueryDisplay(hwnd), "turned off in settings", S_OK);
     }
-    LOGI("d3d12: %ux%u guest, %ux%u window, render scale %.3f", width, height, bb_w_, bb_h_, scale_);
+    LOGI("d3d12: %ux%u guest, %ux%u window, render scale %.3f, frame width x%.3f", width, height, bb_w_, bb_h_, scale_, anamorphic_);
     return true;
 }
 
@@ -1250,6 +1256,7 @@ uint64_t D3D12Backend::MotionKey(const State& s, uint32_t prim, uint32_t start, 
 void D3D12Backend::LoadSettings() {
     scale_ = app::RenderScale(guest_h_);
     widen_ = app::AspectWiden();
+    anamorphic_ = AnamorphicX();
     ext_ = g_extension.get();
     if (ext_) {
         ext_->Settings();
@@ -1443,6 +1450,14 @@ uint32_t D3D12Backend::WidenedGuestWidth() const {
 
 bool D3D12Backend::IsFrameTarget(const Target& t) const { return t.gw == guest_w_ && t.gh == guest_h_; }
 
+float D3D12Backend::AnamorphicX() const {
+    static const bool off = [] { const char* v = XBE_GETENV("XBE_FULL_WIDTH"); return v && v[0] == '0'; }();
+    if (off || app::HostAspect() > 0.0f || !guest_w_ || !guest_h_) return 1.0f;
+    // what the title projects (16:9 or 4:3) over the buffer's shape, never narrower than the buffer
+    float picture = app::Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
+    return std::max(1.0f, picture * float(guest_h_) / float(guest_w_));
+}
+
 // the guest pixel space a draw maps onto: the surface's own, widened and centred when the frame target is bound
 GuestExtent D3D12Backend::BoundExtent(const Surface& s) const {
     GuestExtent e;
@@ -1463,7 +1478,8 @@ bool D3D12Backend::CreateTargetResource(Target& t, const Surface& s) {
     // the world to the new centre, which leaves the console's 640 x 480 view of itself untouched
     uint32_t gw = IsFrameTarget(t) ? WidenedGuestWidth() : t.gw;
     t.dx = (gw - t.gw) / 2.0f;
-    t.w = std::max(1u, uint32_t(std::lround(gw * sc)));
+    const float ax = IsFrameTarget(t) && t.dx == 0 ? anamorphic_ : 1.0f;
+    t.w = std::max(1u, uint32_t(std::lround(gw * sc * ax)));
     t.h = std::max(1u, uint32_t(std::lround(t.gh * sc)));
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC td = Texture2DDesc(DXGI_FORMAT_UNKNOWN, t.w, t.h);
@@ -2238,7 +2254,7 @@ ID3D12Resource* D3D12Backend::BindTargetTexture(const State& s, int stage, const
     info.kind = kTex2D;
     // a pass shrinking it averages each tap over a console texel, else upscaled taps skip texels and ghost
     Target* rt = FindTarget(s.rt, false);
-    float k = float(t.w) / (t.gw * stages.k[stage]);
+    float k = float(t.h) / (t.gh * stages.k[stage]);  // the vertical ratio: a full-width frame target is wider still
     if (!t.depth && box && k > kUpscaledMin && rt && rt != &t && (t.gw > rt->gw || t.gh > rt->gh)) {
         stages.wide[stage] = k;
         info.flags |= kTexWide;
@@ -2714,7 +2730,7 @@ void D3D12Backend::KeyDepthStencil(const State& s, const Assembled& a, PsoKey& k
     // and an upscaled target's pixels are smaller
     if (a.topology == Topology::Triangles && SimpleState(s, kMSolidOffsetEnable)) {
         k.zbias = int32_t(std::lround(Bits(SimpleState(s, kMDepthOffset)) * kDepth24Max / s.zscale));
-        k.zslope = Bits(SimpleState(s, kMSlopeScale)) * (bound_ds_ ? float(bound_ds_->w) / bound_ds_->gw : 1.0f);
+        k.zslope = Bits(SimpleState(s, kMSlopeScale)) * (bound_ds_ ? float(bound_ds_->h) / bound_ds_->gh : 1.0f);
     }
 }
 
@@ -3243,16 +3259,16 @@ D3D12_RECT D3D12Backend::SetViewportScissor(const State& s, GuestExtent size) {
     float H = float(bound_rt_ ? bound_rt_->h : bound_ds_->h);
     D3D12_VIEWPORT vp{0, 0, W, H, 0, 1};
     cl_->RSSetViewports(1, &vp);
-    float sc = W / size.w;
+    float sc = W / size.w, sy = H / size.h;  // separate: a full-width frame target is wider than it is tall
     LONG x0 = LONG((s.viewport.x + size.dx) * sc);
-    LONG y0 = LONG(s.viewport.y * sc);
+    LONG y0 = LONG(s.viewport.y * sy);
     LONG x1 = LONG((s.viewport.x + s.viewport.w + size.dx) * sc);
-    LONG y1 = LONG((s.viewport.y + s.viewport.h) * sc);
+    LONG y1 = LONG((s.viewport.y + s.viewport.h) * sy);
     if (s.scissor_count) {
         x0 = std::max(x0, LONG((s.scissors[0] + size.dx) * sc));
-        y0 = std::max(y0, LONG(s.scissors[1] * sc));
+        y0 = std::max(y0, LONG(s.scissors[1] * sy));
         x1 = std::min(x1, LONG((s.scissors[2] + size.dx) * sc));
-        y1 = std::min(y1, LONG(s.scissors[3] * sc));
+        y1 = std::min(y1, LONG(s.scissors[3] * sy));
     }
     // the widened frame: what reaches the console frame's sides reaches the target's, or the extra width the
     // geometry now covers would be clipped away again
@@ -3441,15 +3457,15 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
 // the rect moves to its centre and one that spans the console's frame spans the widened target
 D3D12_RECT ScaledRect(const Target& t, int x0, int y0, int x1, int y1) {
     float gw = float(t.gw) + t.dx * 2;
-    float sc = float(t.w) / gw;
+    float sc = float(t.w) / gw, sy = float(t.h) / float(t.gh);
     LONG rx0 = LONG((x0 + t.dx) * sc);
     LONG rx1 = LONG((x1 + t.dx) * sc);
     if (t.dx != 0) {
         if (x0 <= 0) rx0 = 0;
         if (x1 >= int(t.gw)) rx1 = LONG(t.w);
     }
-    return {std::clamp<LONG>(rx0, 0, t.w), std::clamp<LONG>(LONG(y0 * sc), 0, t.h),
-            std::clamp<LONG>(rx1, 0, t.w), std::clamp<LONG>(LONG(y1 * sc), 0, t.h)};
+    return {std::clamp<LONG>(rx0, 0, t.w), std::clamp<LONG>(LONG(y0 * sy), 0, t.h),
+            std::clamp<LONG>(rx1, 0, t.w), std::clamp<LONG>(LONG(y1 * sy), 0, t.h)};
 }
 
 // rs: the rects buffer, reused across targets
@@ -3592,6 +3608,8 @@ void D3D12Backend::CopyByDraw(const Target& src_t, ID3D12Resource* src_res, D3D1
     cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
     float src_scale = float(src_t.w) / src_t.gw;
     float dst_scale = float(dst_t.w) / dst_t.gw;
+    float src_scale_y = float(src_t.h) / src_t.gh;  // a full-width frame target's x and y scales differ
+    float dst_scale_y = float(dst_t.h) / dst_t.gh;
     bool listed = l.count && l.src_rects;
     uint32_t n = listed ? l.count : 1;
     for (uint32_t i = 0; i < n; i++) {
@@ -3600,7 +3618,7 @@ void D3D12Backend::CopyByDraw(const Target& src_t, ID3D12Resource* src_res, D3D1
         DrawnRect r{.x0 = 0, .y0 = 0, .x1 = whole_w, .y1 = whole_h};
         if (listed) r = ReadDrawnRect(l.src_rects, l.dst_points, i);
         if (r.x1 <= r.x0 || r.y1 <= r.y0) continue;
-        D3D12_VIEWPORT vp{r.dx * dst_scale, r.dy * dst_scale, (r.x1 - r.x0) * dst_scale, (r.y1 - r.y0) * dst_scale,
+        D3D12_VIEWPORT vp{r.dx * dst_scale, r.dy * dst_scale_y, (r.x1 - r.x0) * dst_scale, (r.y1 - r.y0) * dst_scale_y,
                           0, 1};
         LONG right = std::min(LONG(vp.TopLeftX + vp.Width), LONG(dst_t.w));
         LONG bottom = std::min(LONG(vp.TopLeftY + vp.Height), LONG(dst_t.h));
@@ -3627,6 +3645,8 @@ void D3D12Backend::CopyByRegion(const Target& src_t, ID3D12Resource* src_res, D3
     D3D12_TEXTURE_COPY_LOCATION sl{src_res, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
     float src_scale = float(src_t.w) / src_t.gw;
     float dst_scale = float(dst_t.w) / dst_t.gw;
+    float src_scale_y = float(src_t.h) / src_t.gh;  // a full-width frame target's x and y scales differ
+    float dst_scale_y = float(dst_t.h) / dst_t.gh;
     bool listed = l.count && l.src_rects;
     uint32_t n = listed ? l.count : 1;
     for (uint32_t i = 0; i < n; i++) {
@@ -3638,15 +3658,15 @@ void D3D12Backend::CopyByRegion(const Target& src_t, ID3D12Resource* src_res, D3
             // the source box is in the source's texels, the destination point in the destination's:
             // scaling the box by dst_scale read the wrong region whenever the two scales differed
             b.left = ScaleUnsigned(r.left, src_scale);
-            b.top = ScaleUnsigned(r.top, src_scale);
+            b.top = ScaleUnsigned(r.top, src_scale_y);
             b.right = std::min(ScaleUnsigned(r.right, src_scale), src_t.w);
-            b.bottom = std::min(ScaleUnsigned(r.bottom, src_scale), src_t.h);
+            b.bottom = std::min(ScaleUnsigned(r.bottom, src_scale_y), src_t.h);
             dx = ScaleUnsigned(r.left, dst_scale);
-            dy = ScaleUnsigned(r.top, dst_scale);
+            dy = ScaleUnsigned(r.top, dst_scale_y);
             if (l.dst_points) {
                 GuestPoint p = ReadGuestPoint(l.dst_points, i);
                 dx = ScaleUnsigned(p.x, dst_scale);
-                dy = ScaleUnsigned(p.y, dst_scale);
+                dy = ScaleUnsigned(p.y, dst_scale_y);
             }
         }
         if (b.right <= b.left || b.bottom <= b.top || dx >= dst_t.w || dy >= dst_t.h) continue;
@@ -4636,8 +4656,9 @@ void D3D12Backend::DeliverVisReports(bool all) {
 void D3D12Backend::ApplySettings() {
     float want = app::RenderScale(guest_h_);
     float wide = app::AspectWiden();
+    float ana = AnamorphicX();
     bool remake = ext_ && ext_->Settings();
-    if (std::fabs(want - scale_) > 1e-4f || std::fabs(wide - widen_) > 1e-4f || remake) {
+    if (std::fabs(want - scale_) > 1e-4f || std::fabs(wide - widen_) > 1e-4f || std::fabs(ana - anamorphic_) > 1e-4f || remake) {
         Flush();
         for (auto& [key, tg] : targets_) {
             (tg.depth ? free_dsv_ : free_rtv_).push_back(tg.view);
@@ -4646,6 +4667,7 @@ void D3D12Backend::ApplySettings() {
         targets_.clear();
         scale_ = want;
         widen_ = wide;
+        anamorphic_ = ana;
         if (ext_) ext_->Reset(*this);
         bound_rt_ = bound_ds_ = nullptr;
         taa_valid_ = false;
