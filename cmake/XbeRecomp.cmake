@@ -29,6 +29,14 @@ foreach(cfg RELEASE RELWITHDEBINFO)
         set(CMAKE_${lang}_FLAGS_${cfg} "${stripped}" CACHE STRING "" FORCE)
     endforeach()
 endforeach()
+# A release binary carries __FILE__ strings (assertions and error messages in header-only dependencies such as
+# toml++). Without a mapping they hold the absolute build and source folders, which a published build would show.
+# The build folder is mapped first and the source folder after it, since the build folder usually sits inside the
+# source folder. Debug builds keep real paths for debuggers.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    add_compile_options("$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-ffile-prefix-map=${CMAKE_BINARY_DIR}=build>"
+                        "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.>")
+endif()
 include(FetchContent)
 set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
