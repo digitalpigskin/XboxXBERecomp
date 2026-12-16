@@ -68,6 +68,7 @@ void Load() {
     s.vsync = t["vsync"].value_or(s.vsync);
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
     s.msaa = t["msaa"].value_or(s.msaa);
+    s.temporal_upscaling = t["temporal_upscaling"].value_or(s.temporal_upscaling);
     s.texture_pack = t["texture_pack"].value_or(s.texture_pack);
     s.texture_dump = t["texture_dump"].value_or(s.texture_dump);
     std::string aspect = t["aspect_ratio"].value_or(s.aspect_ratio);
@@ -110,6 +111,7 @@ toml::table Table() {
                   {"vsync", s.vsync},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"msaa", int64_t(s.msaa)},
+                  {"temporal_upscaling", s.temporal_upscaling},
                   {"texture_pack", s.texture_pack},
                   {"texture_dump", s.texture_dump},
                   {"aspect_ratio", s.aspect_ratio},
@@ -175,7 +177,10 @@ Mode Desktop() {
 Mode Output() {
     const Settings& s = Get();
     if (s.width && s.height) return {s.width, s.height};
-    return Desktop();
+    Mode desk = Desktop();
+    // a window with no size set: three quarters of the display each way, so its frame and title bar fit on screen
+    if (s.display_mode == DisplayMode::Windowed) return {std::max(desk.width * 3 / 4 & ~1u, 2u), std::max(desk.height * 3 / 4 & ~1u, 2u)};
+    return desk;
 }
 
 namespace {

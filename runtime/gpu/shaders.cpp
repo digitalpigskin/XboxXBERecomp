@@ -6,6 +6,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <regex>
 
 namespace gpu {
 
@@ -35,8 +36,17 @@ struct VOut {
 #ifdef XBE_VS_POINTSIZE
     [[vk::builtin("PointSize")]] float psize : PSIZE;  // Vulkan vertex stage only: point lists must write it
 #endif
+#ifdef XBE_MOTION
+    // motion vectors (XBE_VK_MOTION): clip position with this frame's constants and with the last frame's
+    float4 mcur : TEXCOORD6;
+    float4 mprev : TEXCOORD7;
+#endif
 };
+#ifdef XBE_MOTION
+cbuffer VC : register(b0) { float4 c[192]; float4 cprev[192]; };
+#else
 cbuffer VC : register(b0) { float4 c[192]; };
+#endif
 cbuffer DC : register(b1) {
     float4 surf;
     float4 fogp;
@@ -58,6 +68,7 @@ const char* kCommonTail = R"(    float4 spread[4];
     float4 lt[56];
     float4 uvrect[4];
     float4 texscale[4];
+    float4 jitter;
 };
 )";
 
@@ -242,6 +253,22 @@ const char* kVsEpilogue = R"(
     q.xyz *= p.w;
     q.w = p.w;
     o.pos = q;
+#ifdef XBE_MOTION
+#ifdef XBE_MOTION_PREV
+    o.mcur = float4(q.xy, 1, q.w);  // z 1: a vertex program's, which has motion
+#else
+    precise float4 mPrevPos = oPos;  // fixed function and pretransformed: no motion
+    o.mcur = float4(q.xy, 0, q.w);
+#endif
+    {
+        precise float4 pp = mPrevPos;
+        pp.w = magclamp(pp.w);
+        o.mprev = float4((pp.x * 2 / surf.x - 1) * pp.w, (1 - pp.y * 2 / surf.y) * pp.w, 0, pp.w);
+    }
+#ifdef XBE_MOTION_PREV
+    o.pos.xy += jitter.xy * o.pos.w;  // temporal upscaling: a vertex program's draw moves by the frame's jitter
+#endif
+#endif
     o.d0 = saturate(oD0);
     o.d1 = saturate(oD1);
     o.b0 = saturate(oB0);
@@ -672,6 +699,7 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
     s += kVsHelpers;
     s += VsInputs(regs, decode);
     s += kVsPrologue;
+    const size_t bodyAt = s.size();
     for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
         Tok k{&prog[n]};
         uint32_t mac = k.f(1, 21, 4), ilu = k.f(1, 25, 3);
@@ -705,6 +733,12 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
         }
         if (k.f(3, 0, 1)) break;  // last instruction
     }
+    // motion vectors: the program again in its own scope, on the last frame's constants (cprev), for where the
+    // vertex was then
+    static const std::regex constants("(^|[^A-Za-z0-9_])c\\[");
+    if (g_vs_motion)
+        s += "#ifdef XBE_MOTION\n#define XBE_MOTION_PREV 1\n    precise float4 mPrevPos;\n    {\n" + std::string(kVsPrologue) +
+         std::regex_replace(s.substr(bodyAt), constants, "$1cprev[") + "        mPrevPos = oPos;\n    }\n#endif\n";
     s += kVsEpilogue;
     return s;
 }
@@ -830,6 +864,11 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     if (abs(sp.x - (surf.x - 0.5)) < 1e-3) cp.x = cp.w;
     if (abs(sp.y - (surf.y - 0.5)) < 1e-3) cp.y = -cp.w;
     o.pos = cp;
+#ifdef XBE_MOTION
+    o.mcur = float4(cp.xy, 0, cp.w);  // fixed function: no motion yet
+    o.mprev = cp;
+    o.pos.xy += jitter.xy * cp.w;  // temporal upscaling: transformed geometry moves by the frame's jitter
+#endif
     o.d0 = saturate(oD0);
     o.d1 = saturate(oD1);
     o.b0 = o.d0;
@@ -856,7 +895,8 @@ std::string PixelHlsl(const PixelKey& k) {
         const char* type = t.shadow ? "Texture2D<float>" : t.kind == kTex3D ? "Texture3D" : t.kind == kTexCube ? "TextureCube" : "Texture2D";
         s += F("%s tex%d : register(t%d);\n%s smp%d : register(s%d);\n", type, i, i, t.shadow ? "SamplerComparisonState" : "SamplerState", i, i);
     }
-    s += F("float4 main(VOut i, bool front : SV_IsFrontFace%s) : SV_Target {\n", k.console_depth ? ", out float cdepth : SV_Depth" : "");
+    s += F("float4 main(VOut i, bool front : SV_IsFrontFace%s\n#ifdef XBE_MOTION\n, out float2 omotion : SV_Target1\n#endif\n) : SV_Target {\n#ifdef XBE_MOTION\nomotion = 0;\n#endif\n",
+           k.console_depth ? ", out float cdepth : SV_Depth" : "");
     // the host depth (normal or reversed) times zscale is the console's depth step count, or zscale less it
     if (k.console_depth) s += "    cdepth = round(i.pos.z * surf.w) / surf.w;\n";
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
@@ -931,7 +971,12 @@ std::string PixelHlsl(const PixelKey& k) {
         body += "cur.rgb = saturate(cur.rgb + v1.rgb);\n";
         body += "float4 outc = float4(lerp(fogin.rgb, cur.rgb, fogin.a), cur.a);\n";
     }
-    body += "alphatest(outc.a);\n" + Hooks().Output() + "return outc;\n}\n";
+    body += "alphatest(outc.a);\n" + Hooks().Output();
+    // XBE_MOTION: the motion attachment, from where this pixel is to where it was last frame in UV units of the
+    // viewport; a vertex program draw's (mcur.z 1), none for fixed function yet. The pipeline writes it only for
+    // draws that write depth.
+    body += "#ifdef XBE_MOTION\nif (i.mcur.z > 0.5 && i.mcur.w > 1e-6 && i.mprev.w > 1e-6) omotion = (i.mprev.xy / i.mprev.w - i.mcur.xy / i.mcur.w) * float2(0.5, -0.5);\n#endif\n";
+    body += "return outc;\n}\n";
     s += body;
     return k.quad ? QuadHlsl(std::move(s)) : s;
 }

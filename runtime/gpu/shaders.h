@@ -47,6 +47,9 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]);
 // vertex program microcode to HLSL, regs is the bit mask of v registers the draw supplies
 // decode: VertexDecode per register, 4 bits each, for elements the input assembler hands over raw
 std::string VertexProgramHlsl(const std::vector<uint32_t>& program, uint16_t regs, uint64_t decode = 0);
+// a renderer that draws motion vectors (XBE_MOTION) sets this before its first shader: vertex programs then also run
+// on the last frame's constants
+inline bool g_vs_motion = false;
 // fixed function vertex state a shader is built for
 struct FixedKey {
     uint32_t light = 0;    // bit 0 lighting, 1 specular, 2 local viewer, 3 normalize, then D3DMCS 2 bits each from bit 8:
@@ -101,5 +104,6 @@ struct DrawConstants {
     float lt[8][7][4];   // per light: diffuse, specular, ambient, position range, direction falloff, attenuation, cos theta/2 phi/2
     float uvrect[4][4];  // per stage: the draw's texcoord rect inset by half a texel (min xy, max xy), all zero when unused
     float texscale[4][4];  // per stage: 1, or 1/size when the shader emits texel-space coordinates
+    float jitter[4];       // temporal upscaling: this frame's sub-pixel offset in clip space (xy), 0 when off
 };
 }  // namespace gpu
