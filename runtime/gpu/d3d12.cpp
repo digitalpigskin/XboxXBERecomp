@@ -13,6 +13,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -37,6 +38,7 @@
 #include "gpu/backend.h"
 #include "gpu/ext.h"
 #include "gpu/shaders.h"
+#include "gpu/taau.h"
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
 #include "kernel/kernel.h"
@@ -141,6 +143,10 @@ float4 psmain(O i) : SV_Target {
     for (int y = 0; y < n; y++)
         for (int x = 0; x < n; x++) c += img.SampleLevel(ls, i.uv + px * ((float2(x, y) + 0.5) / n - 0.5), 0);
     c /= n * n;
+    if (opts.w < 0) {  // the motion view: red right, green down, blue the length
+        float2 m = c.rg * -opts.w;
+        return float4(saturate(0.5 + m), saturate(length(m) * 2), 1);
+    }
     c.rgb *= opts.w;
     if (opts.x > 0) c.rgb = float3(lut.Sample(ps, float2(c.r, 0.5)).r, lut.Sample(ps, float2(c.g, 0.5)).g, lut.Sample(ps, float2(c.b, 0.5)).b);
     return float4(c.rgb, opts.y > 0 ? c.a : 1);
@@ -499,6 +505,21 @@ struct Tex {
     uint8_t flags = 0;  // Extension::Decoded's
 };
 
+// XBE_VK_DEBUG_MOTION=1: present each pixel's motion in place of the frame (red right, green down). Implies
+// XBE_VK_MOTION.
+bool MotionView() {
+    static const bool on = [] { const char* v = XBE_GETENV("XBE_VK_DEBUG_MOTION"); return v && *v && *v != '0'; }();
+    return on;
+}
+// XBE_VK_MOTION=1, as the Vulkan renderer reads it: the frame-sized colour targets get a second render target, each
+// pixel's motion since the last frame (shaders.cpp, XBE_MOTION), written by the draws that write depth. Off by default.
+bool MotionAsked() {
+    static const bool on = [] { const char* v = XBE_GETENV("XBE_VK_MOTION"); return v && *v && *v != '0'; }();
+    return on || MotionView() || TaauAsked() || app::Get().temporal_upscaling;
+}
+constexpr DXGI_FORMAT kMotionFormat = DXGI_FORMAT_R16G16_FLOAT;  // UV units of the target, from where a pixel is to where it was
+constexpr DXGI_FORMAT kHistoryFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;  // temporal upscaling's history and shown image
+
 struct PsoKey {
     uint64_t vs;
     uint64_t ps;
@@ -529,6 +550,7 @@ struct PsoKey {
     float zslope;
     uint32_t rtfmt;
     uint32_t samples;
+    uint32_t motion;  // the motion target is bound as the second render target
 };
 
 // Blit's settings past the source and its rectangle
@@ -728,7 +750,8 @@ private:
     ID3D12PipelineState* EnsurePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps);
     void FillPipelineDesc(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps, D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) const;
     void UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages,
-                         GuestExtent size, DrawConstants& c);
+                         GuestExtent size, DrawConstants& c, uint64_t motion_key);
+    uint64_t MotionKey(const State& s, uint32_t prim, uint32_t start, uint32_t count);
     void FillTextureConstants(const State& s, const DrawTextures& stages, DrawConstants& c);
     void FillTexelConstants(int i, const TextureDesc& d, const DrawTextures& stages, DrawConstants& c);
     void CaptureDraw(const State& s, uint32_t prim, uint32_t count, const PsoKey& k, const DrawConstants& c,
@@ -778,6 +801,12 @@ private:
     void DrawFrame(Target* t, uint32_t bi);
     void Compose(Target* t, D3D12_CPU_DESCRIPTOR_HANDLE rh);
     void BlitFrame(Target& t);
+    // temporal upscaling (taau.h): the front target joined to the history at the output resolution, then sharpened
+    // into taa_[2], which BlitFrame shows; false leaves the front target to be shown
+    bool Upscale(Target& t);
+    void TaaPass(const char* hlsl, uint32_t rtv_slot, uint32_t w, uint32_t h, ID3D12Resource* const src[3],
+                 const DXGI_FORMAT fmt[3], const float* p, size_t n);
+    void DrainDebugMessages();
     void RenderUi();
     void DrawHdr(D3D12_CPU_DESCRIPTOR_HANDLE rh);
     void ReleaseOldTextures();
@@ -957,6 +986,22 @@ private:
     bool gamma_ = false;
     Target* bound_rt_ = nullptr;
     Target* bound_ds_ = nullptr;
+    bool bound_motion_ = false;  // bound_rt_'s motion target is bound too
+    // XBE_VK_MOTION: frame-sized colour targets get a motion target (Target::mv), as on Vulkan. Each draw's vertex
+    // constants by MotionKey, this frame's and the last frame's
+    bool motion_ = false;
+    bool taau_ = false;           // temporal_upscaling or XBE_VK_TAAU, with motion vectors
+    ComPtr<ID3D12Resource> taa_[3];  // the history twice (ping-pong), then the image shown
+    D3D12_RESOURCE_STATES taa_state_[3] = {};
+    uint32_t taa_view_[3] = {};
+    bool taa_views_ = false;      // taa_view_ hold RTV slots
+    uint32_t taa_i_ = 0;          // the history read this present
+    bool taa_valid_ = false;      // taa_[taa_i_] holds a history
+    bool taa_shown_ = false;      // this present shows taa_[2]
+    ComPtr<ID3D12InfoQueue> info_q_;  // XBE_D3D12_DEBUG: the debug layer's messages, logged at each present
+    std::unordered_map<uint64_t, std::array<std::array<float, 4>, 192>> motion_cur_, motion_prev_;
+    std::unordered_map<uint64_t, uint32_t> motion_seen_;
+    uint64_t motion_frame_ = ~0ull;
     Target* draw_rt_ = nullptr;  // the draw's targets, the bound ones go when a texture's copy is drawn
     Target* draw_ds_ = nullptr;
     uint32_t guest_w_ = 640;
@@ -1033,7 +1078,12 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
 bool D3D12Backend::CreateDevice() {
     if (GetEnvironmentVariableW(L"XBE_D3D12_DEBUG", nullptr, 0)) {
         ComPtr<ID3D12Debug> dbg;
-        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg)))) dbg->EnableDebugLayer();
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg)))) {
+            dbg->EnableDebugLayer();
+            LOGI("d3d12: XBE_D3D12_DEBUG: debug layer enabled");
+        } else {
+            LOGW("d3d12: XBE_D3D12_DEBUG: no debug layer (Windows' Graphics Tools optional feature not installed?)");
+        }
     }
     if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory_)))) return false;
     // dedicated GPU first on hybrid laptops
@@ -1050,6 +1100,11 @@ bool D3D12Backend::CreateDevice() {
     DXGI_ADAPTER_DESC1 ad{};
     if (adapter) adapter->GetDesc1(&ad);
     LOGR("D3D12 adapter: %ls", adapter ? ad.Description : L"default");
+    if (GetEnvironmentVariableW(L"XBE_D3D12_DEBUG", nullptr, 0) && SUCCEEDED(dev_.As(&info_q_))) {
+        LOGI("d3d12: XBE_D3D12_DEBUG: the debug layer's messages go to this log at each present");
+    } else {
+        info_q_.Reset();
+    }
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_));
@@ -1178,6 +1233,20 @@ void D3D12Backend::CreateGammaLut() {
                                   IID_PPV_ARGS(&lut_));
 }
 
+// A draw's identity from one frame to the next, as on Vulkan: its shader, vertices, indices, target and range,
+// and how many draws with all of those came before it this frame.
+uint64_t D3D12Backend::MotionKey(const State& s, uint32_t prim, uint32_t start, uint32_t count) {
+    if (motion_frame_ != presents_) {
+        motion_prev_.swap(motion_cur_);
+        motion_cur_.clear();
+        motion_seen_.clear();
+        motion_frame_ = presents_;
+    }
+    const uint32_t id[7] = {s.vs_handle, s.streams[0].vb, s.streams[1].vb, s.index_data, prim, start, count};
+    const uint64_t base = Hash(id, sizeof(id));
+    return Hash(&motion_seen_[base], sizeof(uint32_t), base) + motion_seen_[base]++;
+}
+
 void D3D12Backend::LoadSettings() {
     scale_ = app::RenderScale(guest_h_);
     widen_ = app::AspectWiden();
@@ -1186,7 +1255,6 @@ void D3D12Backend::LoadSettings() {
         ext_->Settings();
         ext_->Reset(*this);
     }
-    if (app::Get().temporal_upscaling) LOG_FIRST(1, "d3d12: temporal_upscaling is Vulkan only for now; off");
     if (uint32_t want = app::Get().msaa; want > 1 && msaa_ == 1) {
         if (ext_) LOGI("d3d12: msaa off: an extension draws these targets");  // it may read res directly
         else {
@@ -1201,6 +1269,17 @@ void D3D12Backend::LoadSettings() {
             }
             msaa_ = n;
             LOGI("d3d12: msaa %ux for the frame-sized targets (asked for %u)", msaa_, want);
+        }
+    }
+    // before any shader: g_vs_motion adds the last frame's position to vertex programs
+    if (MotionAsked()) {
+        if (msaa_ > 1) LOGW("d3d12: motion vectors need msaa 1 (it is %u): off", msaa_);
+        else if (ext_) LOGW("d3d12: motion vectors off: an extension draws these targets");
+        else {
+            motion_ = g_vs_motion = true;
+            taau_ = TaauAsked() || app::Get().temporal_upscaling;
+            LOGI("d3d12: motion vectors in a second render target of the frame-sized targets%s%s", MotionView() ? ", presented (XBE_VK_DEBUG_MOTION)" : "",
+                 taau_ ? ", temporal upscaling" : "");
         }
     }
 }
@@ -1347,6 +1426,10 @@ void D3D12Backend::ReleaseTarget(std::unordered_map<uint64_t, Target>::iterator 
         (it->second.depth ? free_dsv_ : free_rtv_).push_back(it->second.ms_view);
         CurrentFrame().garbage.push_back(it->second.ms);
     }
+    if (it->second.mv) {
+        free_rtv_.push_back(it->second.mv_view);
+        CurrentFrame().garbage.push_back(it->second.mv);
+    }
     CurrentFrame().garbage.push_back(it->second.res);
     if (it->second.fb) CurrentFrame().garbage.push_back(it->second.fb);
     targets_.erase(it);
@@ -1411,6 +1494,19 @@ bool D3D12Backend::CreateTargetResource(Target& t, const Surface& s) {
             LOG_FIRST(4, "d3d12: msaa image %ux%u not created; this target draws single-sampled", t.w, t.h);
         }
     }
+    if (motion_ && !t.depth && t.fmt == kBgra && IsFrameTarget(t)) {
+        D3D12_RESOURCE_DESC md = Texture2DDesc(kMotionFormat, t.w, t.h);
+        md.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        D3D12_CLEAR_VALUE mc{};
+        mc.Format = kMotionFormat;
+        t.mv_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &md, t.mv_state, &mc, IID_PPV_ARGS(&t.mv)))) {
+            t.mv.Reset();
+            LOG_FIRST(4, "d3d12: motion target %ux%u not created; this target has no motion", t.w, t.h);
+        } else {
+            LOG_FIRST(4, "d3d12: motion target %ux%u", t.w, t.h);
+        }
+    }
     return true;
 }
 
@@ -1447,6 +1543,17 @@ bool D3D12Backend::CreateTargetView(Target& t) {
         dev_->CreateRenderTargetView(t.res.Get(), nullptr, Cpu(rtv_heap_.Get(), t.view, rtv_inc_));
         float black[4] = {0, 0, 0, 0};
         cl_->ClearRenderTargetView(Cpu(rtv_heap_.Get(), t.view, rtv_inc_), black, 0, nullptr);
+    }
+    if (t.mv) {
+        if (pool.empty()) {
+            t.mv.Reset();
+        } else {
+            t.mv_view = pool.back();
+            pool.pop_back();
+            dev_->CreateRenderTargetView(t.mv.Get(), nullptr, Cpu(rtv_heap_.Get(), t.mv_view, rtv_inc_));
+            float zero[4] = {0, 0, 0, 0};
+            cl_->ClearRenderTargetView(Cpu(rtv_heap_.Get(), t.mv_view, rtv_inc_), zero, 0, nullptr);
+        }
     }
     return true;
 }
@@ -1533,11 +1640,16 @@ bool D3D12Backend::BindTargets(const State& s) {
     D3D12_CPU_DESCRIPTOR_HANDLE dh = ds ? DrawView(*ds, n > 1) : D3D12_CPU_DESCRIPTOR_HANDLE{};
     if (rt) rt->drawn = true;
     if (ds) ds->drawn = true;
-    if (rt != bound_rt_ || ds != bound_ds_ || n != bound_samples_) {
-        cl_->OMSetRenderTargets(rt ? 1 : 0, rt ? &rh : nullptr, FALSE, ds ? &dh : nullptr);
+    // the motion target, second: written by the draws that write depth, kept by the rest (FillPipelineDesc)
+    const bool motion = rt && rt->mv && n == 1;
+    if (motion) Transition(rt->mv.Get(), rt->mv_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (rt != bound_rt_ || ds != bound_ds_ || n != bound_samples_ || motion != bound_motion_) {
+        D3D12_CPU_DESCRIPTOR_HANDLE rts[2] = {rh, motion ? Cpu(rtv_heap_.Get(), rt->mv_view, rtv_inc_) : rh};
+        cl_->OMSetRenderTargets(rt ? (motion ? 2 : 1) : 0, rt ? rts : nullptr, FALSE, ds ? &dh : nullptr);
         bound_rt_ = rt;
         bound_ds_ = ds;
         bound_samples_ = n;
+        bound_motion_ = motion;
     }
     return true;
 }
@@ -1831,7 +1943,10 @@ void D3D12Backend::Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect
     DrawFullScreen(EnsureBlitPipeline(o.rtv, o.over, o.samples), cb.gpu, slot, si);
 }
 
-ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash) {
+ID3DBlob* D3D12Backend::Compile(const std::string& src_in, const char* entry, const char* profile, uint64_t& hash) {
+    // with motion vectors the title's shaders write them (shaders.cpp, XBE_MOTION); the define is part of the
+    // source, so the hash and the disk cache keep the two kinds apart
+    const std::string src = motion_ ? "#define XBE_MOTION 1\n" + src_in : src_in;
     // one source can hold several entry points
     uint64_t profile_seed = Hash(profile, std::strlen(profile));
     uint64_t entry_seed = Hash(entry, std::strlen(entry), profile_seed);
@@ -2069,6 +2184,14 @@ void D3D12Backend::FillPipelineDesc(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps,
     d.PrimitiveTopologyType = TopologyType(k.topo);
     d.NumRenderTargets = k.has_rt ? 1 : 0;
     d.RTVFormats[0] = k.has_rt ? DXGI_FORMAT(k.rtfmt) : DXGI_FORMAT_UNKNOWN;
+    if (k.has_rt && k.motion) {
+        // the motion target: written as is by the draws that write depth (opaque geometry), kept by the rest
+        d.NumRenderTargets = 2;
+        d.RTVFormats[1] = kMotionFormat;
+        d.BlendState.IndependentBlendEnable = TRUE;
+        d.BlendState.RenderTarget[1].RenderTargetWriteMask =
+            k.zen && k.zwrite ? UINT8(D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN) : UINT8(0);
+    }
     d.DSVFormat = k.has_ds ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_UNKNOWN;
     d.SampleDesc.Count = std::max(k.samples, 1u);
 }
@@ -2816,9 +2939,15 @@ void FillLightConstants(const State& s, const FixedKey& fk, DrawConstants& c) {
 }
 
 void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages,
-                                   GuestExtent size, DrawConstants& c) {
-    Alloc vc = Upload(sizeof(s.vsc), 256);
+                                   GuestExtent size, DrawConstants& c, uint64_t motion_key) {
+    // with motion vectors: this frame's constants, then the ones the same draw had last frame (or these again: no motion)
+    Alloc vc = Upload(sizeof(s.vsc) * (motion_ ? 2 : 1), 256);
     std::memcpy(vc.cpu, s.vsc.data(), sizeof(s.vsc));
+    if (motion_) {
+        auto prev = motion_prev_.find(motion_key);
+        std::memcpy(static_cast<uint8_t*>(vc.cpu) + sizeof(s.vsc), prev != motion_prev_.end() ? prev->second.data() : s.vsc.data(), sizeof(s.vsc));
+        std::memcpy(motion_cur_[motion_key].data(), s.vsc.data(), sizeof(s.vsc));
+    }
     Alloc dc = Upload(sizeof(DrawConstants), 256);
     FillSurfaceConstants(s, size, sh.prog, c);
     FillFogConstants(s, sh.prog, c);
@@ -2831,6 +2960,15 @@ void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
     if (sh.fixed_transform) {
         FillTransformConstants(s, size, c);
         FillLightConstants(s, sh.fk, c);
+    }
+    // temporal upscaling: the frame's jitter, in clip space of the whole target, for depth-tested draws into a target
+    // with motion only: a full screen pass that copies or filters an already jittered frame would move it again
+    if (taau_ && bound_rt_ && bound_motion_ && k.zen) {
+        const auto j = Jitter(presents_);
+        bound_rt_->jit[0] = j[0];  // what Upscale compensates: the frame shown can be one drawn a present earlier
+        bound_rt_->jit[1] = j[1];
+        c.jitter[0] = 2 * j[0] / float(bound_rt_->w);
+        c.jitter[1] = -2 * j[1] / float(bound_rt_->h);
     }
     std::memcpy(dc.cpu, &c, sizeof(c));
     cl_->SetGraphicsRootConstantBufferView(0, vc.gpu);
@@ -3252,6 +3390,7 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         if (!sh.vs_code || !sh.ps_code) return SkippedDraw(s, prim, count, "no shader");
         BuildPipelineKey(s, a, sh.vh, sh.ph, k);
         k.samples = bound_samples_;
+        k.motion = bound_motion_;
         pso = EnsurePipeline(k, sh.vs_code, sh.ps_code);
     }
     if (!pso) return SkippedDraw(s, prim, count, "no pipeline");
@@ -3261,7 +3400,10 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     GuestExtent size = BoundExtent(bound_rt_ ? s.rt : s.zs);
     DrawConstants c{};
     FillUvRectConstants(s, prim, count, a, sh, stages, c);
-    { PerfScope perf_consts{g_perf.consts}; UploadConstants(s, sh, k, stages, size, c); }
+    {
+        PerfScope perf_consts{g_perf.consts};
+        UploadConstants(s, sh, k, stages, size, c, motion_ ? MotionKey(s, prim, start, count) : 0);
+    }
 
     if (cap_) {
         CaptureDraw(s, prim, count, k, c, stages);
@@ -3337,6 +3479,11 @@ void D3D12Backend::ClearTarget(Target& t, const State& s, const ClearArgs& c, st
         Color(c.color, col);
         for (int i = 0; t.range != 1 && i < 3; i++) col[i] /= t.range;
         cl_->ClearRenderTargetView(rh, col, UINT(rs.size()), rs.data());
+        if (t.mv) {  // a cleared pixel has not moved
+            Transition(t.mv.Get(), t.mv_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            float zero[4] = {0, 0, 0, 0};
+            cl_->ClearRenderTargetView(Cpu(rtv_heap_.Get(), t.mv_view, rtv_inc_), zero, UINT(rs.size()), rs.data());
+        }
     }
     t.drawn = true;
 }
@@ -3980,8 +4127,109 @@ void D3D12Backend::BlitFrame(Target& t) {
     D3D12_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
     cl_->RSSetViewports(1, &vp);
     cl_->RSSetScissorRects(1, &scissor);
+    if (MotionView() && t.mv) {  // XBE_VK_DEBUG_MOTION: the motion target instead, full colour at 1/32 of the view
+        Transition(t.mv.Get(), t.mv_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        Blit(t.mv.Get(), kMotionFormat, uv, {.mul = -16.0f});
+        return;
+    }
+    if (taa_shown_) {  // temporal upscaling: the upscaled frame, at the output resolution
+        Transition(taa_[2].Get(), taa_state_[2], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        Blit(taa_[2].Get(), kHistoryFormat, uv, {.gamma = gamma_});
+        return;
+    }
     Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     Blit(t.res.Get(), t.fmt, uv, {.gamma = gamma_});
+}
+
+bool D3D12Backend::Upscale(Target& t) {
+    const float ratio = 100.0f / float(std::max(app::Get().render_percent, 1u));
+    const uint32_t w = std::max(1u, uint32_t(std::lround(t.w * ratio))), h = std::max(1u, uint32_t(std::lround(t.h * ratio)));
+    if (!taa_views_) {
+        if (free_rtv_.size() < 3) return false;
+        for (uint32_t& v : taa_view_) {
+            v = free_rtv_.back();
+            free_rtv_.pop_back();
+        }
+        taa_views_ = true;
+    }
+    if (!taa_[0] || taa_[0]->GetDesc().Width != w || taa_[0]->GetDesc().Height != h) {
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC td = Texture2DDesc(kHistoryFormat, w, h);
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        D3D12_CLEAR_VALUE cv{};
+        cv.Format = kHistoryFormat;
+        for (int i = 0; i < 3; i++) {
+            if (taa_[i]) CurrentFrame().garbage.push_back(taa_[i]);
+            taa_[i].Reset();
+            taa_state_[i] = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, taa_state_[i], &cv, IID_PPV_ARGS(&taa_[i])))) {
+                taa_[0].Reset();
+                LOG_FIRST(4, "d3d12: taau images %ux%u not created", w, h);
+                return false;
+            }
+            dev_->CreateRenderTargetView(taa_[i].Get(), nullptr, Cpu(rtv_heap_.Get(), taa_view_[i], rtv_inc_));
+        }
+        taa_valid_ = false;
+        LOGI("d3d12: taau %ux%u to %ux%u", t.w, t.h, w, h);
+    }
+    const uint32_t prev = taa_i_, next = taa_i_ ^ 1;
+    Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    Transition(t.mv.Get(), t.mv_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    Transition(taa_[prev].Get(), taa_state_[prev], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    Transition(taa_[next].Get(), taa_state_[next], D3D12_RESOURCE_STATE_RENDER_TARGET);
+    ID3D12Resource* const src[3] = {t.res.Get(), t.mv.Get(), taa_[prev].Get()};
+    const DXGI_FORMAT fmt[3] = {t.fmt, kMotionFormat, kHistoryFormat};
+    // render w h 1/w 1/h; the jitter the target was drawn with; history valid, blend
+    const float cc[12] = {float(t.w), float(t.h), 1.0f / float(t.w), 1.0f / float(t.h), t.jit[0], t.jit[1], 0, 0,
+                          taa_valid_ ? 1.0f : 0.0f, 0.1f, 0, 0};
+    TaaPass(kTaauHlsl, taa_view_[next], w, h, src, fmt, cc, std::size(cc));
+    taa_i_ = next;
+    taa_valid_ = true;
+    Transition(taa_[next].Get(), taa_state_[next], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    Transition(taa_[2].Get(), taa_state_[2], D3D12_RESOURCE_STATE_RENDER_TARGET);
+    ID3D12Resource* const shown[3] = {taa_[next].Get(), nullptr, nullptr};
+    const DXGI_FORMAT sfmt[3] = {kHistoryFormat, kBgra, kBgra};
+    const float sc[4] = {kTaauSharpness, 0, 0, 0};
+    TaaPass(kTaauSharpenHlsl, taa_view_[2], w, h, shown, sfmt, sc, std::size(sc));
+    return true;
+}
+
+// Pass with more constants: hlsl's vs and psmain into the RTV at rtv_slot, src at t0 to t2, p (n floats) at b1
+void D3D12Backend::TaaPass(const char* hlsl, uint32_t rtv_slot, uint32_t w, uint32_t h, ID3D12Resource* const src[3],
+                           const DXGI_FORMAT fmt[3], const float* p, size_t n) {
+    ID3D12PipelineState* pso = EnsurePassPipeline(hlsl, "psmain", kHistoryFormat, -1);
+    if (!pso) return;
+    uint32_t slot = AllocSrvSlots(4);
+    for (int i = 0; i < 4; i++) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Format = i < 3 && src[i] ? fmt[i] : kBgra;
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.Texture2D.MipLevels = 1;
+        dev_->CreateShaderResourceView(i < 3 ? src[i] : nullptr, &sv, Cpu(srv_heap_.Get(), slot + i, srv_inc_));
+    }
+    Alloc cb = Upload(256, 256);
+    std::memcpy(cb.cpu, p, std::min<size_t>(n, 64) * sizeof(float));
+    D3D12_CPU_DESCRIPTOR_HANDLE rh = Cpu(rtv_heap_.Get(), rtv_slot, rtv_inc_);
+    cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
+    SetFullViewport(w, h);
+    DrawFullScreen(pso, cb.gpu, slot);
+    bound_rt_ = bound_ds_ = nullptr;
+}
+
+// XBE_D3D12_DEBUG: the debug layer's stored messages into the log, each message ID the first 4 times
+void D3D12Backend::DrainDebugMessages() {
+    static std::unordered_map<int, int> seen;
+    const UINT64 n = info_q_->GetNumStoredMessages();
+    for (UINT64 i = 0; i < n; i++) {
+        SIZE_T size = 0;
+        if (FAILED(info_q_->GetMessage(i, nullptr, &size)) || !size) continue;
+        std::vector<uint8_t> buf(size);
+        auto* m = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
+        if (FAILED(info_q_->GetMessage(i, m, &size))) continue;
+        if (seen[int(m->ID)]++ < 4) LOGW("d3d12 debug: severity %d id %d: %.*s", int(m->Severity), int(m->ID), int(m->DescriptionByteLength), m->pDescription);
+    }
+    info_q_->ClearStoredMessages();
 }
 
 void D3D12Backend::RenderUi() {
@@ -4266,6 +4514,7 @@ void D3D12Backend::Present(const Surface& front) {
     if (ramp_dirty_) UploadGammaRamp();
     Transition(lut_.Get(), lut_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
+    taa_shown_ = t && taau_ && t->mv && !MotionView() && Upscale(*t);
     uint32_t bi = swap_->GetCurrentBackBufferIndex();
     DrawFrame(t, bi);
     Submit(false);
@@ -4288,6 +4537,7 @@ void D3D12Backend::Present(const Surface& front) {
     if (vis_async_) DeliverVisReports(false);  // ResetFrame may have waited past some
     CountFps();
     if (diag::Perf()) LogPerf();
+    if (info_q_) DrainDebugMessages();
     ApplySettings();
 }
 
@@ -4389,12 +4639,16 @@ void D3D12Backend::ApplySettings() {
     bool remake = ext_ && ext_->Settings();
     if (std::fabs(want - scale_) > 1e-4f || std::fabs(wide - widen_) > 1e-4f || remake) {
         Flush();
-        for (auto& [key, tg] : targets_) (tg.depth ? free_dsv_ : free_rtv_).push_back(tg.view);
+        for (auto& [key, tg] : targets_) {
+            (tg.depth ? free_dsv_ : free_rtv_).push_back(tg.view);
+            if (tg.mv) free_rtv_.push_back(tg.mv_view);
+        }
         targets_.clear();
         scale_ = want;
         widen_ = wide;
         if (ext_) ext_->Reset(*this);
         bound_rt_ = bound_ds_ = nullptr;
+        taa_valid_ = false;
     }
 }
 
