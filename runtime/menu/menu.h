@@ -175,8 +175,9 @@ struct Game {
     Theme theme;
     std::function<void()> backdrop;                                   // over the whole window; null: the theme's bg
     // the title lockup on Home and the first start; returns its bottom edge (canvas units, 0: not said), and Home's
-    // menu starts below it, at y 212 or lower
+    // menu starts lockup_gap below it, at y 212 or lower, but never so low that its last row reaches the hint band
     std::function<float(float x, float y, const char* eyebrow)> lockup;
+    float lockup_gap = 28;
     bool number_upright = false;  // fonts.number: Barlow Condensed Bold Italic, or upright Bold
     float number_px = 76;         // fonts.number's size
     bool* show_fps = nullptr;          // the game's frame rate counter setting

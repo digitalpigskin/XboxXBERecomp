@@ -144,7 +144,8 @@ int Menu(int& focus, const std::vector<Item>& items, bool input, Style style) {
     const Theme& th = T();
     const bool home = style == Style::Home;
     const float x = 48, w = home ? 380 : 520, step = home ? 42 : 44;
-    const float y0 = home ? g_home_y : 106 + 10;
+    // Home: below the lockup, and its panel (6 past the last row) ends 6 above the hint band
+    const float y0 = home ? std::min(g_home_y, kH - kBand - 12 - float(items.size()) * step) : 106 + 10;
     if (input) {
         auto move = [&](int d) {
             for (size_t n = 0; n < items.size(); n++) {
@@ -699,7 +700,7 @@ void OfferScreen(const Game& g, bool input, bool first) {
 void HomeScreen(app::Launcher& l, const Game& g, bool input) {
     const Theme& th = g.theme;
     const float bottom = g.lockup ? g.lockup(48, 44, "Static recompilation") : 0;
-    g_home_y = std::max(212.0f, bottom > 0 ? bottom + 28 : 0);
+    g_home_y = std::max(212.0f, bottom > 0 ? bottom + g.lockup_gap : 0);
     std::vector<Item> items = {{"Play", choose::PlayEnabled(g)}, {g.game_item}};
     for (const HomeItem& it : g.items) items.push_back({it.label, !it.enabled || it.enabled()});
     const int kSettingsItem = int(items.size());
