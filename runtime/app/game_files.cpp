@@ -1,4 +1,4 @@
-// The game in assets: its files, or a disc image (.iso) with this executable's xbe on it. The xbe must be the one
+// The game in assets: its files, or a disc image (.iso or .xiso) with this executable's xbe on it. The xbe must be the one
 // this executable was recompiled from; another release's would run its own data under this code.
 // One implementation serves both platforms: all path and byte work goes through std::filesystem and
 // std::ifstream, and kernel::Disc streams the image (pread/overlapped reads per entry), so a 2 GB .iso is
@@ -169,6 +169,12 @@ bool IsHostArtefactDir(const fs::path& part) {
            name == "hdd" || name == "crashdumps" || name == "settings";
 }
 
+// a disc image by its name: .iso, or .xiso, the name the trimmed-image tools give theirs
+bool IsDiscImageName(const fs::path& path) {
+    const std::string ext = Fold(Utf8(path.extension()));
+    return ext == ".iso" || ext == ".xiso";
+}
+
 bool IsHostArtefactFile(const fs::path& path) {
     std::string name = Fold(Utf8(path.filename()));
     std::string ext = Fold(Utf8(path.extension()));
@@ -203,7 +209,7 @@ uint64_t CountGameFiles(const fs::path& assets) {
             if (IsHostArtefactDir(part)) in_artefact = true;
         if (in_artefact || IsHostArtefactFile(e.path())) continue;
         if (FoldEqual(Utf8(e.path().filename()), IMAGE_XBE)) continue;
-        if (Fold(Utf8(e.path().extension())) == ".iso") continue;
+        if (IsDiscImageName(e.path())) continue;
         count++;
     }
     // the count is advisory, but a walk cut short by an I/O error undercounts; say so
@@ -290,7 +296,7 @@ Search SearchFor(const fs::path& where) {
     if (fs::is_directory(where, ec)) {
         folder = where;
         for (auto& e : fs::directory_iterator(where, ec))
-            if (Fold(Utf8(e.path().extension())) == ".iso" && e.is_regular_file(ec)) isos.push_back(e.path());
+            if (IsDiscImageName(e.path()) && e.is_regular_file(ec)) isos.push_back(e.path());
         std::sort(isos.begin(), isos.end());
     } else if (fs::is_regular_file(where, ec)) {
         if (Fold(Utf8(where.extension())) == ".xbe") folder = where.parent_path();
