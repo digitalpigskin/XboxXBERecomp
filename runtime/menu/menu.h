@@ -1,8 +1,9 @@
 #pragma once
 // The startup menu's building blocks (the Recomp Menu System): a game's menu before the game starts, drawn with
-// ImGui's draw lists on a 960 x 540 canvas scaled to the window. The SDK draws Home, Settings, Graphics, the
-// recommended-settings offer and the exit sequence; a game supplies its look (menu::Theme, a backdrop and a title
-// lockup), its rules for recommended settings, extra Home items and screens of its own, through menu::Game.
+// ImGui's draw lists on a 960 x 540 canvas scaled to the window. The SDK draws Home, Choose Game, the file browser,
+// Settings, Graphics, the recommended-settings offer and the exit sequence; a game supplies its look (menu::Theme, a
+// backdrop and a title lockup), its rules for recommended settings, extra Home items, browse modes and screens of its
+// own, through menu::Game and menu::BrowseMode.
 // A game's GameInfo::launcher calls menu::Frame(launcher, game) every frame.
 #include <imgui.h>
 
@@ -114,8 +115,29 @@ void SaveNow(const char* what);
 
 // ---- screens ----
 // the screen shown: Home, the SDK's own (negative), or a game's (1 and up)
-constexpr int kHome = 0, kSettings = -1, kGraphics = -2, kFirstRun = -3, kDetect = -4;
+constexpr int kHome = 0, kSettings = -1, kGraphics = -2, kFirstRun = -3, kDetect = -4, kChooseGame = -5, kBrowse = -6;
 extern int screen;
+
+// ---- choosing files: the browser, which a pad can drive; the system's dialog is one button away (Y / F3) ----
+// A mode is what a pick is for: the files it shows and what happens to the choice. The game's disc image is the
+// SDK's own mode (Choose Game); a game adds its own, kept alive for as long as the menu runs.
+struct BrowseMode {
+    std::string title, crumb;             // the screen's title and its trail ("Home · Rosters")
+    std::vector<std::string> extensions;  // the files shown, upper case with the dot (".CSV"); none: folders only
+    std::string choose_label;             // an entry atop every folder that chooses the folder itself; "": none
+    std::string help;                     // the panel's line on what to choose
+    std::string history;                  // modes with the same history start in the same last folder
+    std::string dialog_name, dialog_filters;  // the system's dialog: the kind's name and its filters ("csv")
+    bool dialog_save = false;                 // the dialog asks for a file to write
+    // the choice, UTF-8: a file, or a folder through choose_label; from the dialog it may be a file not yet written.
+    // It sets menu::screen to where the menu goes next.
+    std::function<void(const std::string& path, bool from_dialog)> chosen;
+};
+void Browse(const BrowseMode& mode, int back);  // open the browser; B from its list of places goes to `back`
+
+// the game: where it is looked for, and whether it's the release this build is for (app::ProbeGame)
+bool GameFound();
+const std::string& GamePath();  // UTF-8
 
 // recommended settings for a machine, from the game's table of rules
 struct Recommendation {
@@ -157,16 +179,14 @@ struct Game {
     bool* hardware_checked = nullptr;  // the first-start offer has been answered (a game setting)
     Rules rules;
     std::string msaa_text, aniso_text;  // Graphics: what anti-aliasing and texture filtering do in this game
-    // Home: Play, the game's items, Settings, Graphics, Exit
-    std::function<bool()> play_enabled;
-    std::function<std::vector<Line>()> play_status;  // the Play panel's first lines (is the game found)
-    std::function<std::vector<Line>()> play_extra;   // its last lines
-    std::function<void(app::Launcher&)> play;
+    std::string other_release;          // Choose Game: a line for a different release of the game; "": none
+    // Home: Play, Game (choosing it), the game's items, Settings, Graphics, Exit
+    std::string game_item = "Game";                // the label of the entry that chooses the game
+    std::function<std::vector<Line>()> play_extra;  // the Play panel's last lines
     std::vector<HomeItem> items;
-    std::function<void(app::Launcher&)> setup;  // the first call, after the fonts
-    std::function<void(app::Launcher&)> poll;   // every frame, before drawing: finished work, dialog answers
-    std::function<bool()> busy;                 // input waits (a slow step or a system dialog)
-    std::function<bool()> ready;                // the game is found: the first-start offer may open
+    std::function<void(app::Launcher&)> setup;  // the first call, after the fonts and the first look for the game
+    std::function<void(app::Launcher&)> poll;   // every frame, before drawing: the game's finished work
+    std::function<bool()> busy;                 // input waits for a slow step of the game's
     std::function<void(app::Launcher&, int screen, bool input)> draw;  // a screen of the game's (1 and up)
 };
 
