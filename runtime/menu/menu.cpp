@@ -1,6 +1,8 @@
 // The startup menu's building blocks and its shared screens (menu.h): Home, Settings, Graphics, the
-// recommended-settings offer and the exit sequence. Pad, keyboard and mouse all work.
+// recommended-settings offer and the exit sequence; Choose Game and the file browser are in choose.cpp. Pad, keyboard
+// and mouse all work.
 #include "menu/menu.h"
+#include "menu/choose.h"
 
 #include <algorithm>
 #include <cctype>
@@ -690,12 +692,12 @@ void OfferScreen(const Game& g, bool input, bool first) {
     screen = first && chosen == 1 ? kGraphics : first ? kHome : kGraphics;
 }
 
-// ---- Home: Play, the game's items, Settings, Graphics, Exit ----
+// ---- Home: Play, Game, the game's items, Settings, Graphics, Exit ----
 
 void HomeScreen(app::Launcher& l, const Game& g, bool input) {
     const Theme& th = g.theme;
     if (g.lockup) g.lockup(48, 44, "Static recompilation");
-    std::vector<Item> items = {{"Play", !g.play_enabled || g.play_enabled()}};
+    std::vector<Item> items = {{"Play", choose::PlayEnabled(g)}, {g.game_item}};
     for (const HomeItem& it : g.items) items.push_back({it.label, !it.enabled || it.enabled()});
     const int kSettingsItem = int(items.size());
     items.push_back({"Settings"});
@@ -705,15 +707,17 @@ void HomeScreen(app::Launcher& l, const Game& g, bool input) {
     const int chosen = Menu(g_focus_home, items, input, Style::Home);
     const float px = 488, pw = 424;
     if (g_focus_home == 0) {
-        std::vector<Line> lines = g.play_status ? g.play_status() : std::vector<Line>{};
+        std::vector<Line> lines = choose::Lines(g);
         lines.push_back({""});
         lines.push_back({DisplayName() + " · " + ScaleSize(app::Get().render_percent), th.ink, true});
         lines.push_back({"Anti-aliasing " + MsaaName() + " · Frame rate " + (Locked30() ? "30" : "60")});
         if (g.play_extra)
             for (Line& x : g.play_extra()) lines.push_back(std::move(x));
         Panel("Ready to play", lines, px, pw);
+    } else if (g_focus_home == 1) {
+        Panel("Game", choose::Lines(g), px, pw);
     } else if (g_focus_home < kSettingsItem) {
-        const HomeItem& it = g.items[size_t(g_focus_home - 1)];
+        const HomeItem& it = g.items[size_t(g_focus_home - 2)];
         Panel(it.heading, it.lines ? it.lines() : std::vector<Line>{}, px, pw);
     } else if (g_focus_home == kSettingsItem) {
         Panel("Settings", {{LockLine(), th.ink, true}, {FpsLine(), th.ink, true},
@@ -730,9 +734,11 @@ void HomeScreen(app::Launcher& l, const Game& g, bool input) {
     DrawBar({{'A', "Enter", "Select"}});
     if (chosen < 0) return;
     if (chosen == 0) {
-        if (g.play) g.play(l);
+        choose::Play(l);
+    } else if (chosen == 1) {
+        screen = kChooseGame;
     } else if (chosen < kSettingsItem) {
-        const HomeItem& it = g.items[size_t(chosen - 1)];
+        const HomeItem& it = g.items[size_t(chosen - 2)];
         if (it.chosen) it.chosen();
     } else if (chosen == kSettingsItem) {
         screen = kSettings;
@@ -788,10 +794,13 @@ void Frame(app::Launcher& l, const Game& g) {
     g_game = &g;
     if (l.setup) {
         Setup(l);
+        choose::Setup();
         if (g.setup) g.setup(l);
         return;
     }
+    choose::Poll(l);
     if (g.poll) g.poll(l);
+    choose::TakePick(l);
     // the window's close button: the same confirm as Exit; pressed again while it asks, it closes
     if (l.close_requested) {
         l.close_requested = false;
@@ -810,9 +819,9 @@ void Frame(app::Launcher& l, const Game& g) {
     c.s = std::min(c.win_w / kW, c.win_h / kH);
     c.origin = {(c.win_w - kW * c.s) / 2, (c.win_h - kH * c.s) / 2};
 
-    const bool busy = g.busy && g.busy();
+    const bool busy = (g.busy && g.busy()) || choose::Busy();
     // the first start: once the game is found, offer settings for this PC (answered once, remembered)
-    if (g.hardware_checked && !*g.hardware_checked && !g_offered && screen == kHome && (!g.ready || g.ready()))
+    if (g.hardware_checked && !*g.hardware_checked && !g_offered && screen == kHome && GameFound())
         g_offered = true, screen = kFirstRun;
     const bool input = !busy && g_leaving == Leaving::No;
     g_click = input ? g_click_next : 0;
@@ -826,12 +835,14 @@ void Frame(app::Launcher& l, const Game& g) {
     case kGraphics: GraphicsScreen(g, input); break;
     case kFirstRun: OfferScreen(g, input, true); break;
     case kDetect: OfferScreen(g, input, false); break;
+    case kChooseGame: choose::GameScreen(g, input); break;
+    case kBrowse: choose::BrowserScreen(l, input); break;
     default:
         if (g.draw) g.draw(l, screen, input);
         break;
     }
     DrawToast();
-    ExitDialog(l, !(g.busy && g.busy()));  // again: a screen may have started a slow step this frame
+    ExitDialog(l, !((g.busy && g.busy()) || choose::Busy()));  // again: a screen may have started a slow step this frame
     ImGui::End();
 }
 
