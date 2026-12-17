@@ -300,7 +300,9 @@ void Setup() {
     else g_probe = {app::GameMatch::None, {}, "no game chosen"};
 }
 
-void Poll(app::Launcher&) {
+void Poll(app::Launcher& l) {
+    // a file or folder dropped on the window, on any screen: taken as the game, as if chosen in the browser
+    if (!l.dropped.empty() && !Probing() && !g_pick) GameMode().chosen(l.dropped, true);
     if (g_probing.valid() && g_probing.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         g_probe = g_probing.get();
         LOGR("launcher: %s: %s", g_where.c_str(), g_probe.what.c_str());
@@ -334,10 +336,13 @@ std::vector<Line> Lines(const Game& g) {
     case app::GameMatch::This: l.push_back({"Ready: " + g_probe.what, th.good, true}); break;
     case app::GameMatch::Other: l.push_back({"A different release of the game", th.warn, true}); break;
     case app::GameMatch::Incomplete: l.push_back({"The game's data files are missing", th.warn, true}); break;
-    case app::GameMatch::None: l.push_back({busy ? "Checking..." : "No game found here", busy ? th.ink : th.bad, true}); break;
+    case app::GameMatch::None:
+        l.push_back({busy ? "Checking..." : g_probe.fix.empty() ? "No game found here" : g_probe.what, busy ? th.ink : th.bad, true});
+        break;
     }
     l.push_back({ShortPath(app::Utf8(g_probe.name.empty() ? app::PathFromUtf8(g_where) : g_probe.name))});
     if (g_probe.match == app::GameMatch::Other && !g.other_release.empty()) l.push_back({g.other_release});
+    if (!busy && g_probe.match == app::GameMatch::None && !g_probe.fix.empty()) l.push_back({g_probe.fix});
     if (g_probe.match == app::GameMatch::Incomplete)
         l.push_back({"Only default.xbe is here. Choose the disc image instead, or extract all of the disc's files."});
     return l;
