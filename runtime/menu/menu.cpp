@@ -1,0 +1,893 @@
+// The startup menu's building blocks and its shared screens (menu.h): Home, Settings, Graphics, the
+// recommended-settings offer and the exit sequence; Choose Game and the file browser are in choose.cpp. Pad, keyboard
+// and mouse all work.
+#include "menu/menu.h"
+#include "menu/choose.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cfloat>
+#include <cmath>
+
+#include "core/log.h"
+
+namespace menu {
+
+Canvas canvas;
+Fonts fonts;
+int screen = kHome;
+
+namespace {
+
+Canvas& c = canvas;
+const Game* g_game = nullptr;  // the game being drawn, for the theme
+const Theme kFallback{};
+
+int g_dir = 1;                     // the direction of the last choice: -1 from left, else +1 (A, a click, right)
+char g_click_next = 0, g_click = 0;  // a click on a hint presses that button: seen by the next frame's input
+bool g_dialog_up = false;          // a dialog draws its own hints; the screen under it draws none
+double g_saved_at = -10;           // "Saved": shown at the top right for a moment after a setting changes
+
+const Theme& T() { return g_game ? g_game->theme : kFallback; }
+
+}  // namespace
+
+const Theme& CurrentTheme() { return T(); }
+
+// ---- drawing ----
+
+ImU32 Alpha(ImU32 col, float a) {
+    return (col & 0x00FFFFFFu) | (ImU32(std::clamp(a, 0.f, 1.f) * float(col >> 24) + 0.5f) << 24);
+}
+
+void Text(ImFont* f, float px, float x, float y, ImU32 col, const std::string& t, float wrap) {
+    c.dl->AddText(f, c.S(px), c.P(x, y), col, t.c_str(), nullptr, c.S(wrap));
+}
+
+float TextWidth(ImFont* f, float px, const std::string& t) { return f->CalcTextSizeA(px, FLT_MAX, 0, t.c_str()).x; }
+
+float WrappedHeight(ImFont* f, float px, const std::string& t, float wrap) {
+    return f->CalcTextSizeA(px, FLT_MAX, wrap, t.c_str()).y;
+}
+
+std::string Upper(std::string s) {
+    for (char& ch : s) ch = char(std::toupper(uint8_t(ch)));
+    return s;
+}
+
+// One mesh of rings around the centre, its alpha falling as (1 - r)^2 and blended between rings by the GPU, so
+// there is no rim and no banding: stacked translucent ellipses showed both on a large, faint glow. About 1,500
+// vertices, where stacked shapes took tens of thousands.
+void Glow(ImVec2 centre, ImVec2 radius, ImU32 col, float strength) {
+    constexpr int kRings = 24, kSeg = 64;
+    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+    c.dl->PrimReserve(kSeg * 3 + (kRings - 1) * kSeg * 6, 1 + kRings * kSeg);
+    const unsigned base = c.dl->_VtxCurrentIdx;
+    c.dl->PrimWriteVtx(centre, uv, Alpha(col, strength));
+    for (int r = 1; r <= kRings; r++) {
+        const float t = float(r) / kRings, a = strength * (1 - t) * (1 - t);
+        for (int k = 0; k < kSeg; k++) {
+            const float ang = 6.2831853f * float(k) / kSeg;
+            c.dl->PrimWriteVtx({centre.x + radius.x * t * std::cos(ang), centre.y + radius.y * t * std::sin(ang)}, uv,
+                               Alpha(col, a));
+        }
+    }
+    auto ring = [&](int r, int k) { return ImDrawIdx(base + 1 + unsigned((r - 1) * kSeg + k % kSeg)); };
+    for (int k = 0; k < kSeg; k++) {
+        c.dl->PrimWriteIdx(ImDrawIdx(base));
+        c.dl->PrimWriteIdx(ring(1, k));
+        c.dl->PrimWriteIdx(ring(1, k + 1));
+    }
+    for (int r = 1; r < kRings; r++)
+        for (int k = 0; k < kSeg; k++) {
+            const ImDrawIdx a0 = ring(r, k), a1 = ring(r, k + 1), b0 = ring(r + 1, k), b1 = ring(r + 1, k + 1);
+            for (ImDrawIdx i : {a0, b0, b1, a0, b1, a1}) c.dl->PrimWriteIdx(i);
+        }
+}
+
+float Tracked(ImFont* f, float px, float x, float y, ImU32 col, const std::string& t, float tracking) {
+    // a letter at a time (UTF-8 sequences kept whole), so the spacing goes between letters
+    for (size_t i = 0; i < t.size();) {
+        size_t n = 1;
+        while (i + n < t.size() && (uint8_t(t[i + n]) & 0xC0) == 0x80) n++;
+        const std::string one = t.substr(i, n);
+        Text(f, px, x, y, col, one);
+        x += TextWidth(f, px, one) + px * tracking;
+        i += n;
+    }
+    return x;
+}
+
+void Eyebrow(float x, float y, const std::string& t, ImU32 col) {
+    const ImU32 ink = col ? col : T().ink_faint;
+    // no tracking: the whole string at once, as before (a theme without it draws exactly the same)
+    if (T().eyebrow_tracking <= 0) Text(fonts.title, kEyebrowPx, x, y, ink, Upper(t));
+    else Tracked(fonts.title, kEyebrowPx, x, y, ink, Upper(t), T().eyebrow_tracking);
+}
+
+void DrawTitle(const std::string& title, const std::string& crumb) {
+    Text(fonts.title, kTitlePx, 48, 36, T().ink, Upper(title));
+    if (!crumb.empty()) Eyebrow(48 + TextWidth(fonts.title, kTitlePx, Upper(title)) + 14, 62, crumb);
+}
+
+namespace {
+
+// a key cap: a rounded pill with a letter, or "<>" for left and right (drawn, the font has no arrows)
+float KeyCap(float x, float cy, const std::string& t, bool primary, bool draw = true) {
+    const Theme& th_ = T();
+    const float h = 22, px = 14;
+    const bool arrows = t == "<>" || t == "<->";
+    const float w = arrows ? 34 : std::max(h, TextWidth(fonts.title, px, t) + 14);
+    if (!draw) return w;
+    const ImVec2 a = c.P(x, cy - h / 2), b = c.P(x + w, cy + h / 2);
+    c.dl->AddRectFilled(a, b, primary ? th_.accent : th_.raised, c.S(h / 2));
+    if (!primary) c.dl->AddRect(a, b, th_.hairline, c.S(h / 2), 0, c.S(1));
+    const ImU32 ink = primary ? th_.accent_ink : th_.ink;
+    if (t == "<>") {  // the pad's left and right: two filled triangles
+        const float m = x + w / 2;
+        c.dl->AddTriangleFilled(c.P(m - 3, cy - 5), c.P(m - 3, cy + 5), c.P(m - 10, cy), ink);
+        c.dl->AddTriangleFilled(c.P(m + 3, cy - 5), c.P(m + 3, cy + 5), c.P(m + 10, cy), ink);
+    } else if (t == "<->") {  // the keyboard's arrow keys: two line arrows
+        const float m = x + w / 2, th = c.S(1.5f);
+        c.dl->AddLine(c.P(m - 12, cy), c.P(m - 3, cy), ink, th);
+        c.dl->AddLine(c.P(m - 12, cy), c.P(m - 8, cy - 4), ink, th);
+        c.dl->AddLine(c.P(m - 12, cy), c.P(m - 8, cy + 4), ink, th);
+        c.dl->AddLine(c.P(m + 3, cy), c.P(m + 12, cy), ink, th);
+        c.dl->AddLine(c.P(m + 12, cy), c.P(m + 8, cy - 4), ink, th);
+        c.dl->AddLine(c.P(m + 12, cy), c.P(m + 8, cy + 4), ink, th);
+    } else {
+        Text(fonts.title, px, x + (w - TextWidth(fonts.title, px, t)) / 2, cy - px * 0.62f, ink, t);
+    }
+    return w;
+}
+
+}  // namespace
+
+void DrawBar(std::initializer_list<Hint> hints, bool dialog) {
+    if (g_dialog_up && !dialog) return;
+    const Theme& th = T();
+    const float top = c.win_h - c.S(kBand);
+    c.dl->AddRectFilled({0, top}, {c.win_w, c.win_h}, Alpha(th.bg, 0.7f));
+    c.dl->AddLine({0, top}, {c.win_w, top}, th.hairline, 1.0f);
+    const float cy = (top - c.origin.y) / c.s + 24, ly = cy + 13;  // canvas units
+    float x = 48;
+    bool first = true;
+    for (const Hint& h : hints) {
+        const std::string pad = h.button == '<' ? "<>" : std::string(1, h.button);
+        const std::string key = h.key ? h.key : "";
+        float keys_w = KeyCap(0, 0, pad, false, false);
+        if (!key.empty()) keys_w += 14 + KeyCap(0, 0, key, false, false);
+        const float label_w = TextWidth(fonts.medium, kCaptionPx, h.label), w = std::max(keys_w, label_w);
+        const ImVec2 ha = c.P(x - 6, cy - 16), hb = c.P(x + w + 6, ly + 16);
+        if (h.button != '<' && ImGui::IsMouseHoveringRect(ha, hb, false)) {
+            c.dl->AddRectFilled(ha, hb, Alpha(th.ink, 0.08f), c.S(6));
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) g_click_next = h.button;
+        }
+        float kx = x + (w - keys_w) / 2;
+        kx += KeyCap(kx, cy, pad, first);
+        if (!key.empty()) {
+            Text(fonts.body, kCaptionPx, kx + 4, cy - 8, Alpha(th.ink_faint, 0.7f), "/");
+            KeyCap(kx + 14, cy, key, first);
+        }
+        Text(fonts.medium, kCaptionPx, x + (w - label_w) / 2, ly, th.ink_faint, h.label);
+        x += w + 28;
+        first = false;
+    }
+}
+
+int Dir() { return g_dir; }
+
+float g_home_y = 212;  // Home's first row: below the game's lockup
+
+int Menu(int& focus, const std::vector<Item>& items, bool input, Style style) {
+    const Theme& th = T();
+    const bool home = style == Style::Home;
+    const float x = 48, w = home ? 380 : 520, step = home ? 42 : 44;
+    // Home: below the lockup, and its panel (6 past the last row) ends 6 above the hint band
+    const float y0 = home ? std::min(g_home_y, kH - kBand - 12 - float(items.size()) * step) : 106 + 10;
+    if (input) {
+        auto move = [&](int d) {
+            for (size_t n = 0; n < items.size(); n++) {
+                focus = int((focus + d + int(items.size())) % int(items.size()));
+                if (items[size_t(focus)].enabled) break;
+            }
+        };
+        if (Key({ImGuiKey_UpArrow, ImGuiKey_GamepadDpadUp, ImGuiKey_GamepadLStickUp})) move(-1);
+        if (Key({ImGuiKey_DownArrow, ImGuiKey_GamepadDpadDown, ImGuiKey_GamepadLStickDown})) move(1);
+    }
+    if (!items[size_t(focus)].enabled)
+        for (size_t i = 0; i < items.size(); i++)
+            if (items[i].enabled) {
+                focus = int(i);
+                break;
+            }
+    int chosen = -1;
+    g_dir = 1;
+    for (size_t i = 0; input && i < items.size(); i++) {
+        const float y = y0 + float(i) * step;
+        if (!items[i].enabled || !ImGui::IsMouseHoveringRect(c.P(x, y), c.P(x + w, y + step - 4), false)) continue;
+        if (ImGui::GetIO().MouseDelta.x != 0 || ImGui::GetIO().MouseDelta.y != 0) focus = int(i);
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) focus = chosen = int(i);
+    }
+    if (!home) {
+        const float ph = float(items.size()) * step + 16;
+        c.dl->AddRectFilled(c.P(x - 10, y0 - 10), c.P(x + w + 10, y0 - 10 + ph), th.surface, c.S(12));
+        c.dl->AddRect(c.P(x - 10, y0 - 10), c.P(x + w + 10, y0 - 10 + ph), th.hairline, c.S(12), 0, c.S(1));
+    }
+    for (size_t i = 0; i < items.size(); i++) {
+        const float y = y0 + float(i) * step;
+        const bool f = focus == int(i);
+        const ImVec2 a = c.P(x, y), b = c.P(x + w, y + step - 4);
+        if (f) {
+            c.dl->AddRectFilled(a, b, th.raised, c.S(6));
+            c.dl->AddRect(a, b, Alpha(th.accent, 0.25f), c.S(6), 0, c.S(1));
+            c.dl->AddRectFilled(c.P(x, y + 8), c.P(x + 4, y + step - 12), th.accent, c.S(2));
+        }
+        const ImU32 col = !items[i].enabled ? Alpha(th.ink_faint, 0.45f) : f ? th.ink : home ? th.ink_faint : th.ink;
+        if (home) {
+            Text(fonts.title, kMenuPx, x + (f ? 24 : 16), y + (step - 4 - kMenuPx) / 2 - 1, col, Upper(items[i].label));
+            continue;
+        }
+        const float ty = y + (step - 4 - kRowPx) / 2 - 1;
+        Text(fonts.medium, kRowPx, x + 20, ty, col, items[i].label);
+        if (!items[i].value.empty()) {
+            const std::string& v = items[i].value;
+            const float vw = TextWidth(fonts.medium, kRowPx, v), vx = x + w - 20 - vw - (f ? 18 : 0);
+            Text(fonts.medium, kRowPx, vx, ty, f ? th.accent : th.ink_faint, v);
+            if (f) {
+                const float cy = y + (step - 4) / 2;
+                c.dl->AddTriangleFilled(c.P(vx - 8, cy - 5), c.P(vx - 8, cy + 5), c.P(vx - 15, cy), th.ink_faint);
+                c.dl->AddTriangleFilled(c.P(x + w - 30, cy - 5), c.P(x + w - 30, cy + 5), c.P(x + w - 23, cy), th.ink_faint);
+            }
+        }
+    }
+    if (input && chosen < 0 && (KeyOnce({ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_GamepadFaceDown}) || Clicked('A')))
+        chosen = focus;
+    if (input && chosen < 0 && !items[size_t(focus)].value.empty()) {
+        if (Key({ImGuiKey_LeftArrow, ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadLStickLeft})) chosen = focus, g_dir = -1;
+        else if (Key({ImGuiKey_RightArrow, ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickRight})) chosen = focus;
+    }
+    if (chosen >= 0 && !items[size_t(chosen)].enabled) chosen = -1;
+    return chosen;
+}
+
+void Panel(const std::string& heading, const std::vector<Line>& lines, float x, float w) {
+    const Theme& th = T();
+    const float pad = 22, wrap = w - 2 * pad, top_limit = 96;
+    float h = pad + 22;
+    for (const Line& l : lines) {
+        if (l.text.empty()) h += 8;
+        else h += WrappedHeight(l.bold ? fonts.medium : fonts.body, l.bold ? 18 : kBodyPx, l.text, wrap) + 6;
+    }
+    h = std::min(h + pad - 6, kPanelBottom - top_limit);
+    const float y = kPanelBottom - h;
+    c.dl->AddRectFilled(c.P(x + 4, y + 14), c.P(x + w + 4, y + h + 18), IM_COL32(0, 0, 0, 60), c.S(14));
+    c.dl->AddRectFilled(c.P(x, y), c.P(x + w, y + h), th.surface, c.S(12));
+    c.dl->AddRect(c.P(x, y), c.P(x + w, y + h), th.hairline, c.S(12), 0, c.S(1));
+    Eyebrow(x + pad, y + pad - 2, heading);
+    float ty = y + pad + 22;
+    for (const Line& l : lines) {
+        if (l.text.empty()) {
+            ty += 8;
+            continue;
+        }
+        ImFont* f = l.bold ? fonts.medium : fonts.body;
+        const float px = l.bold ? 18 : kBodyPx;
+        const float lh = WrappedHeight(f, px, l.text, wrap);
+        if (ty + lh > y + h - pad + 4) {
+            Text(fonts.body, kBodyPx, x + pad, ty, th.ink_faint, "...");
+            break;
+        }
+        const ImU32 col = l.col ? l.col : th.ink_faint;
+        Text(f, px, x + pad, ty, col == th.ink_faint && l.bold ? th.ink : col, l.text, wrap);
+        ty += lh + 6;
+    }
+}
+
+// ---- input ----
+
+bool Key(std::initializer_list<ImGuiKey> keys) {
+    for (ImGuiKey k : keys)
+        if (ImGui::IsKeyPressed(k, true)) return true;
+    return false;
+}
+
+bool KeyOnce(std::initializer_list<ImGuiKey> keys) {
+    for (ImGuiKey k : keys)
+        if (ImGui::IsKeyPressed(k, false)) return true;
+    return false;
+}
+
+bool Clicked(char button) { return g_click == button; }
+
+bool Back(bool input) { return input && (KeyOnce({ImGuiKey_Escape, ImGuiKey_Backspace, ImGuiKey_GamepadFaceRight}) || Clicked('B')); }
+
+// Settings are written to the settings file as soon as one changes, so a change holds however the menu is left
+// (Play, Exit or closing the window). The host reads them when the game starts, so they apply from the next Play.
+void SaveNow(const char* what) {
+    app::Save();
+    LOGR("launcher: %s, saved", what);
+    g_saved_at = ImGui::GetTime();
+}
+
+Recommendation Recommend(const Rules& rules, const app::Hardware& hw) {
+    using G = app::Hardware::Gpu;
+    using M = Rule::Machine;
+    Recommendation r;
+    r.basis = rules.no_match;
+    for (const Rule& row : rules.rows) {
+        bool match = false;
+        switch (row.machine) {
+        case M::SteamDeck: match = hw.steam_deck; break;
+        case M::Discrete: match = !hw.steam_deck && hw.gpu == G::Discrete; break;
+        case M::Integrated: match = !hw.steam_deck && hw.gpu == G::Integrated; break;
+        case M::Any: match = true; break;
+        }
+        if (!match || hw.gpu_mib < row.min_gpu_mib || (row.max_display_h && hw.display_h > row.max_display_h)) continue;
+        r = row.values;
+        break;
+    }
+    if (rules.low_ram_mib && hw.ram_mib && hw.ram_mib < rules.low_ram_mib)
+        r.msaa = std::min<uint32_t>(r.msaa, rules.low_ram_max_msaa);
+    return r;
+}
+
+namespace {
+
+// ---- the shared settings ----
+
+const std::vector<uint32_t> kScales = {50, 75, 100, 125, 150, 200};
+const std::vector<uint32_t> kMsaa = {0, 2, 4, 8};
+const std::vector<uint32_t> kAniso = {0, 2, 4, 8, 16};
+int g_focus_home = 0, g_focus_settings = 0, g_focus_graphics = 0;
+
+bool D3D12Chosen() { return app::Get().renderer == "d3d12"; }
+bool Locked30() { return app::Get().frame_lock == 30; }
+bool ShowFps() { return g_game && g_game->show_fps && *g_game->show_fps; }
+std::string OnOff(bool on) { return on ? "On" : "Off"; }
+std::string RendererLine() { return std::string("Renderer: ") + (D3D12Chosen() ? "Direct3D 12" : "Vulkan"); }
+std::string FpsLine() { return std::string("Frame rate counter: ") + (ShowFps() ? "On" : "Off"); }
+std::string LockLine() { return std::string("Frame rate: ") + (Locked30() ? "30" : "60"); }
+
+std::string ModeName(app::DisplayMode m) {
+    return m == app::DisplayMode::Fullscreen ? "Fullscreen" : m == app::DisplayMode::Windowed ? "Window" : "Borderless";
+}
+std::string DisplayName() { return ModeName(app::Get().display_mode); }
+std::string DisplayLine() { return "Display: " + DisplayName(); }
+// the size the game is drawn at for a render scale: the output's pixel height times the scale, at the shape of the
+// picture the game draws (16:9 at full width on a widescreen output, else 4:3), rounded to even as the renderer does
+std::string ScaleSize(uint32_t percent) {
+    app::Mode px = app::OutputPixels();
+    uint32_t h = uint32_t(px.height * (percent / 100.0f) + 0.5f) & ~1u;
+    float aspect = app::Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
+    uint32_t w = uint32_t(h * aspect + 0.5f) & ~1u;
+    return std::to_string(w) + " \xC3\x97 " + std::to_string(h);  // U+00D7, in the fonts
+}
+std::string ScaleName(uint32_t percent) { return std::to_string(percent) + "% (" + ScaleSize(percent) + ")"; }
+std::string ScaleLine() { return "Render scale: " + ScaleName(app::Get().render_percent); }
+// aspect_ratio: auto follows the output (16:9 on one 3:2 or wider, else 4:3); 16:9 and 4:3 set it. Other values
+// from the settings file (16:10, 21:9, 32:9) are shown as they are, and the next select goes back to Auto.
+std::string ShapeName() {
+    const std::string& a = app::Get().aspect_ratio;
+    if (a == "auto") return std::string("Auto (") + (app::Widescreen() ? "16:9" : "4:3") + ")";
+    return a;
+}
+std::string ShapeLine() { return "Picture shape: " + ShapeName(); }
+void StepShape() {
+    static const char* kShapes[] = {"auto", "16:9", "4:3"};
+    std::string& a = app::Get().aspect_ratio;
+    int i = 0;
+    while (i < 3 && a != kShapes[i]) i++;
+    a = kShapes[i == 3 ? 0 : (i + 3 + g_dir) % 3];
+}
+std::string MsaaWords(uint32_t m) { return m >= 2 ? std::to_string(m) + "x MSAA" : "Off"; }
+std::string AnisoWords(uint32_t a) { return a >= 2 ? std::to_string(a) + "x" : "Game default"; }
+std::string MsaaName() { return MsaaWords(app::Get().msaa); }
+std::string MsaaLine() { return "Anti-aliasing: " + MsaaName(); }
+std::string AnisoName() { return AnisoWords(app::Get().aniso); }
+std::string AnisoLine() { return "Texture filtering: " + AnisoName(); }
+std::string VsyncLine() { return std::string("V-sync: ") + (app::Get().vsync ? "On" : "Off"); }
+
+const Line& SavedNote() {
+    static const Line kSavedNote{"Saved as soon as you change it, and used when you press Play."};
+    return kSavedNote;
+}
+
+// the value before or after cur in a list, in the direction of the last choice
+uint32_t StepOf(const std::vector<uint32_t>& list, uint32_t cur, uint32_t fallback) {
+    for (size_t i = 0; i < list.size(); i++)
+        if (list[i] == cur) return list[(i + list.size() + size_t(g_dir)) % list.size()];
+    return fallback;
+}
+
+app::Hardware g_hw;      // the machine, read when an offer of settings is first drawn
+bool g_hw_read = false;
+bool g_offered = false;  // the first-start offer was shown this session
+
+// Display mode, picture shape, render scale, anti-aliasing, texture filtering and v-sync: the host's display settings.
+void GraphicsScreen(const Game& g, bool input) {
+    const Theme& th = g.theme;
+    DrawTitle("Graphics");
+    app::Settings& st = app::Get();
+    std::vector<Item> items = {{"Display mode", true, DisplayName()},       {"Picture shape", true, ShapeName()},
+                               {"Render scale", true, ScaleName(st.render_percent)}, {"Anti-aliasing", true, MsaaName()},
+                               {"Texture filtering", true, AnisoName()},    {"V-sync", true, st.vsync ? "On" : "Off"},
+                               {"Detect again"}};
+    enum { kDisplay, kShape, kScale, kMsaaRow, kAnisoRow, kVsync, kDetectRow };
+    const int chosen = Menu(g_focus_graphics, items, input);
+    switch (g_focus_graphics) {
+    case kDisplay:
+        Panel("Display mode", {{DisplayName(), th.ink, true}, {""},
+                               {"Borderless fills the screen in a window without edges and switches away quickly. "
+                                "Fullscreen takes over the display. Window opens a resizable window."}, {""}, SavedNote()});
+        break;
+    case kShape:
+        Panel("Picture shape", {{ShapeName() + (st.aspect_ratio == "auto" ? " (default)" : ""), th.ink, true}, {""},
+                                {"Auto plays widescreen on a widescreen display and 4:3 on an older, squarer one. "
+                                 "4:3 is the original framing, with bars at the sides. 16:9 plays widescreen on any "
+                                 "display, with bars above and below on a squarer one."},
+                                {""}, SavedNote()});
+        break;
+    case kScale:
+        Panel("Render scale", {{ScaleSize(st.render_percent), th.ink, true}, {""},
+                               {"The game is drawn at this size, a share of your screen's height, then fitted to it. "
+                                "100% matches your display. Higher is sharper and costs more of the graphics card; "
+                                "lower is faster."},
+                               {""}, SavedNote()});
+        break;
+    case kMsaaRow:
+        Panel("Anti-aliasing", {{MsaaName() + (st.msaa < 2 ? " (default)" : ""), th.ink, true}, {""},
+                                {g.msaa_text}, {""}, SavedNote()});
+        break;
+    case kAnisoRow:
+        Panel("Texture filtering", {{AnisoName() + (st.aniso < 2 ? " (default)" : ""), th.ink, true}, {""},
+                                    {g.aniso_text}, {""}, SavedNote()});
+        break;
+    case kDetectRow:
+        Panel("Detect again", {{"Recommended settings", th.ink, true}, {""},
+                               {"Checks this PC again and shows what it would change. Nothing changes until you "
+                                "choose Apply."}});
+        break;
+    default:
+        Panel("V-sync", {{st.vsync ? "On (default)" : "Off", th.ink, true}, {""},
+                         {"On shows each frame in step with your display, so the picture never tears. Off can "
+                          "tear, for a little less input delay."},
+                         {""}, SavedNote()});
+        break;
+    }
+    DrawBar({{'<', "<->", "Change"}, {'B', "Esc", "Back"}});
+    switch (chosen) {
+    case kDisplay: {
+        static const app::DisplayMode kModes[] = {app::DisplayMode::Borderless, app::DisplayMode::Fullscreen,
+                                                  app::DisplayMode::Windowed};
+        int i = 0;
+        while (i < 2 && kModes[i] != st.display_mode) i++;
+        st.display_mode = kModes[(i + 3 + g_dir) % 3];
+        SaveNow(("display " + DisplayName()).c_str());
+        break;
+    }
+    case kScale: st.render_percent = StepOf(kScales, st.render_percent, 100); SaveNow(ScaleLine().c_str()); break;
+    case kMsaaRow: st.msaa = StepOf(kMsaa, st.msaa, 0); SaveNow(MsaaLine().c_str()); break;
+    case kAnisoRow: st.aniso = StepOf(kAniso, st.aniso, 0); SaveNow(AnisoLine().c_str()); break;
+    case kVsync: st.vsync = !st.vsync; SaveNow(VsyncLine().c_str()); break;
+    case kShape: StepShape(); SaveNow(ShapeLine().c_str()); break;
+    case kDetectRow:
+        if (g_dir > 0) g_hw_read = false, screen = kDetect;  // read the machine again
+        break;
+    default: break;
+    }
+    if (Back(input)) screen = kHome;
+}
+
+// The renderer (Windows only: Vulkan, the default, or Direct3D 12), the frame rate (60, or locked to 30 by showing
+// every second frame), the frame rate counter, and texture packs.
+void SettingsScreen(const Game& g, bool input) {
+    const Theme& th = g.theme;
+    DrawTitle("Settings");
+    app::Settings& st = app::Get();
+    std::vector<Item> items;
+#if defined(_WIN32)
+    const int kRenderer = int(items.size());
+    items.push_back({"Renderer", true, D3D12Chosen() ? "Direct3D 12" : "Vulkan"});
+#else
+    const int kRenderer = -2;  // never a menu index, nor Menu's -1 for "nothing chosen"
+#endif
+    const int kLock = int(items.size());
+    items.push_back({"Frame rate", true, Locked30() ? "30" : "60"});
+    const int kFps = int(items.size());
+    items.push_back({"Frame rate counter", true, OnOff(ShowFps())});
+    const int kPack = int(items.size());
+    items.push_back({"Texture pack", true, OnOff(st.texture_pack)});
+    const int kDump = int(items.size());
+    items.push_back({"Dump textures", true, OnOff(st.texture_dump)});
+    const int chosen = Menu(g_focus_settings, items, input);
+    if (g_focus_settings == kRenderer)
+        Panel("Renderer", {{D3D12Chosen() ? "Direct3D 12" : "Vulkan (default)", th.ink, true},
+                           {""},
+                           {"Vulkan is the tested renderer. Direct3D 12 still lacks some of its fixes, so a few "
+                            "scenes can look different. HDR output works only with Direct3D 12."},
+                           {""},
+                           {"If the chosen renderer can't start, the game uses the other one."},
+                           {""},
+                           SavedNote()});
+    else if (g_focus_settings == kLock)
+        Panel("Frame rate", {{Locked30() ? "30" : "60 (default)", th.ink, true},
+                             {""},
+                             {"At 30 the game still runs at full speed and only every second frame is drawn, "
+                              "which halves the work for the graphics card. Use it if the game can't hold 60 "
+                              "at your resolution."},
+                             {""},
+                             SavedNote()});
+    else if (g_focus_settings == kFps)
+        Panel("Frame rate counter", {{ShowFps() ? "On" : "Off (default)", th.ink, true},
+                                     {""},
+                                     {"Shows a small frame rate readout in the top right corner of the game."},
+                                     {""},
+                                     SavedNote()});
+    else if (g_focus_settings == kPack)
+        Panel("Texture pack", {{st.texture_pack ? "On" : "Off (default)", th.ink, true},
+                               {""},
+                               {"Draws replacement images from the textures folder in place of the game's own, where "
+                                "a pack has one."},
+                               {""},
+                               SavedNote()});
+    else
+        Panel("Dump textures", {{st.texture_dump ? "On" : "Off (default)", th.ink, true},
+                                {""},
+                                {"Writes each of the game's textures to textures/dump as it is first drawn, for "
+                                 "making a pack. Leave it off to play."},
+                                {""},
+                                SavedNote()});
+    DrawBar({{'<', "<->", "Change"}, {'B', "Esc", "Back"}});
+    if (chosen == kRenderer) {
+        st.renderer = D3D12Chosen() ? "vulkan" : "d3d12";
+        SaveNow(("renderer " + st.renderer).c_str());
+    } else if (chosen == kLock) {
+        st.frame_lock = Locked30() ? 60 : 30;
+        SaveNow(LockLine().c_str());
+    } else if (chosen == kFps) {
+        if (g.show_fps) *g.show_fps = !*g.show_fps;
+        SaveNow(FpsLine().c_str());
+    } else if (chosen == kPack) {
+        st.texture_pack = !st.texture_pack;
+        SaveNow(st.texture_pack ? "texture pack on" : "texture pack off");
+    } else if (chosen == kDump) {
+        st.texture_dump = !st.texture_dump;
+        SaveNow(st.texture_dump ? "texture dump on" : "texture dump off");
+    }
+    if (Back(input)) screen = kHome;
+}
+
+// ---- the exit sequence: a confirm, then a short fade to black, then the menu closes ----
+
+enum class Leaving { No, Asking, Fading };
+Leaving g_leaving = Leaving::No;
+int g_leave_focus = 0;  // 0 Exit, 1 Stay
+double g_fade_from = 0;
+int g_asked_frame = -1;  // the frame the confirm opened: the press that opened it doesn't answer it
+
+void Ask() { g_leaving = Leaving::Asking, g_leave_focus = 0, g_asked_frame = ImGui::GetFrameCount(); }
+
+// the confirm over the current screen; true while it is up
+bool ExitDialog(app::Launcher& l, bool input) {
+    if (g_leaving == Leaving::No) return false;
+    const Theme& th = T();
+    input = input && ImGui::GetFrameCount() != g_asked_frame;
+    c.dl->AddRectFilled({0, 0}, {c.win_w, c.win_h}, th.scrim);
+    if (g_leaving == Leaving::Fading) {
+        const double t = (ImGui::GetTime() - g_fade_from) / 0.5;
+        c.dl->AddRectFilled({0, 0}, {c.win_w, c.win_h}, IM_COL32(0, 0, 0, int(std::clamp(t, 0.0, 1.0) * 255)));
+        if (t >= 1.0) l.Quit();
+        return true;
+    }
+    const float w = 400, h = 170, x = (kW - w) / 2, y = (kH - kBand - h) / 2;
+    c.dl->AddRectFilled(c.P(x, y), c.P(x + w, y + h), th.surface, c.S(12));
+    c.dl->AddRect(c.P(x, y), c.P(x + w, y + h), th.hairline, c.S(12), 0, c.S(1));
+    Text(fonts.title, 30, x + 28, y + 24, th.ink, "LEAVE THE GAME?");
+    Text(fonts.body, kBodyPx, x + 28, y + 62, th.ink_faint, "Your settings are already saved.");
+    const char* labels[2] = {"EXIT", "STAY"};
+    float bx = x + 28;
+    int chosen = -1;
+    for (int i = 0; i < 2; i++) {
+        const float bw = 110, by = y + 104, bh = 40;
+        const bool f = g_leave_focus == i;
+        // the mouse moves the focus only when it moves, so a pointer resting on a button doesn't take it
+        if (input && ImGui::IsMouseHoveringRect(c.P(bx, by), c.P(bx + bw, by + bh), false)) {
+            const ImVec2 d = ImGui::GetIO().MouseDelta;
+            if (d.x != 0 || d.y != 0) g_leave_focus = i;
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) chosen = i;
+        }
+        c.dl->AddRectFilled(c.P(bx, by), c.P(bx + bw, by + bh), f ? th.accent : th.raised, c.S(6));
+        if (!f) c.dl->AddRect(c.P(bx, by), c.P(bx + bw, by + bh), th.hairline, c.S(6), 0, c.S(1));
+        Text(fonts.title, 20, bx + (bw - TextWidth(fonts.title, 20, labels[i])) / 2, by + 9, f ? th.accent_ink : th.ink, labels[i]);
+        bx += bw + 12;
+    }
+    DrawBar({{'A', "Enter", "Choose"}, {'B', "Esc", "Stay"}}, true);
+    if (input) {
+        if (Key({ImGuiKey_LeftArrow, ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadLStickLeft})) g_leave_focus = 0;
+        if (Key({ImGuiKey_RightArrow, ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickRight})) g_leave_focus = 1;
+        if (KeyOnce({ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_GamepadFaceDown}) || Clicked('A'))
+            chosen = g_leave_focus;
+        if (Back(input)) chosen = 1;
+    }
+    if (chosen == 0) {
+        g_leaving = Leaving::Fading;
+        g_fade_from = ImGui::GetTime();
+        LOGR("launcher: exit");
+    } else if (chosen == 1) {
+        g_leaving = Leaving::No;
+    }
+    return true;
+}
+
+// ---- recommended settings: the machine, the game's rules, and the screen that offers them ----
+
+// The system reports a little under the installed memory (firmware and graphics keep some): 31996 MiB on a
+// 32 GB machine. Round up to the next whole 2 GB above 2, the sizes memory is sold in.
+uint64_t InstalledGb(uint64_t mib) {
+    const uint64_t gb = (mib + 1023) / 1024;
+    return gb > 2 ? (gb + 1) / 2 * 2 : gb;
+}
+
+std::string GpuWords(const app::Hardware& hw) {
+    using G = app::Hardware::Gpu;
+    const char* kind = hw.gpu == G::Discrete ? "Discrete" : hw.gpu == G::Integrated ? "Integrated" : hw.gpu == G::Software ? "Software" : "Unknown";
+    if (hw.gpu == G::Unknown) return kind;
+    if (hw.gpu == G::Integrated) return std::string(kind) + ", shared memory";
+    return std::string(kind) + ", " + std::to_string((hw.gpu_mib + 512) / 1024) + " GB";
+}
+
+// The offer: the machine on the left, the proposed values on the right. A value that differs from the current one
+// shows both (current struck through, proposed in the accent). first: the first start (Use these / Choose myself),
+// else Detect again from Graphics (Apply / Keep mine).
+void OfferScreen(const Game& g, bool input, bool first) {
+    const Theme& th = g.theme;
+    if (!g_hw_read) g_hw = app::DetectHardware(), g_hw_read = true;
+    const Recommendation r = Recommend(g.rules, g_hw);
+    app::Settings& st = app::Get();
+    if (first) {
+        if (g.lockup) g.lockup(48, 44, "First start");
+    } else {
+        DrawTitle("Detect again", "Home · Graphics");
+    }
+    // this PC
+    {
+        const float x = 48, w = 400, h = 118, y = kPanelBottom - h;
+        c.dl->AddRectFilled(c.P(x, y), c.P(x + w, y + h), th.surface, c.S(12));
+        c.dl->AddRect(c.P(x, y), c.P(x + w, y + h), th.hairline, c.S(12), 0, c.S(1));
+        Eyebrow(x + 22, y + 18, "This PC");
+        const std::string rows[3][2] = {
+            {"Graphics", GpuWords(g_hw)},
+            {"Display", g_hw.display_w ? std::to_string(g_hw.display_w) + " × " + std::to_string(g_hw.display_h) +
+                                             (g_hw.refresh > 0 ? " at " + std::to_string(int(g_hw.refresh + 0.5f)) + " Hz" : "")
+                                       : "Unknown"},
+            {"Memory", g_hw.ram_mib ? std::to_string(InstalledGb(g_hw.ram_mib)) + " GB" : "Unknown"}};
+        for (int i = 0; i < 3; i++) {
+            Text(fonts.body, kBodyPx, x + 22, y + 40 + i * 22, th.ink_faint, rows[i][0]);
+            Text(fonts.body, kBodyPx, x + 110, y + 40 + i * 22, th.ink, rows[i][1]);
+        }
+    }
+    // the proposal
+    struct Row { const char* name; std::string now, next; };
+    const Row rows[] = {{"Display mode", ModeName(st.display_mode), ModeName(r.display)},
+                        {"Render scale", std::to_string(st.render_percent) + "%", std::to_string(r.render_percent) + "%"},
+                        {"Anti-aliasing", MsaaWords(st.msaa), MsaaWords(r.msaa)},
+                        {"Texture filtering", AnisoWords(st.aniso), AnisoWords(r.aniso)},
+                        {"Frame rate", std::to_string(st.frame_lock), std::to_string(r.frame_lock)},
+                        {"V-sync", st.vsync ? "On" : "Off", r.vsync ? "On" : "Off"}};
+    bool changes = false;
+    for (const Row& row : rows) changes |= row.now != row.next;
+    const float x = 488, w = 424, h = 330, y = kPanelBottom - h;
+    c.dl->AddRectFilled(c.P(x, y), c.P(x + w, y + h), th.surface, c.S(12));
+    c.dl->AddRect(c.P(x, y), c.P(x + w, y + h), th.hairline, c.S(12), 0, c.S(1));
+    Text(fonts.title, 26, x + 22, y + 18, th.ink, first ? "RECOMMENDED FOR THIS PC" : "RECOMMENDED NOW");
+    const float ty = y + 58;
+    c.dl->AddRectFilled(c.P(x + 22, ty), c.P(x + w - 22, ty + 6 * 24 + 16), th.raised, c.S(6));
+    for (int i = 0; i < 6; i++) {
+        const Row& row = rows[i];
+        const float ry = ty + 8 + i * 24, right = x + w - 36;
+        Text(fonts.body, 17, x + 34, ry, th.ink, row.name);
+        const float nw = TextWidth(fonts.medium, 17, row.next);
+        Text(fonts.medium, 17, right - nw, ry, th.accent, row.next);
+        if (row.now != row.next) {
+            const float ow = TextWidth(fonts.body, 15, row.now), ox = right - nw - 30 - ow;
+            Text(fonts.body, 15, ox, ry + 1, th.ink_faint, row.now);
+            c.dl->AddLine(c.P(ox - 1, ry + 10), c.P(ox + ow + 1, ry + 10), th.ink_faint, c.S(1));
+            Text(fonts.body, 15, right - nw - 20, ry + 1, th.ink_faint, ">");
+        }
+    }
+    Text(fonts.body, 14, x + 22, ty + 6 * 24 + 28, th.ink_faint, changes || first ? r.basis : "Your settings already fit this PC.", w - 44);
+    // the buttons: Use these / Choose myself (or Apply / Keep mine)
+    static int focus = 0;
+    const char* labels[2] = {first ? "USE THESE" : "APPLY", first ? "CHOOSE MYSELF" : "KEEP MINE"};
+    float bx = x + 22;
+    int chosen = -1;
+    for (int i = 0; i < 2; i++) {
+        const float bw = TextWidth(fonts.title, 18, labels[i]) + 36, by = y + h - 58, bh = 38;
+        const bool f = focus == i;
+        if (input && ImGui::IsMouseHoveringRect(c.P(bx, by), c.P(bx + bw, by + bh), false)) {
+            const ImVec2 d = ImGui::GetIO().MouseDelta;
+            if (d.x != 0 || d.y != 0) focus = i;
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) chosen = i;
+        }
+        c.dl->AddRectFilled(c.P(bx, by), c.P(bx + bw, by + bh), f ? th.accent : th.raised, c.S(6));
+        if (!f) c.dl->AddRect(c.P(bx, by), c.P(bx + bw, by + bh), th.hairline, c.S(6), 0, c.S(1));
+        Text(fonts.title, 18, bx + 18, by + 9, f ? th.accent_ink : th.ink, labels[i]);
+        bx += bw + 12;
+    }
+    if (first) DrawBar({{'A', "Enter", "Choose"}});
+    else DrawBar({{'A', "Enter", "Choose"}, {'B', "Esc", "Back"}});
+    if (input) {
+        if (Key({ImGuiKey_LeftArrow, ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadLStickLeft})) focus = 0;
+        if (Key({ImGuiKey_RightArrow, ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickRight})) focus = 1;
+        if (KeyOnce({ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_GamepadFaceDown}) || Clicked('A')) chosen = focus;
+        if (!first && Back(input)) chosen = 1;
+    }
+    if (chosen < 0) return;
+    if (chosen == 0) {
+        st.display_mode = r.display, st.render_percent = r.render_percent, st.msaa = r.msaa, st.aniso = r.aniso;
+        st.frame_lock = r.frame_lock, st.vsync = r.vsync;
+    }
+    if (g.hardware_checked) *g.hardware_checked = true;
+    SaveNow(chosen == 0 ? "recommended settings applied" : "recommended settings declined");
+    focus = 0;
+    screen = first && chosen == 1 ? kGraphics : first ? kHome : kGraphics;
+}
+
+// ---- Home: Play, Game, the game's items, Settings, Graphics, Exit ----
+
+void HomeScreen(app::Launcher& l, const Game& g, bool input) {
+    const Theme& th = g.theme;
+    const float bottom = g.lockup ? g.lockup(48, 44, "Static recompilation") : 0;
+    g_home_y = std::max(212.0f, bottom > 0 ? bottom + g.lockup_gap : 0);
+    std::vector<Item> items = {{"Play", choose::PlayEnabled(g)}, {g.game_item}};
+    for (const HomeItem& it : g.items) items.push_back({it.label, !it.enabled || it.enabled()});
+    const int kSettingsItem = int(items.size());
+    items.push_back({"Settings"});
+    items.push_back({"Graphics"});
+    items.push_back({"Exit"});
+    const int kGraphicsItem = kSettingsItem + 1, kExit = kSettingsItem + 2;
+    const int chosen = Menu(g_focus_home, items, input, Style::Home);
+    const float px = 488, pw = 424;
+    if (g_focus_home == 0) {
+        std::vector<Line> lines = choose::Lines(g);
+        lines.push_back({""});
+        lines.push_back({DisplayName() + " · " + ScaleSize(app::Get().render_percent), th.ink, true});
+        lines.push_back({"Anti-aliasing " + MsaaName() + " · Frame rate " + (Locked30() ? "30" : "60")});
+        if (g.play_extra)
+            for (Line& x : g.play_extra()) lines.push_back(std::move(x));
+        Panel("Ready to play", lines, px, pw);
+    } else if (g_focus_home == 1) {
+        Panel("Game", choose::Lines(g), px, pw);
+    } else if (g_focus_home < kSettingsItem) {
+        const HomeItem& it = g.items[size_t(g_focus_home - 2)];
+        Panel(it.heading, it.lines ? it.lines() : std::vector<Line>{}, px, pw);
+    } else if (g_focus_home == kSettingsItem) {
+        Panel("Settings", {{LockLine(), th.ink, true}, {FpsLine(), th.ink, true},
+#if defined(_WIN32)
+                           {RendererLine(), th.ink, true},
+#endif
+                           {""}, {"Frame rate, the frame rate counter and texture packs."}}, px, pw);
+    } else if (g_focus_home == kGraphicsItem) {
+        Panel("Graphics", {{DisplayLine(), th.ink, true}, {ShapeLine(), th.ink, true}, {ScaleLine(), th.ink, true},
+                           {MsaaLine(), th.ink, true}, {AnisoLine(), th.ink, true}, {VsyncLine(), th.ink, true}}, px, pw);
+    } else {
+        Panel("Exit", {{"Close without starting the game."}}, px, pw);
+    }
+    DrawBar({{'A', "Enter", "Select"}});
+    if (chosen < 0) return;
+    if (chosen == 0) {
+        choose::Play(l);
+    } else if (chosen == 1) {
+        screen = kChooseGame;
+    } else if (chosen < kSettingsItem) {
+        const HomeItem& it = g.items[size_t(chosen - 2)];
+        if (it.chosen) it.chosen();
+    } else if (chosen == kSettingsItem) {
+        screen = kSettings;
+    } else if (chosen == kGraphicsItem) {
+        screen = kGraphics;
+    } else if (chosen == kExit) {
+        Ask();
+    }
+}
+
+void Setup(app::Launcher& l, const Game& g) {
+    ImGuiIO& io = ImGui::GetIO();
+    l.confirm_close = true;  // the window's close button asks, as Exit does
+    // fonts rasterised at the size they are first drawn at; text is scaled from there as the window changes
+    const float px = std::max(1.0f, l.height / kH);
+    ImFontConfig cfg;
+    cfg.FontDataOwnedByAtlas = false;
+    cfg.OversampleH = 2;
+    // Barlow's Latin (accented letters in folder and file names); other scripts show as '?'
+    static const ImWchar kRanges[] = {0x0020, 0x024F, 0x2000, 0x206F, 0x20AC, 0x20AC, 0};
+    cfg.GlyphRanges = kRanges;
+    auto add = [&](const uint8_t* data, size_t size, float size_px) {
+        return io.Fonts->AddFontFromMemoryTTF(const_cast<uint8_t*>(data), int(size), size_px * px, &cfg);
+    };
+    fonts.title = add(menu_fonts::BarlowCondensed_SemiBold, menu_fonts::BarlowCondensed_SemiBold_size, kTitlePx);
+    fonts.heavy = add(menu_fonts::BarlowCondensed_Bold, menu_fonts::BarlowCondensed_Bold_size, 58);
+    fonts.number = g.number_upright ? add(menu_fonts::BarlowCondensed_Bold, menu_fonts::BarlowCondensed_Bold_size, g.number_px)
+                                    : add(menu_fonts::BarlowCondensed_BoldItalic, menu_fonts::BarlowCondensed_BoldItalic_size, g.number_px);
+    fonts.body = add(menu_fonts::Barlow_Regular, menu_fonts::Barlow_Regular_size, 18);
+    fonts.medium = add(menu_fonts::Barlow_Medium, menu_fonts::Barlow_Medium_size, kRowPx);
+    if (!fonts.title || !fonts.heavy || !fonts.number || !fonts.body || !fonts.medium) {
+        LOGW("launcher: fonts failed to load; using ImGui's");
+        fonts.title = fonts.heavy = fonts.number = fonts.body = fonts.medium = io.Fonts->AddFontDefault();
+    }
+}
+
+void DrawToast() {
+    const Theme& th = T();
+    const double age = ImGui::GetTime() - g_saved_at;
+    if (age > 1.6) return;
+    const float a = age < 1.2 ? 1.0f : float((1.6 - age) / 0.4);
+    const float w = 92, h = 30, x = kW - 48 - w, y = 36;
+    c.dl->AddRectFilled(c.P(x, y), c.P(x + w, y + h), Alpha(th.raised, a), c.S(6));
+    c.dl->AddRect(c.P(x, y), c.P(x + w, y + h), Alpha(th.hairline, a), c.S(6), 0, c.S(1));
+    const float thk = c.S(2);
+    c.dl->AddLine(c.P(x + 14, y + 15), c.P(x + 19, y + 20), Alpha(th.good, a), thk);
+    c.dl->AddLine(c.P(x + 19, y + 20), c.P(x + 28, y + 10), Alpha(th.good, a), thk);
+    Text(fonts.medium, 14, x + 38, y + 6, Alpha(th.ink, a), "Saved");
+}
+
+}  // namespace
+
+void Frame(app::Launcher& l, const Game& g) {
+    g_game = &g;
+    if (l.setup) {
+        Setup(l, g);
+        choose::Setup();
+        if (g.setup) g.setup(l);
+        return;
+    }
+    choose::Poll(l);
+    if (g.poll) g.poll(l);
+    choose::TakePick(l);
+    // the window's close button: the same confirm as Exit; pressed again while it asks, it closes
+    if (l.close_requested) {
+        l.close_requested = false;
+        if (g_leaving == Leaving::No) Ask();
+        else if (g_leaving == Leaving::Asking) l.Quit();
+    }
+
+    const ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos({0, 0});
+    ImGui::SetNextWindowSize(io.DisplaySize);
+    ImGui::Begin("##launcher", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBackground |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBringToFrontOnFocus);
+    c.dl = ImGui::GetWindowDrawList();
+    c.win_w = io.DisplaySize.x, c.win_h = io.DisplaySize.y;
+    c.s = std::min(c.win_w / kW, c.win_h / kH);
+    c.origin = {(c.win_w - kW * c.s) / 2, (c.win_h - kH * c.s) / 2};
+
+    const bool busy = (g.busy && g.busy()) || choose::Busy();
+    // the first start: once the game is found, offer settings for this PC (answered once, remembered)
+    if (g.hardware_checked && !*g.hardware_checked && !g_offered && screen == kHome && GameFound())
+        g_offered = true, screen = kFirstRun;
+    const bool input = !busy && g_leaving == Leaving::No;
+    g_click = input ? g_click_next : 0;
+    g_click_next = 0;
+    g_dialog_up = g_leaving != Leaving::No;
+    if (g.backdrop) g.backdrop();
+    else c.dl->AddRectFilled({0, 0}, {c.win_w, c.win_h}, g.theme.bg);
+    switch (screen) {
+    case kHome: HomeScreen(l, g, input); break;
+    case kSettings: SettingsScreen(g, input); break;
+    case kGraphics: GraphicsScreen(g, input); break;
+    case kFirstRun: OfferScreen(g, input, true); break;
+    case kDetect: OfferScreen(g, input, false); break;
+    case kChooseGame: choose::GameScreen(g, input); break;
+    case kBrowse: choose::BrowserScreen(l, input); break;
+    default:
+        if (g.draw) g.draw(l, screen, input);
+        break;
+    }
+    DrawToast();
+    ExitDialog(l, !((g.busy && g.busy()) || choose::Busy()));  // again: a screen may have started a slow step this frame
+    ImGui::End();
+}
+
+}  // namespace menu

@@ -147,7 +147,8 @@ enum class GameMatch { None, This, Incomplete, Other };  // This: the release th
 struct GameProbe {
     GameMatch match;
     std::filesystem::path name;  // the image or folder the answer is about
-    std::string what;            // a few words for the player
+    std::string what;            // a few words for the player; for None, the cause when one is known
+    std::string fix;             // what the player can do about it, "" when there is nothing to add
 };
 GameProbe ProbeGame(const std::filesystem::path& where);
 std::filesystem::path AssetsDir();  // the assets folder beside the executable or above it, empty without one
@@ -173,6 +174,8 @@ struct Launcher {
     // the launcher asks (and clears it). A quit from the system (a shutdown, SIGTERM or SIGINT) still quits at once.
     bool confirm_close = false;
     bool close_requested = false;
+    // a file or folder dropped on the window (UTF-8), set by the host for one frame; the launcher takes it
+    std::string dropped;
     // the host's side
     int state = 0;  // 0 running, 1 play, 2 quit
 };
