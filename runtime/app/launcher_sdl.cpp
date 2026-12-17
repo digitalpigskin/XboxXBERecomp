@@ -42,7 +42,8 @@ void SDLCALL OnPicked(void*, const char* const* files, int) {
 }
 
 // XBE_LAUNCHER_KEYS (diagnostic, off by default): a comma list of keys (up, down, left, right, a, b) or pad buttons
-// (pad_up, pad_down, pad_left, pad_right, pad_a, pad_b, pad_x, pad_y, pad_lb, pad_rb) or click:X:Y (window units)
+// (pad_up, pad_down, pad_left, pad_right, pad_a, pad_b, pad_x, pad_y, pad_lb, pad_rb), click:X:Y (window units) or
+// close (the window's close button)
 // pressed one each 20 frames
 // from frame 60, to drive the launcher without a desktop
 void ScriptedKeys(int frame) {
@@ -73,6 +74,16 @@ void ScriptedKeys(int frame) {
         {"pad_left", ImGuiKey_GamepadDpadLeft}, {"pad_right", ImGuiKey_GamepadDpadRight}, {"pad_a", ImGuiKey_GamepadFaceDown},
         {"pad_b", ImGuiKey_GamepadFaceRight}, {"pad_x", ImGuiKey_GamepadFaceLeft}, {"pad_y", ImGuiKey_GamepadFaceUp},
         {"pad_lb", ImGuiKey_GamepadL1}, {"pad_rb", ImGuiKey_GamepadR1}};
+    // close: the window's close button
+    if (k == "close") {
+        if ((frame - 60) % 20 == 0 && g_launcher_window) {
+            SDL_Event ev{};
+            ev.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
+            ev.window.windowID = SDL_GetWindowID(g_launcher_window);
+            SDL_PushEvent(&ev);
+        }
+        return;
+    }
     // click:X:Y, a left click at X,Y in window units
     if (k.rfind("click:", 0) == 0) {
         float x = 0, y = 0;
@@ -237,6 +248,8 @@ bool RunLauncher() {
     launcher.setup = true;
     kGame.launcher(launcher);
     launcher.setup = false;
+    // SDL turns closing the last window into a quit; with confirm_close the launcher answers the close itself
+    if (launcher.confirm_close) SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
     SDL_ShowWindow(window);
 
     for (int frame = 0; launcher.state == 0; frame++) {
@@ -247,8 +260,11 @@ bool RunLauncher() {
                 const char* name = SDL_GetGamepadNameForID(e.gdevice.which);
                 LOGR("launcher: pad %u: %s", unsigned(e.gdevice.which), name ? name : "(unnamed)");
             }
-            if (e.type == SDL_EVENT_QUIT || (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == SDL_GetWindowID(window)))
-                launcher.state = 2;
+            if (e.type == SDL_EVENT_QUIT) launcher.state = 2;
+            if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == SDL_GetWindowID(window)) {
+                if (launcher.confirm_close) launcher.close_requested = true;
+                else launcher.state = 2;
+            }
         }
         if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
             SDL_Delay(16);
@@ -273,6 +289,7 @@ bool RunLauncher() {
     }
     const bool play = launcher.state == 1;
     LOGR("launcher: %s", play ? "play" : "quit");
+    SDL_ResetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE);  // the game window quits as before
 
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
