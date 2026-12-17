@@ -46,12 +46,30 @@ void Probe(std::string where) {
 
 bool Probing() { return g_probing.valid() && g_probing.wait_for(std::chrono::seconds(0)) != std::future_status::ready; }
 
-std::string ShortPath(const std::string& p) {
+// "name  (folder)" on one line of a panel (w wide, in the panel's body text): the folder is shortened from its start,
+// then the name from its middle, so the line never wraps inside the path
+std::string ShortPath(const std::string& p, float w = 268) {
     fs::path path = app::PathFromUtf8(p);
     std::string name = app::Utf8(path.filename());
     std::string parent = app::Utf8(path.parent_path());
-    if (parent.size() > 44) parent = "..." + parent.substr(parent.size() - 41);
-    return name + "  (" + parent + ")";
+    auto fits = [&](const std::string& t) { return TextWidth(fonts.body, kBodyPx, t) <= w; };
+    auto utf8_start = [](const std::string& s, size_t i) {  // not inside a multi-byte character
+        while (i < s.size() && (uint8_t(s[i]) & 0xC0) == 0x80) i++;
+        return i;
+    };
+    std::string line = name + "  (" + parent + ")";
+    for (size_t cut = 0; !fits(line) && cut < parent.size(); cut += 2) {
+        cut = utf8_start(parent, cut);
+        line = name + "  (..." + parent.substr(cut) + ")";
+    }
+    if (fits(line)) return line;
+    // the name alone is too long: keep its start and its end (the extension)
+    for (size_t keep = name.size(); keep > 8; keep--) {
+        const size_t head = utf8_start(name, keep / 2), tail = utf8_start(name, name.size() - keep / 2);
+        line = name.substr(0, head) + "..." + name.substr(tail);
+        if (fits(line)) return line;
+    }
+    return line;
 }
 
 // ---- the browser ----

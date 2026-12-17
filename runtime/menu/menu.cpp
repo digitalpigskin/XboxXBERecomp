@@ -177,11 +177,14 @@ void DrawBar(std::initializer_list<Hint> hints, bool dialog) {
 
 int Dir() { return g_dir; }
 
+float g_home_y = 212;  // Home's first row: below the game's lockup
+
 int Menu(int& focus, const std::vector<Item>& items, bool input, Style style) {
     const Theme& th = T();
     const bool home = style == Style::Home;
     const float x = 48, w = home ? 380 : 520, step = home ? 42 : 44;
-    const float y0 = home ? 212 : 106 + 10;
+    // Home: below the lockup, and its panel (6 past the last row) ends 6 above the hint band
+    const float y0 = home ? std::min(g_home_y, kH - kBand - 12 - float(items.size()) * step) : 106 + 10;
     if (input) {
         auto move = [&](int d) {
             for (size_t n = 0; n < items.size(); n++) {
@@ -735,7 +738,8 @@ void OfferScreen(const Game& g, bool input, bool first) {
 
 void HomeScreen(app::Launcher& l, const Game& g, bool input) {
     const Theme& th = g.theme;
-    if (g.lockup) g.lockup(48, 44, "Static recompilation");
+    const float bottom = g.lockup ? g.lockup(48, 44, "Static recompilation") : 0;
+    g_home_y = std::max(212.0f, bottom > 0 ? bottom + g.lockup_gap : 0);
     std::vector<Item> items = {{"Play", choose::PlayEnabled(g)}, {g.game_item}};
     for (const HomeItem& it : g.items) items.push_back({it.label, !it.enabled || it.enabled()});
     const int kSettingsItem = int(items.size());
@@ -788,7 +792,7 @@ void HomeScreen(app::Launcher& l, const Game& g, bool input) {
     }
 }
 
-void Setup(app::Launcher& l) {
+void Setup(app::Launcher& l, const Game& g) {
     ImGuiIO& io = ImGui::GetIO();
     l.confirm_close = true;  // the window's close button asks, as Exit does
     // fonts rasterised at the size they are first drawn at; text is scaled from there as the window changes
@@ -804,7 +808,8 @@ void Setup(app::Launcher& l) {
     };
     fonts.title = add(menu_fonts::BarlowCondensed_SemiBold, menu_fonts::BarlowCondensed_SemiBold_size, kTitlePx);
     fonts.heavy = add(menu_fonts::BarlowCondensed_Bold, menu_fonts::BarlowCondensed_Bold_size, 58);
-    fonts.number = add(menu_fonts::BarlowCondensed_BoldItalic, menu_fonts::BarlowCondensed_BoldItalic_size, 76);
+    fonts.number = g.number_upright ? add(menu_fonts::BarlowCondensed_Bold, menu_fonts::BarlowCondensed_Bold_size, g.number_px)
+                                    : add(menu_fonts::BarlowCondensed_BoldItalic, menu_fonts::BarlowCondensed_BoldItalic_size, g.number_px);
     fonts.body = add(menu_fonts::Barlow_Regular, menu_fonts::Barlow_Regular_size, 18);
     fonts.medium = add(menu_fonts::Barlow_Medium, menu_fonts::Barlow_Medium_size, kRowPx);
     if (!fonts.title || !fonts.heavy || !fonts.number || !fonts.body || !fonts.medium) {
@@ -832,7 +837,7 @@ void DrawToast() {
 void Frame(app::Launcher& l, const Game& g) {
     g_game = &g;
     if (l.setup) {
-        Setup(l);
+        Setup(l, g);
         choose::Setup();
         if (g.setup) g.setup(l);
         return;
