@@ -41,9 +41,10 @@ constexpr float kPanelBottom = kH - kBand - 32;  // panels end this far above th
 // type sizes (the design's display-l, menu-item, row, body, eyebrow and caption styles)
 constexpr float kTitlePx = 44, kMenuPx = 32, kRowPx = 20, kBodyPx = 16, kEyebrowPx = 13, kCaptionPx = 12;
 
-// a theme's colour tokens (the design system's tokens.json)
+// a theme's colour tokens (the design system's tokens.json), and its type's spacing
 struct Theme {
     ImU32 bg, surface, raised, hairline, ink, ink_faint, accent, accent_ink, brand, brand2, good, bad, warn, scrim;
+    float eyebrow_tracking = 0;  // the small capitals' letter-spacing, a fraction of their size (0: none)
 };
 
 struct Canvas {
@@ -72,7 +73,10 @@ void Text(ImFont* f, float px, float x, float y, ImU32 col, const std::string& t
 float TextWidth(ImFont* f, float px, const std::string& t);
 float WrappedHeight(ImFont* f, float px, const std::string& t, float wrap);  // lines wrapped to a width
 std::string Upper(std::string s);
-void Glow(ImVec2 centre, ImVec2 radius, ImU32 col, float strength);  // a soft glow: stacked ellipses
+// a soft glow with no edge: alpha `strength` at the centre, falling as (1 - r)^2 to nothing at the rim
+void Glow(ImVec2 centre, ImVec2 radius, ImU32 col, float strength);
+// text with its letters spaced apart by a fraction of the size; returns the x after the last letter and its space
+float Tracked(ImFont* f, float px, float x, float y, ImU32 col, const std::string& t, float tracking);
 void Eyebrow(float x, float y, const std::string& t, ImU32 col = 0);  // small capitals; 0: the theme's ink_faint
 void DrawTitle(const std::string& title, const std::string& crumb = "Home");  // a screen's title and trail
 
