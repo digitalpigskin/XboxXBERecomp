@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cfloat>
+#include <cmath>
 
 #include "core/log.h"
 
@@ -54,16 +55,54 @@ std::string Upper(std::string s) {
     return s;
 }
 
+// One mesh of rings around the centre, its alpha falling as (1 - r)^2 and blended between rings by the GPU, so
+// there is no rim and no banding: stacked translucent ellipses showed both on a large, faint glow. About 1,500
+// vertices, where stacked shapes took tens of thousands.
 void Glow(ImVec2 centre, ImVec2 radius, ImU32 col, float strength) {
-    constexpr int kSteps = 28;
-    for (int i = 0; i < kSteps; i++) {
-        const float f = 1.0f - float(i) / kSteps;
-        c.dl->AddEllipseFilled(centre, {radius.x * f, radius.y * f}, Alpha(col, strength * 2.2f / kSteps), 0, 48);
+    constexpr int kRings = 24, kSeg = 64;
+    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+    c.dl->PrimReserve(kSeg * 3 + (kRings - 1) * kSeg * 6, 1 + kRings * kSeg);
+    const unsigned base = c.dl->_VtxCurrentIdx;
+    c.dl->PrimWriteVtx(centre, uv, Alpha(col, strength));
+    for (int r = 1; r <= kRings; r++) {
+        const float t = float(r) / kRings, a = strength * (1 - t) * (1 - t);
+        for (int k = 0; k < kSeg; k++) {
+            const float ang = 6.2831853f * float(k) / kSeg;
+            c.dl->PrimWriteVtx({centre.x + radius.x * t * std::cos(ang), centre.y + radius.y * t * std::sin(ang)}, uv,
+                               Alpha(col, a));
+        }
     }
+    auto ring = [&](int r, int k) { return ImDrawIdx(base + 1 + unsigned((r - 1) * kSeg + k % kSeg)); };
+    for (int k = 0; k < kSeg; k++) {
+        c.dl->PrimWriteIdx(ImDrawIdx(base));
+        c.dl->PrimWriteIdx(ring(1, k));
+        c.dl->PrimWriteIdx(ring(1, k + 1));
+    }
+    for (int r = 1; r < kRings; r++)
+        for (int k = 0; k < kSeg; k++) {
+            const ImDrawIdx a0 = ring(r, k), a1 = ring(r, k + 1), b0 = ring(r + 1, k), b1 = ring(r + 1, k + 1);
+            for (ImDrawIdx i : {a0, b0, b1, a0, b1, a1}) c.dl->PrimWriteIdx(i);
+        }
+}
+
+float Tracked(ImFont* f, float px, float x, float y, ImU32 col, const std::string& t, float tracking) {
+    // a letter at a time (UTF-8 sequences kept whole), so the spacing goes between letters
+    for (size_t i = 0; i < t.size();) {
+        size_t n = 1;
+        while (i + n < t.size() && (uint8_t(t[i + n]) & 0xC0) == 0x80) n++;
+        const std::string one = t.substr(i, n);
+        Text(f, px, x, y, col, one);
+        x += TextWidth(f, px, one) + px * tracking;
+        i += n;
+    }
+    return x;
 }
 
 void Eyebrow(float x, float y, const std::string& t, ImU32 col) {
-    Text(fonts.title, kEyebrowPx, x, y, col ? col : T().ink_faint, Upper(t));
+    const ImU32 ink = col ? col : T().ink_faint;
+    // no tracking: the whole string at once, as before (a theme without it draws exactly the same)
+    if (T().eyebrow_tracking <= 0) Text(fonts.title, kEyebrowPx, x, y, ink, Upper(t));
+    else Tracked(fonts.title, kEyebrowPx, x, y, ink, Upper(t), T().eyebrow_tracking);
 }
 
 void DrawTitle(const std::string& title, const std::string& crumb) {
