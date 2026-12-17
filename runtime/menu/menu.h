@@ -174,7 +174,11 @@ struct HomeItem {
 struct Game {
     Theme theme;
     std::function<void()> backdrop;                                   // over the whole window; null: the theme's bg
-    std::function<void(float x, float y, const char* eyebrow)> lockup;  // the title lockup on Home and the first start
+    // the title lockup on Home and the first start; returns its bottom edge (canvas units, 0: not said), and Home's
+    // menu starts below it, at y 212 or lower
+    std::function<float(float x, float y, const char* eyebrow)> lockup;
+    bool number_upright = false;  // fonts.number: Barlow Condensed Bold Italic, or upright Bold
+    float number_px = 76;         // fonts.number's size
     bool* show_fps = nullptr;          // the game's frame rate counter setting
     bool* hardware_checked = nullptr;  // the first-start offer has been answered (a game setting)
     Rules rules;
