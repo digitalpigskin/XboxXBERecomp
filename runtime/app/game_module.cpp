@@ -319,6 +319,9 @@ Outcome Build(std::vector<uint8_t> xbe, fs::path kit, fs::path dir, fs::path mod
 #endif
     flags.push_back("-I" + Utf8(gen));
     flags.push_back("-I" + Utf8(kit / "runtime"));
+    // a compile stopped by force (Windows ends it without notice) leaves clang's temporary output behind
+    for (auto& e : fs::directory_iterator(obj, ec))
+        if (e.path().extension() == ".tmp") fs::remove(e.path(), ec);
     std::vector<Job> compile;
     std::vector<std::string> objects;
     for (auto& src : sources) {
