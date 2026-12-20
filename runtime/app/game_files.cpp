@@ -278,6 +278,8 @@ bool ConfirmDifferentRelease(const fs::path& name) {
 
 }  // namespace
 
+std::string Sha1Hex(const std::vector<uint8_t>& data) { return Sha1(data); }
+
 namespace {
 
 // What one place holds: a folder (its xbe and the disc images in it), a disc image, or an xbe (its folder).
