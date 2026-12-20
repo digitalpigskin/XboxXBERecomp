@@ -25,11 +25,6 @@ namespace {
 
 SDL_Window* g_launcher_window = nullptr;
 
-// the usual blend for colour; the destination's alpha kept as it is
-const SDL_BlendMode kColourOnly =
-    SDL_ComposeCustomBlendMode(SDL_BLENDFACTOR_SRC_ALPHA, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD,
-                               SDL_BLENDFACTOR_ZERO, SDL_BLENDFACTOR_ONE, SDL_BLENDOPERATION_ADD);
-
 // SDL's dialogs answer on any thread (on Windows another one): the answer is kept here and taken by the
 // next frame on the launcher's thread
 std::mutex g_pick_mutex;
@@ -306,9 +301,6 @@ bool RunLauncher() {
         SDL_SetRenderScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
         SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
         SDL_RenderClear(renderer);
-        // the menu draws colour only: the window's alpha stays as cleared (opaque), where the default blend lowered
-        // it under translucent shapes such as the dialog's dim, which shows in captures that keep alpha
-        if (auto* tex = reinterpret_cast<SDL_Texture*>(static_cast<intptr_t>(ImGui::GetIO().Fonts->TexID))) SDL_SetTextureBlendMode(tex, kColourOnly);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
         Shot(renderer, frame);
         SDL_RenderPresent(renderer);
