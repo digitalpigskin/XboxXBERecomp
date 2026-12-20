@@ -307,7 +307,7 @@ bool RunLauncher() {
     }
     const bool play = launcher.state == 1;
     LOGR("launcher: %s", play ? "play" : "quit");
-    SDL_ResetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE);  // the game window quits as before
+    SDL_ResetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE);  // the game window's host sets its own (main_sdl.cpp)
 
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();

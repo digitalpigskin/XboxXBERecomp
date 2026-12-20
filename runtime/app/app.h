@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -197,6 +198,15 @@ void FinishHandover();  // any thread but the window thread's: opens the game wi
 
 // held around ImGui: the window thread's messages and the renderer's frame
 std::recursive_mutex& UiLock();
+
+// The in-game panel (opt-in; a game's GameInfo::ui draws it, menu::PausePanel). While paused the game stands still:
+// its clocks, sound and vertical blanks stop, its pads read at rest, and its present holds, showing its last frame
+// again with the panel over it. Changes that rebuild the frame's targets (render scale, aspect) wait for the resume.
+bool Paused();
+void SetPaused(bool paused);  // any thread
+// The game window's close button (and Alt+F4) while the game runs, on the window thread: when set and it returns
+// true, the close was taken (the panel's quit confirm opened). Null, or false: the window closes.
+extern std::function<bool()> close_requested;
 
 // what the game repo defines once
 struct Option {  // a setting in the settings file, flag or value

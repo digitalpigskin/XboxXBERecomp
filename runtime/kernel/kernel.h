@@ -144,6 +144,7 @@ int32_t ReleaseMutant(Object& o, uint32_t& status);
 double TimeScale();                           // XBE_TIME_SCALE: virtual clock speed vs wall time
 void SetTimeScale(double scale);              // runtime switch; the virtual clock continues without a jump
 int64_t VirtualNs();                          // game time since boot in ns, at the virtual clock speed
+void PauseClock(bool paused);                 // the in-game panel: every guest clock stands still, and carries on without a jump
 int64_t Now100ns();                           // system time, 100 ns since 1601
 int64_t ToDeadline(int64_t due_100ns);        // relative or absolute to a steady clock deadline in ns
 void QueueDpc(uint32_t dpc, uint32_t arg1, uint32_t arg2);

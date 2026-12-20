@@ -266,6 +266,7 @@ struct VirtualClock {
     std::mutex lock;
     int64_t anchor_host = 0, anchor_virt = 0;  // ns since boot
     double scale = BootScale();
+    bool paused = false;  // PauseClock: virtual time stays at anchor_virt
 };
 VirtualClock& Clock() { static VirtualClock c; return c; }
 std::atomic<double> g_time_scale_ctl{Clock().scale};
@@ -276,6 +277,7 @@ int64_t HostNsSinceBoot() {
     return duration_cast<nanoseconds>(steady_clock::now() - boot).count();
 }
 int64_t VirtualAt(const VirtualClock& c, int64_t host) {
+    if (c.paused) return c.anchor_virt;
     const int64_t d = host - c.anchor_host;
     return c.anchor_virt + (c.scale == 1.0 ? d : int64_t(double(d) * c.scale));
 }
@@ -294,6 +296,17 @@ void SetTimeScale(double scale) {
     c.scale = scale;
     if (scale != 1.0) g_virtualized.store(true, std::memory_order_relaxed);
     g_time_scale_ctl.store(scale, std::memory_order_relaxed);
+}
+
+void PauseClock(bool paused) {
+    VirtualClock& c = Clock();
+    std::lock_guard<std::mutex> l(c.lock);
+    if (c.paused == paused) return;
+    const int64_t host = HostNsSinceBoot();
+    c.anchor_virt = VirtualAt(c, host);  // the time it stops at, or (resuming) the time it stopped at
+    c.anchor_host = host;
+    c.paused = paused;
+    g_virtualized.store(true, std::memory_order_relaxed);  // system time follows the virtual clock from here
 }
 
 int64_t VirtualNs() {
