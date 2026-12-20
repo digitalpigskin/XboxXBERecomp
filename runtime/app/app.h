@@ -27,7 +27,7 @@ struct Settings {
     bool vsync = true;
     uint32_t aniso = 0;              // 0 as the game asks; else at least this where the game filters with mips or asks for it
     // Multisampling of the frame-sized colour and depth targets: 0 or 1 draws them as the console did; 2, 4 or 8
-    // smooths edges and lines thinner than a pixel (#145)
+    // smooths edges and lines thinner than a pixel
     uint32_t msaa = 0;
     // Temporal upscaling (Vulkan): the frame-sized targets are drawn a fraction of a pixel apart each frame and
     // gathered over frames along the motion of the scene, to the output resolution. Read at start; needs msaa 0 or 1.
