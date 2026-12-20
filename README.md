@@ -35,6 +35,14 @@ This tool was originally created for porting [Tom Clancy's Splinter Cell: Double
 5. Game hooks go in `src/game`. Define `X86_FUNC(sub_XXXXXXXX)` to replace a recompiled function, and call `__imp__sub_XXXXXXXX` to reach the original. `python sdk/tools/symbols/xbe2pe.py config/game.toml game.exe` writes a flat PE with the recompiled functions as exports for Ghidra.
 6. Run `build.bat`. One game repo can build several images, one config and `add_xbe_image` each; `--name` sets the config's `generated/<name>`, which is the folder argument of `add_xbe_image`.
 
+### Distributing a build without the game's code
+
+`-DXBE_SPLIT_IMAGE=ON` builds the executable without the recompiled code. On first start it recompiles the player's own xbe into a game module (`game.so` / `game.dll`, cached in `module/` beside the executable, rebuilt when the xbe or the executable changes) and loads it. Neither the xbe nor `generated/` is needed to build it, so it builds anywhere, CI included; put the release's SHA-1 in the config as `[xbe] sha1 = "..."`.
+
+Beside the executable the build writes `module-kit/`: `xbe_recomp`, the config, the XDK layouts, the headers the generated code includes (`runtime/cpu`, which use no system headers when `X86_FREESTANDING` is defined), the addresses of the functions the executable defines (`host_funcs.txt`, from which `xbe_recomp --host-funcs` leaves their wrappers out), on Windows the import libraries the module links against, and `toolchain.txt`: the compiler, the target CPU flags and the link flags. The compiler is clang with lld; a release ships them under `toolchain/` and points `toolchain.txt` there with a path relative to the executable.
+
+The executable reaches the module through stubs generated at its link from its objects' undefined symbols (`cmake/XbeSplitStubs.cmake`), bound when the module loads (`runtime/cpu/x86_module.h`). The module calls the executable's runtime entry points (`x86_*`) and hooks (`sub_*`), which the executable exports, and the C library's maths and memory functions. The generated code is compiled with the same flags as in an ordinary build.
+
 A new XDK build needs `xdk/<build>/layout.toml` and signatures made from titles whose configs are complete: `xbe_symbols --sign config/a.toml [config/b.toml] --out sdk/xdk/<build>/signatures.toml`. Signatures are lengths and hashes of the functions with addresses masked, never library code.
 
 ## Features

@@ -208,7 +208,16 @@ set_source_files_properties(${XBE_SDK_DIR}/runtime/core/input.cpp PROPERTIES INC
 # One executable per recompiled image: its code from config/<config> (partitions as that config sets them),
 # the SDK runtime, XBE_HOST_SOURCES shared by every image of the game, and src/<game_dir> hooks only this image has.
 # Expects assets/<xbe> and the config's out = "generated/<game_dir>". At run time the game may be a disc image instead.
+#
+# With XBE_SPLIT_IMAGE the executable holds no recompiled code: it builds the game module from the player's own
+# disc on first start (app/game_module.cpp) and loads it (cpu/x86_module.h). It then needs neither the xbe nor
+# the generated code to build; the config's [xbe] sha1 names the release it is for.
+option(XBE_SPLIT_IMAGE "build the executable without the recompiled code, which it builds from the player's disc" OFF)
 function(add_xbe_image target xbe config partitions game_dir)
+    if(XBE_SPLIT_IMAGE)
+        add_xbe_split_image(${target} ${xbe} ${config} ${game_dir})
+        return()
+    endif()
     set(GEN ${CMAKE_CURRENT_SOURCE_DIR}/generated/${game_dir})
     set(GEN_SOURCES ${GEN}/x86_func_mapping.cpp)
     math(EXPR last "${partitions} - 1")
@@ -229,18 +238,7 @@ function(add_xbe_image target xbe config partitions game_dir)
     set_source_files_properties(${GEN_SOURCES} PROPERTIES GENERATED TRUE
         COMPILE_OPTIONS "-O2;-fno-strict-aliasing;-Wno-unused-label;-Wno-parentheses-equality;-Wno-unused-variable")
     file(GLOB GAME_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/${game_dir}/*.cpp)
-    # the xbe's SHA-1: the executable checks the game it finds is the release it was made from
-    set(xbe_file ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xbe})
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${xbe_file})
-    file(SHA1 ${xbe_file} xbe_sha1)
-    set(XBE_HASH ${CMAKE_CURRENT_BINARY_DIR}/${target}_xbe.cpp)
-    # the certificate's title ID the config names (title = 0x...), for telling another game from another release
-    set(xbe_title_id 0)
-    file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} title_line REGEX "^title *= *0x[0-9A-Fa-f]+")
-    if(title_line)
-        string(REGEX REPLACE "^title *= *(0x[0-9A-Fa-f]+).*" "\\1" xbe_title_id "${title_line}")
-    endif()
-    file(CONFIGURE OUTPUT ${XBE_HASH} CONTENT "#include <cstdint>\nextern const char kImageSha1[] = \"${xbe_sha1}\";\nextern const uint32_t kImageTitleId = ${xbe_title_id};\n")
+    xbe_image_identity(${target} ${xbe} ${config})
     if(WIN32)
     add_executable(${target} WIN32 ${XBE_RUNTIME_SOURCES} ${XBE_HOST_SOURCES} ${GAME_SOURCES} ${GEN_SOURCES} ${XBE_IMGUI_SOURCES} ${XBE_HASH})
     else()
@@ -248,16 +246,47 @@ function(add_xbe_image target xbe config partitions game_dir)
     endif()
     add_dependencies(${target} recompile_${target})
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${XBE_SDK_DIR}/runtime ${GEN})
-    target_include_directories(${target} SYSTEM PRIVATE ${imgui_SOURCE_DIR} ${stb_SOURCE_DIR})
-    target_compile_options(${target} PRIVATE -fno-strict-aliasing)
-    target_compile_definitions(${target} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+    xbe_host_settings(${target} ${target})
+endfunction()
+
+# kImageSha1 and kImageTitleId (XBE_HASH in the caller): the release the executable is for. The SHA-1 is the
+# config's [xbe] sha1 = "...", else that of assets/<xbe>; the title ID the config's title = 0x..., for telling
+# another game from another release.
+macro(xbe_image_identity target xbe config)
+    set(xbe_sha1 "")
+    file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} sha1_line REGEX "^sha1 *= *\"[0-9a-fA-F]+\"")
+    if(sha1_line)
+        string(REGEX REPLACE "^sha1 *= *\"([0-9a-fA-F]+)\".*" "\\1" xbe_sha1 "${sha1_line}")
+        string(TOLOWER "${xbe_sha1}" xbe_sha1)
+    else()
+        set(xbe_file ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xbe})
+        if(NOT EXISTS ${xbe_file})
+            message(FATAL_ERROR "config/${config} has no [xbe] sha1 and assets/${xbe} is missing")
+        endif()
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${xbe_file})
+        file(SHA1 ${xbe_file} xbe_sha1)
+    endif()
+    set(XBE_HASH ${CMAKE_CURRENT_BINARY_DIR}/${target}_xbe.cpp)
+    set(xbe_title_id 0)
+    file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} title_line REGEX "^title *= *0x[0-9A-Fa-f]+")
+    if(title_line)
+        string(REGEX REPLACE "^title *= *(0x[0-9A-Fa-f]+).*" "\\1" xbe_title_id "${title_line}")
+    endif()
+    file(CONFIGURE OUTPUT ${XBE_HASH} CONTENT "#include <cstdint>\nextern const char kImageSha1[] = \"${xbe_sha1}\";\nextern const uint32_t kImageTitleId = ${xbe_title_id};\n")
+endmacro()
+
+# The settings an image's host code compiles (src_target) and links (exe_target) with.
+function(xbe_host_settings src_target target)
+    target_include_directories(${src_target} SYSTEM PRIVATE ${imgui_SOURCE_DIR} ${stb_SOURCE_DIR})
+    target_compile_options(${src_target} PRIVATE -fno-strict-aliasing)
+    target_compile_definitions(${src_target} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
     if(WIN32)
     # Windows: the Linux stack's SDL3 and Vulkan, Direct3D 12, the Win32 splash's WIC, and the
     # OS-level libraries the rest of the runtime uses. DXC is LoadLibrary'd by gpu/spirv.cpp, never
     # linked; its DLL is copied beside the exe.
-    target_compile_definitions(${target} PRIVATE ${XBE_SHADER_DEFINES})
-    target_include_directories(${target} SYSTEM PRIVATE ${XBE_SHADER_INCLUDES})
-    target_link_libraries(${target} PRIVATE tomlplusplus::tomlplusplus SDL3::SDL3-static Vulkan::Vulkan
+    target_compile_definitions(${src_target} PRIVATE ${XBE_SHADER_DEFINES})
+    target_include_directories(${src_target} SYSTEM PRIVATE ${XBE_SHADER_INCLUDES})
+    target_link_libraries(${src_target} PRIVATE tomlplusplus::tomlplusplus SDL3::SDL3-static Vulkan::Vulkan
         ${XBE_SHADER_LIBS} d3d12 dxgi dxguid d3dcompiler ole32 windowscodecs dbghelp winmm dwmapi ws2_32)
     if(EXISTS "$ENV{VULKAN_SDK}/Bin/dxcompiler.dll")
         add_custom_command(TARGET ${target} POST_BUILD
@@ -266,10 +295,10 @@ function(add_xbe_image target xbe config partitions game_dir)
     else()
     # SDL3 plain, not LINK_ONLY: the app layer (main_sdl, vulkan surface) needs its headers too.
     # DXC is dlopen'd by gpu/spirv.cpp and so is never linked, only included.
-    target_link_libraries(${target} PRIVATE tomlplusplus::tomlplusplus SDL3::SDL3-static Vulkan::Vulkan
+    target_link_libraries(${src_target} PRIVATE tomlplusplus::tomlplusplus SDL3::SDL3-static Vulkan::Vulkan
         ${XBE_SHADER_LIBS} ZLIB::ZLIB pthread dl)
-    target_compile_definitions(${target} PRIVATE ${XBE_SHADER_DEFINES})
-    target_include_directories(${target} SYSTEM PRIVATE ${XBE_SHADER_INCLUDES})
+    target_compile_definitions(${src_target} PRIVATE ${XBE_SHADER_DEFINES})
+    target_include_directories(${src_target} SYSTEM PRIVATE ${XBE_SHADER_INCLUDES})
     endif()
     # lld keeps the recompiled weak functions overridable by the host ones; the debug link writes the
     # PDB that names them in a Windows crash dump
@@ -288,4 +317,108 @@ function(add_xbe_image target xbe config partitions game_dir)
         target_link_options(${target} PRIVATE -g)
     endif()
     endif()
+endfunction()
+
+# XBE_SPLIT_IMAGE: the executable without the recompiled code, and beside it module-kit/, what it builds the game
+# module with on the player's machine (app/game_module.cpp): xbe_recomp, the config, the XDK layouts, the
+# headers the generated code includes and the list of functions the executable defines. The compiler comes
+# from module-kit/toolchain.txt: a release puts the path of its bundled clang there, a development build the
+# compiler it was built with.
+function(add_xbe_split_image target xbe config game_dir)
+    set(SYMS ${CMAKE_CURRENT_BINARY_DIR}/${target}_symbols)
+    file(GLOB configs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml ${XBE_SDK_DIR}/xdk/*/*.toml)
+    add_custom_command(
+        OUTPUT ${SYMS}/image_symbols.h
+        COMMAND xbe_recomp config/${config} - ${SYMS} --xdk ${XBE_SDK_DIR}/xdk --symbols-only
+        DEPENDS xbe_recomp ${configs}
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        COMMENT "Image symbols from ${config}"
+        VERBATIM)
+    file(GLOB GAME_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/${game_dir}/*.cpp)
+    xbe_image_identity(${target} ${xbe} ${config})
+
+    add_library(${target}_host OBJECT ${XBE_RUNTIME_SOURCES} ${XBE_HOST_SOURCES} ${GAME_SOURCES} ${XBE_IMGUI_SOURCES}
+        ${XBE_HASH} ${SYMS}/image_symbols.h)
+    target_include_directories(${target}_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${XBE_SDK_DIR}/runtime ${SYMS})
+    target_compile_definitions(${target}_host PRIVATE X86_SPLIT_HOST)
+
+    set(objects ${CMAKE_CURRENT_BINARY_DIR}/${target}_objects.txt)
+    file(GENERATE OUTPUT ${objects} CONTENT "$<JOIN:$<TARGET_OBJECTS:${target}_host>,\n>\n")
+    set(stubs ${CMAKE_CURRENT_BINARY_DIR}/${target}_stubs.cpp)
+    set(host_funcs ${CMAKE_CURRENT_BINARY_DIR}/${target}_host_funcs.txt)
+    set(def "")
+    if(WIN32)
+        set(def ${CMAKE_CURRENT_BINARY_DIR}/${target}_exports.def)
+    endif()
+    add_custom_command(
+        OUTPUT ${stubs} ${host_funcs} ${def}
+        COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM} -DOBJECTS=${objects} -DSTUBS=${stubs} -DHOST_FUNCS=${host_funcs}
+                -DDEF=${def} -P ${XBE_SDK_DIR}/cmake/XbeSplitStubs.cmake
+        DEPENDS $<TARGET_OBJECTS:${target}_host> ${objects} ${XBE_SDK_DIR}/cmake/XbeSplitStubs.cmake
+        COMMENT "Game module stubs for ${target}"
+        VERBATIM)
+
+    if(WIN32)
+    add_executable(${target} WIN32 ${stubs} ${def})
+    else()
+    add_executable(${target} ${stubs})
+    endif()
+    target_link_libraries(${target} PRIVATE ${target}_host)
+    target_include_directories(${target} PRIVATE ${XBE_SDK_DIR}/runtime)
+    target_compile_definitions(${target} PRIVATE X86_SPLIT_HOST)
+    xbe_host_settings(${target}_host ${target})
+    # the module binds to the executable's runtime entry points (x86_*) and its own functions (sub_), and to
+    # nothing else of it: on Linux only those are exported, so libraries the process loads later (graphics
+    # drivers) never bind to the executable's copies of SDL or glslang
+    if(WIN32)
+        set_target_properties(${target} PROPERTIES ENABLE_EXPORTS ON)
+    else()
+        target_link_options(${target} PRIVATE "LINKER:--export-dynamic-symbol=sub_*" "LINKER:--export-dynamic-symbol=_Z*x86_*")
+    endif()
+
+    # module-kit/ beside the executable
+    set(kit $<TARGET_FILE_DIR:${target}>/module-kit)
+    if(CMAKE_CROSSCOMPILING)
+        set(recomp ${XBE_RECOMP_HOST})
+    else()
+        set(recomp $<TARGET_FILE:xbe_recomp>)
+    endif()
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${kit}/config ${kit}/runtime/cpu ${kit}/module
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${recomp} ${kit}/
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} ${kit}/config/game.toml
+        COMMAND ${CMAKE_COMMAND} -E copy_directory ${XBE_SDK_DIR}/xdk ${kit}/xdk
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XBE_SDK_DIR}/runtime/cpu/x86_ops.h ${XBE_SDK_DIR}/runtime/cpu/x86_context.h
+                ${XBE_SDK_DIR}/runtime/cpu/x86_freestanding.h ${XBE_SDK_DIR}/runtime/cpu/x86_module.h ${kit}/runtime/cpu/
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XBE_SDK_DIR}/module/x86_module_main.cpp ${kit}/module/
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${host_funcs} ${kit}/host_funcs.txt
+        VERBATIM)
+    if(WIN32)
+        get_filename_component(cxx_dir ${CMAKE_CXX_COMPILER} DIRECTORY)
+        find_program(XBE_LLD_LINK_WIN lld-link HINTS ${cxx_dir} REQUIRED)
+        # the import libraries the module links against: the executable's own (its exports above) and the C
+        # runtime's, made from the SDK's lists of what the module calls
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${kit}/lib
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_LINKER_FILE:${target}> ${kit}/lib/host.lib
+            COMMAND ${XBE_LLD_LINK_WIN} /lib /nologo /machine:x64 /def:${XBE_SDK_DIR}/module/windows/vcruntime140.def
+                    /out:${kit}/lib/vcruntime140.lib
+            COMMAND ${XBE_LLD_LINK_WIN} /lib /nologo /machine:x64 /def:${XBE_SDK_DIR}/module/windows/ucrtbase.def
+                    /out:${kit}/lib/ucrtbase.lib
+            VERBATIM)
+    endif()
+    # line 1 the compiler (clang with its GNU-style driver), line 2 the target CPU this build compiles for
+    # (-march and -mtune of CMAKE_CXX_FLAGS), line 3 the module's link flags: lld where this build has it (a
+    # release bundles clang and lld under toolchain/ and writes its own toolchain.txt)
+    get_filename_component(cxx_dir ${CMAKE_CXX_COMPILER} DIRECTORY)
+    find_program(XBE_MODULE_CXX NAMES clang++ clang HINTS ${cxx_dir} NO_DEFAULT_PATH)
+    find_program(XBE_MODULE_CXX NAMES clang++ clang)
+    string(REGEX MATCHALL "-m(arch|tune)=[^ ]+" cpu_flags "${CMAKE_CXX_FLAGS}")
+    string(REPLACE ";" " " cpu_flags "${cpu_flags}")
+    find_program(XBE_LLD_LINK ld.lld)
+    set(link_flags "")
+    if(XBE_LLD_LINK OR WIN32)
+        set(link_flags "-fuse-ld=lld")
+    endif()
+    file(GENERATE OUTPUT ${kit}/toolchain.txt CONTENT "${XBE_MODULE_CXX}\n${cpu_flags}\n${link_flags}\n")
 endfunction()

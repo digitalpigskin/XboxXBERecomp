@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <set>
 
 #include "analysis.h"
 #include "codegen.h"
@@ -193,15 +194,23 @@ static bool CheckOverrides(const Analysis& an) {
 
 int main(int argc, char** argv) {
     std::vector<std::string> args;
-    fs::path xdk_dir;
-    bool usage = false;
+    fs::path xdk_dir, host_funcs_path;
+    bool usage = false, symbols_only = false;
     for (int i = 1; i < argc; i++) {
-        if (std::strcmp(argv[i], "--xdk")) args.push_back(argv[i]);
-        else if (++i < argc) xdk_dir = argv[i];
-        else usage = true;
+        if (!std::strcmp(argv[i], "--symbols-only")) symbols_only = true;
+        else if (!std::strcmp(argv[i], "--xdk") || !std::strcmp(argv[i], "--host-funcs")) {
+            if (i + 1 >= argc) { usage = true; break; }
+            fs::path& dst = std::strcmp(argv[i], "--xdk") ? host_funcs_path : xdk_dir;
+            dst = argv[++i];
+        } else args.push_back(argv[i]);
     }
     if (args.empty() || usage) {
-        std::fprintf(stderr, "usage: xbe_recomp <config.toml> [xbe override] [out override] [--xdk <SDK xdk folder>]\n");
+        std::fprintf(stderr,
+                     "usage: xbe_recomp <config.toml> [xbe override] [out override] [--xdk <SDK xdk folder>]\n"
+                     "                  [--host-funcs <file>] [--symbols-only]\n"
+                     "  --host-funcs   addresses (hex, one a line) of the functions the host executable defines; their\n"
+                     "                 sub_ wrappers are left out, for code built as a module apart from the executable\n"
+                     "  --symbols-only write image_symbols.h from the config alone, without the xbe\n");
         return 1;
     }
     Config cfg;
@@ -215,6 +224,21 @@ int main(int argc, char** argv) {
     fs::path root = cfg_path.parent_path().parent_path();  // the config sits in <game>/config
     fs::path xbe_path = args.size() > 1 ? fs::path(args[1]) : root / cfg.xbe_path;
     fs::path out_dir = args.size() > 2 ? fs::path(args[2]) : root / cfg.out_dir;
+    if (symbols_only) {
+        fs::create_directories(out_dir);
+        WriteImageSymbols(cfg, out_dir);
+        return 0;
+    }
+    std::set<uint32_t> host_funcs;
+    if (!host_funcs_path.empty()) {
+        std::ifstream hf(host_funcs_path);
+        if (!hf) {
+            std::fprintf(stderr, "cannot open %s\n", host_funcs_path.string().c_str());
+            return 1;
+        }
+        for (std::string line; std::getline(hf, line);)
+            if (!line.empty()) host_funcs.insert(uint32_t(std::strtoul(line.c_str(), nullptr, 16)));
+    }
 
     std::ifstream f(xbe_path, std::ios::binary);
     if (!f) {
@@ -241,5 +265,6 @@ int main(int argc, char** argv) {
     if (!CheckOverrides(an)) return 1;
     fs::create_directories(out_dir);
     CodeGen gen(an, out_dir);
+    gen.host_funcs = std::move(host_funcs);
     return gen.Run() ? 0 : 1;
 }

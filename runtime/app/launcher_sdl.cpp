@@ -117,17 +117,7 @@ void ScriptedKeys(int frame) {
     ImGui::GetIO().AddKeyEvent(key, (frame - 60) % 20 == 0);
 }
 
-// XBE_LAUNCHER_SHOT=<dir> (diagnostic, off by default): the launcher's picture as launcher_NNNN.bmp each 30 frames
-void Shot(SDL_Renderer* renderer, int frame) {
-    static const char* dir = std::getenv("XBE_LAUNCHER_SHOT");  // a folder for the BMPs
-    if (!dir || !*dir || frame % 30) return;
-    SDL_Surface* s = SDL_RenderReadPixels(renderer, nullptr);
-    if (!s) return;
-    char name[32];
-    std::snprintf(name, sizeof name, "/launcher_%04d.bmp", frame);
-    SDL_SaveBMP(s, (std::string(dir) + name).c_str());
-    SDL_DestroySurface(s);
-}
+void Shot(SDL_Renderer* renderer, int frame) { LauncherShot(renderer, frame, "launcher"); }
 
 // XBE_LAUNCHER_PICK (diagnostic, off by default): paths separated by '|' answered to the launcher's file and
 // folder dialogs in turn, instead of showing them; for testing without a desktop
@@ -215,6 +205,19 @@ bool Launcher::Picked(std::string& path) {
 
 void Launcher::Play() { state = 1; }
 void Launcher::Quit() { state = 2; }
+
+// XBE_LAUNCHER_SHOT=<dir> (diagnostic, off by default): the launcher's picture as launcher_NNNN.bmp each 30 frames
+// (and the first start's window as prepare_NNNN.bmp)
+void LauncherShot(SDL_Renderer* renderer, int frame, const char* what) {
+    static const char* dir = std::getenv("XBE_LAUNCHER_SHOT");  // a folder for the BMPs
+    if (!dir || !*dir || frame % 30) return;
+    SDL_Surface* s = SDL_RenderReadPixels(renderer, nullptr);
+    if (!s) return;
+    char name[64];
+    std::snprintf(name, sizeof name, "/%s_%04d.bmp", what, frame);
+    SDL_SaveBMP(s, (std::string(dir) + name).c_str());
+    SDL_DestroySurface(s);
+}
 
 bool RunLauncher() {
     if (!Wanted()) return true;
