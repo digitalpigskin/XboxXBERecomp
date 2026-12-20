@@ -1019,6 +1019,7 @@ void PauseHome(const Game& g, bool input) {
 // Quit to desktop? Keep playing (the focus) or Quit (in the danger colour)
 void QuitDialog(bool input) {
     const Theme& th = T();
+    input = input && ImGui::GetTime() >= g_guard_until;  // not the press that opened it, this frame or the next
     c.dl->AddRectFilled({0, 0}, {c.win_w, c.win_h}, th.scrim);
     const float w = 440, h = 176, x = (kW - w) / 2, y = (kH - kBand - h) / 2;
     c.dl->AddRectFilled(c.P(x, y), c.P(x + w, y + h), th.surface, c.S(12));
@@ -1067,7 +1068,7 @@ void PauseSetup(const Game& g) {
     g_in_game = true;
     // the overlay's fonts are baked once: at the display's size, so they are only ever scaled down in a window
     const app::Mode out = app::OutputPixels();
-    AddFonts(g, std::max(1.0f, float(out.height ? out.height : 1080) / kH));
+    AddFonts(g, std::clamp(float(out.height ? out.height : 1080) / kH, 1.0f, 2.5f));
     // the window's close button opens the quit confirm; pressed again while it asks, the window closes
     app::close_requested = [] {
         if (g_quit_up.load()) return false;

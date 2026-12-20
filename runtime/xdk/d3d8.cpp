@@ -20,6 +20,7 @@
 #include "app/app.h"
 #include "app/platform.h"  // app::HostAspect (Linux Hor+ widening)
 #include "core/diag.h"
+#include "core/input.h"
 #include "core/env.h"
 #include "gpu/backend.h"
 #include "gpu/texture.h"
@@ -1106,6 +1107,7 @@ uint32_t PresentFrame(const char* name) {
     // the display's rate (a vsynced present waits for it; without v-sync the sleep keeps it near 60)
     while (g_backend && app::Paused()) {
         const auto start = std::chrono::steady_clock::now();
+        input::Poll(0);  // at rest while paused; keeps pads (and test pads) up to date for the panel
         g_backend->Present(SurfaceOf(g_buffers[1]));
         std::this_thread::sleep_until(start + std::chrono::microseconds(16000));
     }
