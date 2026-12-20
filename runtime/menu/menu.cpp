@@ -1017,7 +1017,7 @@ void PrepareFrame(app::Prepare& p, const Game& g) {
     std::snprintf(elapsed, sizeof elapsed, "%d:%02d", secs / 60, secs % 60);
     Text(fonts.body, kCaptionPx + 1, x, by + 44, th.ink_faint, elapsed);
 
-    const char* note = "Closing the window stops it; it starts over next time.";
+    const char* note = "Closing the window stops it; it carries on from there next time.";
     const float top = (c.win_h - c.S(kBand) - c.origin.y) / c.s;
     Text(fonts.medium, kCaptionPx + 1, kW - 48 - TextWidth(fonts.medium, kCaptionPx + 1, note), top + 26, th.ink_faint, note);
     ImGui::End();
