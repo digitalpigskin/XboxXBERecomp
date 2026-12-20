@@ -5,6 +5,7 @@
 #include "menu/choose.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cfloat>
 #include <cmath>
@@ -261,6 +262,12 @@ int Menu(int& focus, const std::vector<Item>& items, bool input, Style style) {
         }
         const float ty = y + (step - 4 - kRowPx) / 2 - 1;
         Text(fonts.medium, kRowPx, x + 20, ty, col, items[i].label);
+        if (items[i].tag) {  // a small pill after the label
+            const float tx = x + 20 + TextWidth(fonts.medium, kRowPx, items[i].label) + 12, tw = TextWidth(fonts.medium, kCaptionPx, items[i].tag) + 14;
+            const float cy = y + (step - 4) / 2;
+            c.dl->AddRect(c.P(tx, cy - 10), c.P(tx + tw, cy + 10), Alpha(th.warn, 0.7f), c.S(10), 0, c.S(1));
+            Text(fonts.medium, kCaptionPx, tx + 7, cy - 8, th.warn, items[i].tag);
+        }
         if (!items[i].value.empty()) {
             const std::string& v = items[i].value;
             const float vw = TextWidth(fonts.medium, kRowPx, v), vx = x + w - 20 - vw - (f ? 18 : 0);
@@ -372,6 +379,17 @@ const std::vector<uint32_t> kScales = {50, 75, 100, 125, 150, 200};
 const std::vector<uint32_t> kMsaa = {0, 2, 4, 8};
 const std::vector<uint32_t> kAniso = {0, 2, 4, 8, 16};
 int g_focus_home = 0, g_focus_settings = 0, g_focus_graphics = 0;
+bool g_in_game = false;           // the in-game panel draws the pages, not the launcher
+bool g_restart_pending = false;   // in game: a setting changed that the game reads only at its start
+const char* kAfterRestart = "After restart";
+const char* AfterRestart() { return g_in_game ? kAfterRestart : nullptr; }
+// in game, a line for the panel of a setting that waits for the next start
+void RestartNote(std::vector<Line>& lines) {
+    if (!g_in_game) return;
+    lines.push_back({""});
+    lines.push_back({"Takes effect the next time you start the game.", CurrentTheme().warn});
+}
+void RestartChanged() { if (g_in_game) g_restart_pending = true; }
 
 bool D3D12Chosen() { return app::Get().renderer == "d3d12"; }
 bool Locked30() { return app::Get().frame_lock == 30; }
@@ -437,7 +455,7 @@ void GraphicsScreen(const Game& g, bool input) {
     DrawTitle("Graphics");
     app::Settings& st = app::Get();
     std::vector<Item> items = {{"Display mode", true, DisplayName()},       {"Aspect ratio", true, ShapeName()},
-                               {"Render scale", true, ScaleName(st.render_percent)}, {"Anti-aliasing", true, MsaaName()},
+                               {"Render scale", true, ScaleName(st.render_percent)}, {"Anti-aliasing", true, MsaaName(), false, AfterRestart()},
                                {"Texture filtering", true, AnisoName()},    {"V-sync", true, st.vsync ? "On" : "Off"},
                                {"Recommended settings", true, "", true}};
     enum { kDisplay, kShape, kScale, kMsaaRow, kAnisoRow, kVsync, kDetectRow };
@@ -461,9 +479,12 @@ void GraphicsScreen(const Game& g, bool input) {
                                 "lower is faster."}});
         break;
     case kMsaaRow:
-        Panel("Anti-aliasing", {{MsaaName() + (st.msaa < 2 ? " (default)" : ""), th.ink, true}, {""},
-                                {g.msaa_text}});
+    {
+        std::vector<Line> lines = {{MsaaName() + (st.msaa < 2 ? " (default)" : ""), th.ink, true}, {""}, {g.msaa_text}};
+        RestartNote(lines);
+        Panel("Anti-aliasing", lines);
         break;
+    }
     case kAnisoRow:
         Panel("Texture filtering", {{AnisoName() + (st.aniso < 2 ? " (default)" : ""), th.ink, true}, {""},
                                     {g.aniso_text}});
@@ -489,10 +510,11 @@ void GraphicsScreen(const Game& g, bool input) {
         while (i < 2 && kModes[i] != st.display_mode) i++;
         st.display_mode = kModes[(i + 3 + g_dir) % 3];
         SaveNow(("display " + DisplayName()).c_str());
+        if (g_in_game) app::ApplyDisplay();  // the game window changes at once
         break;
     }
     case kScale: st.render_percent = StepOf(kScales, st.render_percent, 100); SaveNow(ScaleLine().c_str()); break;
-    case kMsaaRow: st.msaa = StepOf(kMsaa, st.msaa, 0); SaveNow(MsaaLine().c_str()); break;
+    case kMsaaRow: st.msaa = StepOf(kMsaa, st.msaa, 0); SaveNow(MsaaLine().c_str()); RestartChanged(); break;
     case kAnisoRow: st.aniso = StepOf(kAniso, st.aniso, 0); SaveNow(AnisoLine().c_str()); break;
     case kVsync: st.vsync = !st.vsync; SaveNow(VsyncLine().c_str()); break;
     case kShape: StepShape(); SaveNow(ShapeLine().c_str()); break;
@@ -513,7 +535,7 @@ void SettingsScreen(const Game& g, bool input) {
     std::vector<Item> items;
 #if defined(_WIN32)
     const int kRenderer = int(items.size());
-    items.push_back({"Renderer", true, D3D12Chosen() ? "Direct3D 12" : "Vulkan"});
+    items.push_back({"Renderer", true, D3D12Chosen() ? "Direct3D 12" : "Vulkan", false, AfterRestart()});
 #else
     const int kRenderer = -2;  // never a menu index, nor Menu's -1 for "nothing chosen"
 #endif
@@ -522,16 +544,19 @@ void SettingsScreen(const Game& g, bool input) {
     const int kFps = int(items.size());
     items.push_back({"Frame rate counter", true, OnOff(ShowFps())});
     const int kPack = int(items.size());
-    items.push_back({"Texture pack", true, OnOff(st.texture_pack)});
+    items.push_back({"Texture pack", true, OnOff(st.texture_pack), false, AfterRestart()});
     // Dump textures, for making a pack, is a settings-file switch (texture_dump), not a player's setting
     const int chosen = Menu(g_focus_settings, items, input);
-    if (g_focus_settings == kRenderer)
-        Panel("Renderer", {{D3D12Chosen() ? "Direct3D 12" : "Vulkan (default)", th.ink, true},
-                           {""},
-                           {"Vulkan is the tested renderer. Direct3D 12 still lacks some of its fixes, so a few "
-                            "scenes can look different. HDR output works only with Direct3D 12."},
-                           {""},
-                           {"If the chosen renderer can't start, the game uses the other one."}});
+    if (g_focus_settings == kRenderer) {
+        std::vector<Line> lines = {{D3D12Chosen() ? "Direct3D 12" : "Vulkan (default)", th.ink, true},
+                                   {""},
+                                   {"Vulkan is the tested renderer. Direct3D 12 still lacks some of its fixes, so a few "
+                                    "scenes can look different. HDR output works only with Direct3D 12."},
+                                   {""},
+                                   {"If the chosen renderer can't start, the game uses the other one."}};
+        RestartNote(lines);
+        Panel("Renderer", lines);
+    }
     else if (g_focus_settings == kLock)
         Panel("Frame rate", {{Locked30() ? "30" : "60 (default)", th.ink, true},
                              {""},
@@ -541,16 +566,20 @@ void SettingsScreen(const Game& g, bool input) {
         Panel("Frame rate counter", {{ShowFps() ? "On" : "Off (default)", th.ink, true},
                                      {""},
                                      {"Shows a small frame rate readout in the top right corner of the game."}});
-    else
-        Panel("Texture pack", {{st.texture_pack ? "On" : "Off (default)", th.ink, true},
-                               {""},
-                               {"Draws replacement images from the textures folder in place of the game's own, where "
-                                "a pack has one."}});
+    else {
+        std::vector<Line> lines = {{st.texture_pack ? "On" : "Off (default)", th.ink, true},
+                                   {""},
+                                   {"Draws replacement images from the textures folder in place of the game's own, where "
+                                    "a pack has one."}};
+        RestartNote(lines);
+        Panel("Texture pack", lines);
+    }
     DrawBar({{'<', "<->", "Change"}, {'B', "Esc", "Back"}});
     DrawNote("Saved automatically");
     if (chosen == kRenderer) {
         st.renderer = D3D12Chosen() ? "vulkan" : "d3d12";
         SaveNow(("renderer " + st.renderer).c_str());
+        RestartChanged();
     } else if (chosen == kLock) {
         st.frame_lock = Locked30() ? 60 : 30;
         SaveNow(LockLine().c_str());
@@ -560,6 +589,7 @@ void SettingsScreen(const Game& g, bool input) {
     } else if (chosen == kPack) {
         st.texture_pack = !st.texture_pack;
         SaveNow(st.texture_pack ? "texture pack on" : "texture pack off");
+        RestartChanged();
     }
     if (Back(input)) screen = kHome;
 }
@@ -802,11 +832,9 @@ void HomeScreen(app::Launcher& l, const Game& g, bool input) {
     }
 }
 
-void Setup(app::Launcher& l, const Game& g) {
+// fonts rasterised at px times the size they are drawn at on the canvas; text is scaled from there
+void AddFonts(const Game& g, float px) {
     ImGuiIO& io = ImGui::GetIO();
-    l.confirm_close = true;  // the window's close button asks, as Exit does
-    // fonts rasterised at the size they are first drawn at; text is scaled from there as the window changes
-    const float px = std::max(1.0f, l.height / kH);
     ImFontConfig cfg;
     cfg.FontDataOwnedByAtlas = false;
     cfg.OversampleH = 2;
@@ -826,6 +854,25 @@ void Setup(app::Launcher& l, const Game& g) {
         LOGW("launcher: fonts failed to load; using ImGui's");
         fonts.title = fonts.heavy = fonts.number = fonts.body = fonts.medium = io.Fonts->AddFontDefault();
     }
+}
+
+void Setup(app::Launcher& l, const Game& g) {
+    l.confirm_close = true;  // the window's close button asks, as Exit does
+    AddFonts(g, std::max(1.0f, l.height / kH));
+}
+
+// a window over the whole display, with the canvas fitted to it
+void BeginCanvas(const char* name) {
+    const ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos({0, 0});
+    ImGui::SetNextWindowSize(io.DisplaySize);
+    ImGui::Begin(name, nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBackground |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBringToFrontOnFocus);
+    c.dl = ImGui::GetWindowDrawList();
+    c.win_w = io.DisplaySize.x, c.win_h = io.DisplaySize.y;
+    c.s = std::min(c.win_w / kW, c.win_h / kH);
+    c.origin = {(c.win_w - kW * c.s) / 2, (c.win_h - kH * c.s) / 2};
 }
 
 void DrawToast() {
@@ -862,16 +909,7 @@ void Frame(app::Launcher& l, const Game& g) {
         else if (g_leaving == Leaving::Asking) l.Quit();
     }
 
-    const ImGuiIO& io = ImGui::GetIO();
-    ImGui::SetNextWindowPos({0, 0});
-    ImGui::SetNextWindowSize(io.DisplaySize);
-    ImGui::Begin("##launcher", nullptr,
-                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBackground |
-                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBringToFrontOnFocus);
-    c.dl = ImGui::GetWindowDrawList();
-    c.win_w = io.DisplaySize.x, c.win_h = io.DisplaySize.y;
-    c.s = std::min(c.win_w / kW, c.win_h / kH);
-    c.origin = {(c.win_w - kW * c.s) / 2, (c.win_h - kH * c.s) / 2};
+    BeginCanvas("##launcher");
 
     const bool busy = (g.busy && g.busy()) || choose::Busy();
     // the first start: once the game is found, offer settings for this PC (answered once, remembered)
@@ -899,6 +937,179 @@ void Frame(app::Launcher& l, const Game& g) {
     DrawToast();
     ExitDialog(l, !((g.busy && g.busy()) || choose::Busy()));  // again: a screen may have started a slow step this frame
     ImGui::End();
+}
+
+// ---- the in-game panel ----
+
+namespace {
+
+bool g_pause_open = false;
+int g_pause_focus = 0;
+double g_sticks_since = -1;   // both stick clicks held since then; -1: not held
+bool g_sticks_spent = false;  // the hold that opened (or closed) the panel: let go before it counts again
+enum class Quit { No, Asking };
+Quit g_quit = Quit::No;
+int g_quit_focus = 0;  // 0 Keep playing, 1 Quit
+std::atomic<bool> g_close_asked{false};  // the window's close button, from the window thread
+std::atomic<bool> g_quit_up{false};      // the confirm is up: a second close closes the window
+
+void OpenPause() {
+    g_pause_open = true, g_pause_focus = 0, screen = kHome;
+    g_guard_until = ImGui::GetTime() + 0.25;  // the press that opened it doesn't choose
+    app::SetPaused(true);
+}
+
+void ClosePause() {
+    g_pause_open = false, g_quit = Quit::No, g_quit_up = false;
+    app::SetPaused(false);
+}
+
+void AskQuit() {
+    g_quit = Quit::Asking, g_quit_focus = 0, g_quit_up = true;
+    g_guard_until = ImGui::GetTime() + 0.5;  // a mashed button doesn't answer it
+}
+
+// F1, or both stick clicks held for half a second
+bool Toggled() {
+    bool toggled = ImGui::IsKeyPressed(ImGuiKey_F1, false);
+    if (ImGui::IsKeyDown(ImGuiKey_GamepadL3) && ImGui::IsKeyDown(ImGuiKey_GamepadR3)) {
+        if (g_sticks_since < 0) g_sticks_since = ImGui::GetTime();
+        if (!g_sticks_spent && ImGui::GetTime() - g_sticks_since >= 0.5) toggled = true, g_sticks_spent = true;
+    } else {
+        g_sticks_since = -1, g_sticks_spent = false;
+    }
+    return toggled;
+}
+
+void PauseHome(const Game& g, bool input) {
+    const Theme& th = g.theme;
+    DrawTitle("Paused");
+    const std::vector<Item> items = {{"Resume"}, {"Settings"}, {"Graphics"}, {"Quit to desktop", true, "", true}};
+    const int chosen = Menu(g_pause_focus, items, input);
+    std::vector<Line> lines;
+    const char* heading = items[size_t(g_pause_focus)].label.c_str();
+    switch (g_pause_focus) {
+    case 0: lines = {{"Back to the game, where you left it."}}; break;
+    case 1:
+        lines = {{LockLine(), th.ink, true}, {FpsLine(), th.ink, true},
+#if defined(_WIN32)
+                 {RendererLine(), th.ink, true},
+#endif
+                 {""}, {"Frame rate, the frame rate counter and texture packs."}};
+        break;
+    case 2:
+        lines = {{DisplayLine(), th.ink, true}, {ShapeLine(), th.ink, true}, {ScaleLine(), th.ink, true},
+                 {MsaaLine(), th.ink, true}, {AnisoLine(), th.ink, true}, {VsyncLine(), th.ink, true}};
+        break;
+    default: lines = {{"Close the game. Anything since your last save in the game is lost."}}; break;
+    }
+    if (g_restart_pending && g_pause_focus != 3) {
+        lines.push_back({""});
+        lines.push_back({"Some of your changes take effect the next time you start the game.", th.warn});
+    }
+    Panel(heading, lines);
+    DrawBar({{'A', "Enter", "Select"}, {'B', "Esc", "Resume"}});
+    if (chosen == 0) ClosePause();
+    else if (chosen == 1) screen = kSettings, g_focus_settings = 0;
+    else if (chosen == 2) screen = kGraphics, g_focus_graphics = 0;
+    else if (chosen == 3) AskQuit();
+    else if (g_pause_open && Back(input)) ClosePause();
+}
+
+// Quit to desktop? Keep playing (the focus) or Quit (in the danger colour)
+void QuitDialog(bool input) {
+    const Theme& th = T();
+    c.dl->AddRectFilled({0, 0}, {c.win_w, c.win_h}, th.scrim);
+    const float w = 440, h = 176, x = (kW - w) / 2, y = (kH - kBand - h) / 2;
+    c.dl->AddRectFilled(c.P(x, y), c.P(x + w, y + h), th.surface, c.S(12));
+    c.dl->AddRect(c.P(x, y), c.P(x + w, y + h), th.hairline, c.S(12), 0, c.S(1));
+    Text(fonts.title, 30, x + 28, y + 24, th.ink, "QUIT TO DESKTOP?");
+    Text(fonts.body, kBodyPx, x + 28, y + 62, th.ink_faint, "Anything since your last save in the game is lost.");
+    const char* labels[2] = {"KEEP PLAYING", "QUIT"};
+    float bx = x + 28;
+    int chosen = -1;
+    for (int i = 0; i < 2; i++) {
+        const float bw = TextWidth(fonts.title, 20, labels[i]) + 40, by = y + 110, bh = 40;
+        const bool f = g_quit_focus == i;
+        if (input && ImGui::IsMouseHoveringRect(c.P(bx, by), c.P(bx + bw, by + bh), false)) {
+            const ImVec2 d = ImGui::GetIO().MouseDelta;
+            if (d.x != 0 || d.y != 0) g_quit_focus = i;
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) chosen = i;
+        }
+        const ImU32 fill = i == 1 ? th.bad : th.accent;
+        c.dl->AddRectFilled(c.P(bx, by), c.P(bx + bw, by + bh), f ? fill : th.raised, c.S(6));
+        c.dl->AddRect(c.P(bx, by), c.P(bx + bw, by + bh), f ? fill : i == 1 ? Alpha(th.bad, 0.6f) : th.hairline, c.S(6), 0, c.S(1));
+        const ImU32 ink = f ? (i == 1 ? IM_COL32(255, 255, 255, 255) : th.accent_ink) : i == 1 ? th.bad : th.ink;
+        Text(fonts.title, 20, bx + 20, by + 9, ink, labels[i]);
+        bx += bw + 12;
+    }
+    DrawBar({{'A', "Enter", "Choose"}, {'B', "Esc", "Keep playing"}}, true);
+    if (input) {
+        if (Key({ImGuiKey_LeftArrow, ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadLStickLeft})) g_quit_focus = 0;
+        if (Key({ImGuiKey_RightArrow, ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickRight})) g_quit_focus = 1;
+        if (KeyOnce({ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_GamepadFaceDown}) || Clicked('A'))
+            chosen = g_quit_focus;
+        if (Back(input)) chosen = 0;
+    }
+    if (chosen == 0) {
+        g_quit = Quit::No, g_quit_up = false;
+    } else if (chosen == 1) {
+        LOGR("game: quit to desktop from the in-game panel");
+        app::RequestQuit();
+    }
+}
+
+}  // namespace
+
+void PauseSetup(const Game& g) {
+    if (!ImGui::GetCurrentContext()) return;
+    g_game = &g;
+    g_in_game = true;
+    // the overlay's fonts are baked once: at the display's size, so they are only ever scaled down in a window
+    const app::Mode out = app::OutputPixels();
+    AddFonts(g, std::max(1.0f, float(out.height ? out.height : 1080) / kH));
+    // the window's close button opens the quit confirm; pressed again while it asks, the window closes
+    app::close_requested = [] {
+        if (g_quit_up.load()) return false;
+        g_close_asked = true;
+        return true;
+    };
+}
+
+bool PausePanel(const Game& g) {
+    g_game = &g;
+    g_in_game = true;
+    if (!fonts.title) return false;  // PauseSetup hasn't run
+    bool toggled = Toggled();
+    if (g_close_asked.exchange(false)) {
+        if (!g_pause_open) OpenPause();
+        AskQuit();
+        toggled = false;
+    }
+    if (toggled) {
+        if (g_pause_open) ClosePause();
+        else OpenPause();
+    }
+    if (!g_pause_open) return false;
+    BeginCanvas("##pause");
+    const Theme& th = g.theme;
+    c.dl->AddRectFilled({0, 0}, {c.win_w, c.win_h}, Alpha(th.bg, 0.86f));  // the paused game, dimmed behind the pages
+    const bool input = ImGui::GetTime() >= g_guard_until;
+    g_panel_top = 106;
+    g_click = input ? g_click_next : 0;
+    g_click_next = 0;
+    g_dialog_up = g_quit == Quit::Asking;
+    const bool pages = input && !g_dialog_up;
+    switch (screen) {
+    case kSettings: SettingsScreen(g, pages); break;
+    case kGraphics: GraphicsScreen(g, pages); break;
+    case kDetect: OfferScreen(g, pages, false); break;
+    default: PauseHome(g, pages); break;
+    }
+    DrawToast();
+    if (g_quit == Quit::Asking) QuitDialog(input);
+    ImGui::End();
+    return g_pause_open;
 }
 
 }  // namespace menu

@@ -46,6 +46,7 @@
 #include "gpu/backend.h"  // gpu::g_capture (F3)
 #include "gpu/vulkan.h"
 #include "image_symbols.h"
+#include "audio/audio.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
@@ -405,7 +406,8 @@ bool HandleEvent(const SDL_Event& e) {  // window thread; true: quit
         return false;
     }
     if (e.type == SDL_EVENT_QUIT) return true;
-    if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && g_window && e.window.windowID == SDL_GetWindowID(g_window)) return true;
+    if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && g_window && e.window.windowID == SDL_GetWindowID(g_window))
+        return !(app::close_requested && app::close_requested());  // the game's confirm, where it has one
     // Pixel size / display scale changes refresh the cached drawable size; the
     // Vulkan backend polls it (platform::ClientSize) in ResizeSwapIfNeeded and
     // recreates the swapchain at the new size - on Wayland the swapchain
@@ -498,6 +500,22 @@ void RequestQuit() {
     SDL_Event e{};
     e.type = SDL_EVENT_QUIT;
     SDL_PushEvent(&e);
+}
+
+namespace {
+std::atomic<bool> g_paused{false};
+}  // namespace
+
+std::function<bool()> close_requested;
+
+bool Paused() { return g_paused.load(std::memory_order_acquire); }
+
+void SetPaused(bool paused) {
+    if (g_paused.exchange(paused, std::memory_order_acq_rel) == paused) return;
+    kernel::PauseClock(paused);
+    audio::SetPaused(paused);
+    input::Withhold(paused);
+    LOGR("app: %s", paused ? "paused" : "resumed");
 }
 
 std::recursive_mutex& UiLock() {

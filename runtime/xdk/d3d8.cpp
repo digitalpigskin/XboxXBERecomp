@@ -624,6 +624,11 @@ void VerticalBlank(X86Context& ctx) {
     uint32_t info = mem::AllocSystem(12), shown = 0;
     auto next = clock::now();
     for (;;) {
+        if (app::Paused()) {  // the in-game panel: no vertical blanks, so nothing the title counts by them moves on
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            next = clock::now();
+            continue;
+        }
         next = std::max(next + std::chrono::microseconds(uint64_t(16667.0 / TimeScale())), clock::now());
         std::this_thread::sleep_until(next);
         uint32_t count = Dev(XDK_CDevice_VBlankCount) + 1, swaps = Dev(kDevSwapCount);
@@ -1097,6 +1102,13 @@ uint32_t PresentFrame(const char* name) {
     }
     const uint32_t vblanks = PresentVblanks();
     if (g_backend && !g_skip_frame) g_backend->Present(SurfaceOf(g_buffers[1]));
+    // the in-game panel: the title stands still here, its last frame shown again with the panel over it, at about
+    // the display's rate (a vsynced present waits for it; without v-sync the sleep keeps it near 60)
+    while (g_backend && app::Paused()) {
+        const auto start = std::chrono::steady_clock::now();
+        g_backend->Present(SurfaceOf(g_buffers[1]));
+        std::this_thread::sleep_until(start + std::chrono::microseconds(16000));
+    }
     // the next frame is shown when it ends two vblanks or more after this one (if shown) or the last one shown,
     // taking its interval to be this one's
     if (app::Get().frame_lock == 30) {
