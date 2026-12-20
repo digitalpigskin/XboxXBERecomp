@@ -101,6 +101,7 @@ struct Item {
     bool enabled = true;
     std::string value;  // a setting's value: shown at the right, changed with left and right
     bool apart = false;  // an action among settings ("Recommended settings"): a rule above it sets it apart
+    const char* tag = nullptr;  // a small word after the label ("After restart"); null: none
 };
 enum class Style { Home, Rows };
 // Home's menu column (Style::Home) or a panel of setting rows (Style::Rows). Returns the item chosen this frame, or
@@ -121,6 +122,9 @@ bool Key(std::initializer_list<ImGuiKey> keys);      // pressed, with repeat
 bool KeyOnce(std::initializer_list<ImGuiKey> keys);  // pressed, without repeat
 bool Clicked(char button);                           // a click on that button's hint, this frame
 bool Back(bool input);                               // B, Esc or Backspace
+// the pointer moved this frame: by the player, not because the window changed size (a display mode change) or moved
+// under a still pointer, which would otherwise move the focus to whatever row is now under it
+bool MouseMoved();
 
 // a setting changed: saved to the settings file at once, logged and shown with a "Saved" toast
 void SaveNow(const char* what);
@@ -212,5 +216,13 @@ struct Game {
 
 // the whole menu, one frame: GameInfo::launcher's body
 void Frame(app::Launcher& l, const Game& g);
+
+// ---- the in-game panel: Resume, Settings, Graphics and Quit to desktop, over the paused game (app::SetPaused) ----
+// Opens with F1, or both stick clicks held for half a second; B, Esc or F1 resume. Settings and Graphics are the
+// launcher's own pages; a change that needs a restart says so. The window's close button asks before quitting.
+// A game opts in: PauseSetup from GameInfo::window (the overlay's ImGui context, before a renderer builds its font
+// texture), then PausePanel from GameInfo::ui every frame, first. While it returns true, draw nothing else.
+void PauseSetup(const Game& g);
+bool PausePanel(const Game& g);
 
 }  // namespace menu

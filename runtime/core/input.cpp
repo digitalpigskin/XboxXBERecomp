@@ -2,6 +2,7 @@
 #include "core/input.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
@@ -320,7 +321,42 @@ void OnDeviceEvent(uint32_t type, uint32_t which) {
     else if (type == SDL_EVENT_JOYSTICK_ADDED) NoteJoystick(SDL_JoystickID(which));
 }
 
+std::atomic<bool> g_withheld{false};
+std::atomic<uint32_t> g_until_released{0};  // a bit per port: at rest until let go
+
+void Withhold(bool withhold) {
+    g_withheld.store(withhold, std::memory_order_relaxed);
+    if (!withhold) g_until_released.store(0xF, std::memory_order_relaxed);
+}
+
+namespace {
+bool AtRest(const Pad& p) {
+    constexpr int kDead = 8000;  // a stick near the middle
+    if (p.buttons) return false;
+    for (uint8_t a : p.analog)
+        if (a > 30) return false;
+    for (int16_t v : {p.lx, p.ly, p.rx, p.ry})
+        if (v > kDead || v < -kDead) return false;
+    return true;
+}
+}  // namespace
+
 Pad Poll(int port) {
+    Pad p = PollPad(port);
+    if (port < 0 || port >= 4) return p;
+    const uint32_t bit = 1u << port;
+    const bool hold = g_withheld.load(std::memory_order_relaxed) ||
+                      ((g_until_released.load(std::memory_order_relaxed) & bit) && !AtRest(p));
+    if (!hold) {
+        g_until_released.fetch_and(~bit, std::memory_order_relaxed);
+        return p;
+    }
+    Pad rest;
+    rest.connected = p.connected;
+    return rest;
+}
+
+Pad PollPad(int port) {
     Pad p;
     {
         std::lock_guard lock(g_lock);
