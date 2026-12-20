@@ -54,7 +54,11 @@
 #endif
 #include <glslang/Public/ResourceLimits.h>
 #include <glslang/Public/ShaderLang.h>
+#if defined(XBE_GLSLANG_BUILT)
+#include <SPIRV/GlslangToSpv.h>  // XBE_GLSLANG_STATIC: glslang's source tree, where SPIRV/ sits at the top
+#else
 #include <glslang/SPIRV/GlslangToSpv.h>
+#endif
 #endif
 
 namespace gpu {
