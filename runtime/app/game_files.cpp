@@ -20,6 +20,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -32,7 +33,8 @@
 #include "kernel/crypto.h"
 #include "kernel/disc.h"
 
-extern const char kImageSha1[];  // the xbe recompiled into this executable, written by CMake
+extern const char kImageSha1[];      // the xbe recompiled into this executable, written by CMake
+extern const uint32_t kImageTitleId;  // its certificate's title ID, from the game's config (0 unknown)
 
 namespace app {
 
@@ -286,22 +288,100 @@ struct Search {
     GameFiles files;
     std::unique_ptr<kernel::Disc> disc;  // the image to mount as D:, null for an extracted folder
     uint64_t incomplete_files = 0;       // Incomplete: the game data files the folder holds besides its xbe
+    std::string problem, fix;            // None (and Other): what was found instead, and what to do
 };
 
-Search SearchFor(const fs::path& where) {
+void Note(Search& s, std::string problem, std::string fix) {
+    if (s.problem.empty()) s.problem = std::move(problem), s.fix = std::move(fix);
+}
+
+// A file's first bytes, for telling archives and other image containers from an Xbox disc image
+std::string Sniff(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    char b[16] = {};
+    if (!f.read(b, sizeof b) && f.gcount() == 0) return {};
+    return std::string(b, size_t(f.gcount()));
+}
+
+struct Container { const char* magic; size_t size; const char* name; bool archive; };
+constexpr Container kContainers[] = {
+    {"PK\x03\x04", 4, "a .zip archive", true},       {"7z\xBC\xAF\x27\x1C", 6, "a .7z archive", true},
+    {"Rar!\x1A\x07", 6, "a .rar archive", true},     {"\x1F\x8B", 2, "a .gz archive", true},
+    {"\xFD" "7zXZ", 5, "an .xz archive", true},       {"CISO", 4, "a compressed .cso image", false},
+    {"MComprHD", 8, "a .chd image", false},             {"WBFS", 4, "a .wbfs image", false},
+};
+
+// The certificate in an xbe: its title ID, title name and region flags
+struct Certificate { uint32_t title_id = 0; std::string name; uint32_t region = 0; bool ok = false; };
+Certificate ReadCertificate(const std::vector<uint8_t>& x) {
+    Certificate c;
+    auto u32 = [&](size_t at) {
+        uint32_t v = 0;
+        if (at + 4 <= x.size()) std::memcpy(&v, x.data() + at, 4);
+        return v;
+    };
+    if (x.size() < 0x180 || std::memcmp(x.data(), "XBEH", 4) != 0) return c;
+    const uint32_t base = u32(0x104), cert = u32(0x118);
+    if (cert < base || size_t(cert - base) + 0xB0 > x.size()) return c;
+    const size_t at = cert - base;
+    c.title_id = u32(at + 0x8);
+    for (size_t i = 0; i < 40; i++) {  // UTF-16LE, ASCII in practice
+        const uint16_t ch = uint16_t(x[at + 0xC + i * 2] | (x[at + 0xD + i * 2] << 8));
+        if (!ch) break;
+        c.name += ch < 0x80 ? char(ch) : '?';
+    }
+    c.region = u32(at + 0xA0);
+    c.ok = true;
+    return c;
+}
+
+std::string RegionWords(uint32_t r) {
+    std::string out;
+    auto add = [&](const char* w) { out += out.empty() ? w : std::string(" and ") + w; };
+    if (r & 1) add("North America");
+    if (r & 2) add("Japan");
+    if (r & 4) add("Europe and elsewhere");
+    return out.empty() ? "another region" : out;
+}
+
+Search SearchFor(const fs::path& where, int depth = 0) {
     Search out;
     std::error_code ec;
     fs::path folder;
     std::vector<fs::path> isos;
+    std::vector<fs::path> subfolders;  // looked into when this folder holds nothing (a parent of the game)
     if (fs::is_directory(where, ec)) {
         folder = where;
-        for (auto& e : fs::directory_iterator(where, ec))
+        for (auto& e : fs::directory_iterator(where, ec)) {
             if (IsDiscImageName(e.path()) && e.is_regular_file(ec)) isos.push_back(e.path());
+            else if (e.is_directory(ec) && !e.is_symlink(ec)) subfolders.push_back(e.path());
+        }
         std::sort(isos.begin(), isos.end());
+        std::sort(subfolders.begin(), subfolders.end());
+        if (ec) Note(out, "This folder can't be read (" + ec.message() + ").",
+                      "Check its permissions, or choose another folder.");
     } else if (fs::is_regular_file(where, ec)) {
-        if (Fold(Utf8(where.extension())) == ".xbe") folder = where.parent_path();
-        else isos.push_back(where);  // any other file is tried as a disc image (.iso, .xiso, ...)
+        if (Fold(Utf8(where.extension())) == ".xbe") {
+            folder = where.parent_path();
+        } else {
+            // any other file is tried as a disc image (.iso, .xiso, .img, a renamed file...), unless it's plainly not one
+            if (!std::ifstream(where, std::ios::binary)) {
+                Note(out, "This file can't be read (permission denied or in use).",
+                     "Check its permissions, or copy it to a folder of your own.");
+                return out;
+            }
+            const std::string head = Sniff(where);
+            for (const Container& k : kContainers)
+                if (head.size() >= k.size && std::memcmp(head.data(), k.magic, k.size) == 0) {
+                    Note(out, std::string("This is ") + k.name + ", not a disc image.",
+                         k.archive ? "Extract it first, then choose the .iso inside."
+                                   : "Convert it to a plain .iso first, then choose that.");
+                    return out;
+                }
+            isos.push_back(where);
+        }
     } else {
+        Note(out, "Nothing is there now.", "If it's on a drive that isn't connected, connect it; otherwise choose the game again.");
         return out;
     }
 
@@ -331,11 +411,21 @@ Search SearchFor(const fs::path& where) {
             out.disc = std::move(disc);
             return true;
         }
+        const Certificate cert = ReadCertificate(xbe);
+        if (cert.ok && kImageTitleId && cert.title_id != kImageTitleId) {
+            // another title altogether: nothing to offer, only to say what it is
+            LOGR("game: %s is title %08X (%s), not %08X", Utf8(name).c_str(), cert.title_id, cert.name.c_str(), kImageTitleId);
+            Note(out, "This is a different game" + (cert.name.empty() ? std::string() : " (" + cert.name + ")") + ".",
+                 "Choose your copy of this game instead.");
+            return false;
+        }
         if (other.match == GameMatch::None) {
             other.match = GameMatch::Other;
             other.name = name;
             other.files = {dir, std::move(xbe)};
             other.disc = std::move(disc);
+            if (cert.ok) other.problem = "for " + RegionWords(cert.region);
+            other.fix = "This build was made from one release; another release may not run. Play anyway, or choose that release.";
         }
         return false;
     };
@@ -352,18 +442,37 @@ Search SearchFor(const fs::path& where) {
         std::string error;
         if (!disc->Open(iso, error)) {
             LOGW("game: %s: %s", Utf8(iso).c_str(), error.c_str());
+            if (error == "cannot open the file")
+                Note(out, "This file can't be read (permission denied or in use).",
+                     "Check its permissions, or copy it to a folder of your own.");
+            else
+                Note(out, "This isn't an original Xbox disc image.",
+                     "Choose the game's disc image (.iso), or the folder of an extracted copy.");
             continue;
         }
         LOGR("game: %s holds %llu file(s)", Utf8(iso).c_str(),
              (unsigned long long)CountDiscFiles(disc->Find(std::vector<std::string>{})));
         if (!disc->Load(IMAGE_XBE, xbe)) {
             LOGW("game: %s has no %s", Utf8(iso).c_str(), IMAGE_XBE);
+            Note(out, std::string("This disc image has no ") + IMAGE_XBE + ".", "Choose the game's own disc image.");
             continue;
         }
         if (consider(iso, iso.parent_path(), std::move(xbe), std::move(disc), false)) return out;
     }
     if (incomplete.match == GameMatch::Incomplete) return incomplete;
-    return other;
+    if (other.match == GameMatch::Other) return other;
+    // a folder that holds the game one level down (the folder an archive was extracted into, say)
+    if (depth == 0 && host_xbe.empty() && isos.empty()) {
+        for (const fs::path& sub : subfolders) {
+            Search inner = SearchFor(sub, 1);
+            if (inner.match != GameMatch::None) return inner;
+            if (out.problem.empty() && !inner.problem.empty()) out.problem = inner.problem, out.fix = inner.fix;
+        }
+        if (out.problem.empty() && !folder.empty())
+            Note(out, "There's no disc image or default.xbe in this folder.",
+                 "Choose the disc image itself (.iso), or the folder holding the extracted game.");
+    }
+    return out;
 }
 
 }  // namespace
@@ -386,8 +495,10 @@ GameProbe ProbeGame(const std::filesystem::path& where) {
     case GameMatch::This: probe.what = found.disc ? "disc image" : "extracted game folder"; break;
     case GameMatch::Incomplete: probe.what = "game folder without its data files"; break;
     case GameMatch::Other: probe.what = "a different release of the game"; break;
-    case GameMatch::None: probe.what = "no game found here"; break;
+    case GameMatch::None: probe.what = found.problem.empty() ? "no game found here" : found.problem; break;
     }
+    if (found.match != GameMatch::This) probe.fix = found.fix;
+    if (found.match == GameMatch::Other && !found.problem.empty()) probe.what += ", " + found.problem;
     return probe;
 }
 

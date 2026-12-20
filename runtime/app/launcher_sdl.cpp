@@ -42,8 +42,8 @@ void SDLCALL OnPicked(void*, const char* const* files, int) {
 }
 
 // XBE_LAUNCHER_KEYS (diagnostic, off by default): a comma list of keys (up, down, left, right, a, b) or pad buttons
-// (pad_up, pad_down, pad_left, pad_right, pad_a, pad_b, pad_x, pad_y, pad_lb, pad_rb), click:X:Y (window units) or
-// close (the window's close button)
+// (pad_up, pad_down, pad_left, pad_right, pad_a, pad_b, pad_x, pad_y, pad_lb, pad_rb), click:X:Y (window units),
+// close (the window's close button) or drop:PATH (a file or folder dropped on the window; no commas in PATH)
 // pressed one each 20 frames
 // from frame 60, to drive the launcher without a desktop
 void ScriptedKeys(int frame) {
@@ -80,6 +80,19 @@ void ScriptedKeys(int frame) {
             SDL_Event ev{};
             ev.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
             ev.window.windowID = SDL_GetWindowID(g_launcher_window);
+            SDL_PushEvent(&ev);
+        }
+        return;
+    }
+    // drop:PATH, a file or folder dropped on the window
+    if (k.rfind("drop:", 0) == 0) {
+        if ((frame - 60) % 20 == 0 && g_launcher_window) {
+            SDL_Event ev{};
+            ev.type = SDL_EVENT_DROP_FILE;
+            ev.drop.windowID = SDL_GetWindowID(g_launcher_window);
+            static std::string path;  // SDL reads it when the event is polled, later this frame
+            path = k.substr(5);
+            ev.drop.data = path.c_str();
             SDL_PushEvent(&ev);
         }
         return;
@@ -261,6 +274,10 @@ bool RunLauncher() {
                 LOGR("launcher: pad %u: %s", unsigned(e.gdevice.which), name ? name : "(unnamed)");
             }
             if (e.type == SDL_EVENT_QUIT) launcher.state = 2;
+            if (e.type == SDL_EVENT_DROP_FILE && e.drop.data) {  // the last of several dropped at once wins
+                launcher.dropped = e.drop.data;
+                LOGR("launcher: dropped %s", launcher.dropped.c_str());
+            }
             if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == SDL_GetWindowID(window)) {
                 if (launcher.confirm_close) launcher.close_requested = true;
                 else launcher.state = 2;
@@ -278,6 +295,7 @@ bool RunLauncher() {
         input::TickTestPads();
         ImGui::NewFrame();
         kGame.launcher(launcher);
+        launcher.dropped.clear();
         ImGui::Render();
         // ImGui works in window units; the renderer draws in pixels
         SDL_SetRenderScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);

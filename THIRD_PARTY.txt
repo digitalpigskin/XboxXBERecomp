@@ -86,3 +86,9 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+
+Barlow and Barlow Condensed (https://github.com/jpt/barlow), in res/fonts, compiled in for the startup menu
+(runtime/menu): Regular, Medium, Condensed SemiBold, Condensed Bold, Condensed Bold Italic, Condensed SemiBold Italic.
+
+SIL Open Font License, Version 1.1: the full text is res/fonts/OFL.txt.
