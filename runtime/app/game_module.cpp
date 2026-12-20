@@ -262,12 +262,15 @@ struct Outcome {
 
 Outcome Failed(const std::string& what, const fs::path& log = {}) { return {false, what, log}; }
 
-// recompiles the xbe and builds the module at `module` (in dir)
+// recompiles the xbe and builds the module at `module` (in dir). A build stopped part way (the window closed, the
+// machine shut down) carries on where it stopped at the next start: dir is named after the xbe and the kit, so what
+// it holds was made from the same inputs. The recompiler's output counts once its stamp is written, an object once
+// it exists (clang writes it under another name and renames it when done).
 Outcome Build(std::vector<uint8_t> xbe, fs::path kit, fs::path dir, fs::path module, std::string cxx,
               std::vector<std::string> target_flags, std::vector<std::string> link_flags) {
     std::error_code ec;
     const fs::path work = dir / "build", gen = work / "gen", obj = work / "obj", logs = work / "logs";
-    fs::remove_all(work, ec);
+    const fs::path recompiled = gen / "recompiled.stamp";
     for (auto& d : {gen, obj, logs}) fs::create_directories(d, ec);
     if (ec) return Failed("cannot write to " + Utf8(dir));
     {
@@ -288,7 +291,11 @@ Outcome Build(std::vector<uint8_t> xbe, fs::path kit, fs::path dir, fs::path mod
     std::vector<Job> step = {{{recomp, Utf8(kit / "config" / "game.toml"), Utf8(work / "default.xbe"), Utf8(gen),
                                "--xdk", Utf8(kit / "xdk"), "--host-funcs", Utf8(kit / "host_funcs.txt")},
                               logs / "recompile.log"}};
-    if (!RunJobs(step, 1, failed, 0, kRecompiled)) return g_cancel ? Outcome{} : Failed("the recompiler failed", step[0].log);
+    if (!fs::exists(recompiled, ec)) {
+        if (!RunJobs(step, 1, failed, 0, kRecompiled))
+            return g_cancel ? Outcome{} : Failed("the recompiler failed", step[0].log);
+        std::ofstream(recompiled) << "done\n";
+    }
 
     std::vector<fs::path> sources;
     for (auto& e : fs::directory_iterator(gen, ec))
@@ -315,18 +322,23 @@ Outcome Build(std::vector<uint8_t> xbe, fs::path kit, fs::path dir, fs::path mod
     std::vector<Job> compile;
     std::vector<std::string> objects;
     for (auto& src : sources) {
-        std::string o = Utf8(obj / (src.stem().string() + ".o"));
+        const fs::path o = obj / (src.stem().string() + ".o");
+        objects.push_back(Utf8(o));
+        if (fs::exists(o, ec) && fs::file_size(o, ec) > 0) continue;  // built before the last start stopped
         Job j{flags, logs / (src.stem().string() + ".log")};
-        j.argv.insert(j.argv.end(), {"-c", Utf8(src), "-o", o});
+        j.argv.insert(j.argv.end(), {"-c", Utf8(src), "-o", Utf8(o)});
         compile.push_back(j);
-        objects.push_back(o);
     }
+    const size_t kept = sources.size() - compile.size();
+    if (kept) LOGR("game module: carrying on, %zu of %zu sources already built", kept, sources.size());
+    const float from = kRecompiled + (kCompiled - kRecompiled) * float(kept) / float(sources.size());
+    g_fraction = from;
     unsigned threads = (std::max)(1u, std::thread::hardware_concurrency());
     if (uint64_t mb = AvailableMB()) threads = unsigned((std::min)(uint64_t(threads), (std::max)(uint64_t(1), mb / kJobMB)));
-    LOGR("game module: %zu sources, up to %u at a time (%llu MB free)", sources.size(), threads,
+    LOGR("game module: %zu sources to build, up to %u at a time (%llu MB free)", compile.size(), threads,
          (unsigned long long)AvailableMB());
     g_stage = "Building it for this computer";
-    if (!RunJobs(compile, threads, failed, kRecompiled, kCompiled))
+    if (!compile.empty() && !RunJobs(compile, threads, failed, from, kCompiled))
         return g_cancel ? Outcome{} : Failed("the compiler failed", compile[failed].log);
 
     g_stage = "Finishing";
