@@ -402,6 +402,7 @@ bool ShowProgress(std::future<Outcome>& build, std::chrono::steady_clock::time_p
     draw(p);
     p.setup = false;
 
+    Uint64 next_frame = 0;
     for (int frame = 0; build.wait_for(std::chrono::seconds(0)) != std::future_status::ready; frame++) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
@@ -424,6 +425,11 @@ bool ShowProgress(std::future<Outcome>& build, std::chrono::steady_clock::time_p
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
         LauncherShot(renderer, frame, "prepare");
         SDL_RenderPresent(renderer);
+        // at most 60 frames a second: where the renderer ignores vsync (seen on a Steam Deck's desktop) the window
+        // would otherwise take a core from the compiler
+        const Uint64 now = SDL_GetTicksNS();
+        if (now < next_frame) SDL_DelayNS(next_frame - now);
+        next_frame = (std::max)(now, next_frame) + 16'666'667;
     }
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
