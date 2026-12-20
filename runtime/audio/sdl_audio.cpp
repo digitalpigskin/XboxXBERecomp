@@ -38,6 +38,7 @@ constexpr int kMaxChunksPerCallback = 20;
 std::atomic<uint64_t> g_submitted{0}, g_rendered{0};
 std::atomic<float> g_peak{0.0f};
 std::atomic<bool> g_started{false};
+std::atomic<bool> g_paused{false};
 
 struct Output {
     std::function<void(float*, uint32_t)> render;
@@ -61,6 +62,12 @@ void SDLCALL OnGet(void* userdata, SDL_AudioStream* stream, int additional_amoun
     int chunks = (additional_amount + kChunkBytes - 1) / kChunkBytes;
     if (chunks > kMaxChunksPerCallback) chunks = kMaxChunksPerCallback;
     for (int c = 0; c < chunks; c++) {
+        // paused: silence, and the mixer isn't pulled (the stream keeps asking, so the watcher sees no stall)
+        if (g_paused.load(std::memory_order_relaxed)) {
+            std::fill(std::begin(o->buf), std::end(o->buf), 0.0f);
+            if (!SDL_PutAudioStreamData(stream, o->buf, kChunkBytes)) return;
+            continue;
+        }
         o->render(o->buf, kFrames);
         g_rendered.fetch_add(1, std::memory_order_relaxed);
         float peak = 0.0f;
@@ -188,6 +195,8 @@ void CloseStream(Output* o) {
 }
 
 }  // namespace
+
+void SetPaused(bool paused) { g_paused.store(paused, std::memory_order_relaxed); }
 
 void StartOutput(std::function<void(float*, uint32_t)> render) {
     // dsound guards its own start, but a second stream/callback pair would

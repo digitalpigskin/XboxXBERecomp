@@ -99,12 +99,12 @@ fs::path& LastDir(const BrowseMode& mode) { return g_last_dirs[mode.history]; }
 const BrowseMode& GameMode() {
     static const BrowseMode m = [] {
         BrowseMode b;
-        b.title = "Choose Game";
-        b.crumb = "Home · Game";
+        b.title = "Choose your disc";
         b.extensions = {".ISO", ".XISO", ".XBE"};
-        b.choose_label = "Use This Folder";
-        b.help = "Shown: folders, disc images (.iso, .xiso) and default.xbe. Choose an image, an xbe, or "
-                 "Use This Folder on a folder of extracted files.";
+        b.choose_label = "Use this folder";
+        b.choose_hint = "For extracted files";
+        b.kinds = {{".ISO", "Disc image"}, {".XISO", "Disc image"}, {".XBE", "Extracted game"}};
+        b.help = "Pick your disc image (.iso, .xiso), or the folder you extracted it to.";
         b.history = "game";
         b.dialog_name = "Disc images and xbe";
         b.dialog_filters = "iso;xiso;xbe";
@@ -178,13 +178,12 @@ void LoadDir(const fs::path& dir) {
     g_br.dir = dir;
     g_br.error.clear();
     g_br.entries.clear();
-    if (!g_br.mode->choose_label.empty()) g_br.entries.push_back({Entry::Choose, g_br.mode->choose_label, dir});
     {
         const fs::path parent = dir.parent_path();
         const bool top = parent.empty() || parent == dir;
         std::string pname = top ? std::string() : app::Utf8(parent.filename());
         if (!top && pname.empty()) pname = app::Utf8(parent);  // a drive or /
-        g_br.entries.push_back({Entry::Up, top ? "Up to Places" : "Up to " + pname, top ? fs::path() : parent});
+        g_br.entries.push_back({Entry::Up, top ? "Up to places" : "Up one folder", top ? fs::path() : parent});
     }
     std::vector<Entry> folders, files;
     std::error_code ec;
@@ -194,14 +193,36 @@ void LoadDir(const fs::path& dir) {
         std::error_code ec2;
         const std::string name = app::Utf8(it->path().filename());
         if (name.empty() || name[0] == '.' || name[0] == '$') continue;  // hidden and system entries
+#if defined(_WIN32)
+        // and Windows' own: hidden or system (the profile's junctions to old folder names open to nothing)
+        if (const DWORD a = GetFileAttributesW(it->path().c_str());
+            a != INVALID_FILE_ATTRIBUTES && (a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)))
+            continue;
+#endif
         if (it->is_directory(ec2)) folders.push_back({Entry::Folder, name, it->path()});
         else if (it->is_regular_file(ec2) && Matches(*g_br.mode, it->path())) files.push_back({Entry::File, name, it->path()});
     }
     auto by_name = [](const Entry& a, const Entry& b) { return Upper(a.label) < Upper(b.label); };
     std::sort(folders.begin(), folders.end(), by_name);
     std::sort(files.begin(), files.end(), by_name);
-    for (auto* v : {&folders, &files}) g_br.entries.insert(g_br.entries.end(), v->begin(), v->end());
-    g_br.focus = g_br.top = 0;
+    // what can be chosen first, then where to look: files, folders, and choosing the folder itself last
+    for (auto* v : {&files, &folders}) g_br.entries.insert(g_br.entries.end(), v->begin(), v->end());
+    if (!g_br.mode->choose_label.empty()) g_br.entries.push_back({Entry::Choose, g_br.mode->choose_label, dir});
+    // The focus on the file a player most likely wants, so A at once takes it: the one in use (the game chosen
+    // before), else the first of the mode's first kind (a disc image before the default.xbe beside it).
+    g_br.focus = 0;
+    const std::string current = GamePath();
+    size_t best = SIZE_MAX;
+    for (size_t i = 0; i < files.size(); i++) {
+        if (!current.empty() && app::Utf8(files[i].path) == current) {
+            g_br.focus = int(i) + 1;
+            break;
+        }
+        const std::string ext = Upper(app::Utf8(files[i].path.extension()));
+        const size_t rank = size_t(std::find(g_br.mode->extensions.begin(), g_br.mode->extensions.end(), ext) - g_br.mode->extensions.begin());
+        if (rank < best) best = rank, g_br.focus = int(i) + 1;
+    }
+    g_br.top = 0;
 }
 
 // a path chosen in the browser or the system's dialog: the mode's folder is remembered, then the mode answers
@@ -328,7 +349,7 @@ std::vector<Line> Lines(const Game& g) {
     std::vector<Line> l;
     if (g_where.empty()) {
         l.push_back({"No game chosen yet.", th.bad, true});
-        l.push_back({"Choose your disc image (.iso or .xiso), the folder of an extracted game, or its default.xbe."});
+        l.push_back({"Choose your disc image (.iso, .xiso), or the folder you extracted it to."});
         return l;
     }
     const bool busy = Probing() || (g.busy && g.busy());
@@ -348,24 +369,48 @@ std::vector<Line> Lines(const Game& g) {
     return l;
 }
 
+std::vector<Line> PlayLines(const Game& g) {
+    if (g_where.empty() || g_probe.match != app::GameMatch::This || Probing()) return Lines(g);
+    return {{"Disc found", g.theme.good, true}, {app::Utf8(g_probe.name.empty() ? app::PathFromUtf8(g_where).filename() : g_probe.name.filename())}};
+}
+
 void Play(app::Launcher& l) {
     // a game found only in the assets folder stays found that way; a chosen one is remembered
     app::Get().game = g_chosen ? g_where : std::string();
     l.Play();
 }
 
+// the disc you have, as a card, and one action under it: choose another (or choose one, with none yet)
 void GameScreen(const Game& g, bool input) {
-    DrawTitle("Choose Game");
-    std::vector<Item> items = {{"Browse..."}};
-    const int chosen = Menu(g_focus_game, items, input);
-    std::vector<Line> lines;
-    if (g_focus_game == 0)
-        lines = {{"Find the game: a disc image (.iso or .xiso), a folder of its extracted files, or its default.xbe."}, {""}};
-    for (Line& x : Lines(g)) lines.push_back(x);
-    Panel("Game", lines);
-    DrawBar({{'A', "Enter", "Select"}, {'B', "Esc", "Back"}});
-    if (chosen == 0) Browse(GameMode(), kChooseGame);
-    if (Back(input)) screen = kHome;
+    const Theme& th = g.theme;
+    DrawTitle(g.game_item);
+    const float x = 48, w = 520, pad = 22, wrap = w - 2 * pad;
+    const std::vector<Line> lines = Lines(g);
+    float h = pad;
+    for (const Line& l : lines) h += WrappedHeight(l.bold ? fonts.medium : fonts.body, l.bold ? 19 : kBodyPx, l.text, wrap) + 6;
+    const float ry = 106 + h + 8, rh = 40, bottom = ry + rh + 10;
+    c.dl->AddRectFilled(c.P(x - 10, 96), c.P(x + w + 10, bottom), th.surface, c.S(12));
+    c.dl->AddRect(c.P(x - 10, 96), c.P(x + w + 10, bottom), th.hairline, c.S(12), 0, c.S(1));
+    float ty = 96 + pad;
+    for (const Line& l : lines) {
+        ImFont* f = l.bold ? fonts.medium : fonts.body;
+        const float px = l.bold ? 19 : kBodyPx;
+        Text(f, px, x + 12, ty, l.col ? l.col : l.bold ? th.ink : th.ink_faint, l.text, wrap);
+        ty += WrappedHeight(f, px, l.text, wrap) + 6;
+    }
+    const std::string action = g_where.empty() ? "Choose your disc..." : "Choose another...";
+    const ImVec2 a = c.P(x, ry), b = c.P(x + w, ry + rh);
+    c.dl->AddRectFilled(a, b, th.raised, c.S(6));
+    c.dl->AddRect(a, b, Alpha(th.accent, 0.25f), c.S(6), 0, c.S(1));
+    c.dl->AddRectFilled(c.P(x, ry + 8), c.P(x + 4, ry + rh - 8), th.accent, c.S(2));
+    Text(fonts.medium, kRowPx, x + 20, ry + (rh - kRowPx) / 2 - 1, th.ink, action);
+    Text(fonts.body, kBodyPx, x, bottom + 16, th.ink_faint,
+         "A disc image (.iso, .xiso), or the folder you extracted it to. You can also drop one on this window.", w);
+    DrawBar({{'A', "Enter", g_where.empty() ? "Choose" : "Choose another"}, {'B', "Esc", "Back"}});
+    const bool clicked = input && ImGui::IsMouseHoveringRect(a, b, false) && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    if (input && (clicked || KeyOnce({ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_GamepadFaceDown}) || Clicked('A')))
+        Browse(GameMode(), kChooseGame);
+    else if (Back(input)) screen = kHome;
 }
 
 void BrowserScreen(app::Launcher& l, bool input) {
@@ -394,7 +439,7 @@ void BrowserScreen(app::Launcher& l, bool input) {
     for (int i = g_br.top; input && i < std::min(n, g_br.top + rows); i++) {
         const float y = y0 + float(i - g_br.top) * row;
         if (!ImGui::IsMouseHoveringRect(c.P(x - 12, y - 2), c.P(x + w, y + row - 6), false)) continue;
-        if (ImGui::GetIO().MouseDelta.x != 0 || ImGui::GetIO().MouseDelta.y != 0) g_br.focus = i;
+        if (MouseMoved()) g_br.focus = i;
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) g_br.focus = chosen = i;
     }
     for (int i = g_br.top; i < std::min(n, g_br.top + rows); i++) {
@@ -413,16 +458,28 @@ void BrowserScreen(app::Launcher& l, bool input) {
         if (e.kind == Entry::Folder || e.kind == Entry::Place) {
             c.dl->AddRectFilled(c.P(ix, iy + 4), c.P(ix + 24, iy + 20), col, c.S(2));
             c.dl->AddRectFilled(c.P(ix, iy), c.P(ix + 10, iy + 6), col, c.S(1));
-        } else if (e.kind == Entry::File) {
-            c.dl->AddRect(c.P(ix + 4, iy - 1), c.P(ix + 20, iy + 21), col, c.S(1), 0, c.S(2));
+        } else if (e.kind == Entry::File) {  // a disc: a ring with its hole (a page's outline read as a checkbox)
+            c.dl->AddCircle(c.P(ix + 12, iy + 10), c.S(10), col, 0, c.S(2));
+            c.dl->AddCircleFilled(c.P(ix + 12, iy + 10), c.S(2.5f), col);
         } else if (e.kind == Entry::Up) {
             c.dl->AddTriangleFilled(c.P(ix + 12, iy - 1), c.P(ix + 2, iy + 12), c.P(ix + 22, iy + 12), col);
             c.dl->AddRectFilled(c.P(ix + 8, iy + 12), c.P(ix + 16, iy + 21), col);
-        } else {
-            c.dl->AddCircleFilled(c.P(ix + 12, iy + 10), c.S(9), col);
+        } else {  // choosing the folder: a tick
+            const float thk = c.S(2.5f);
+            c.dl->AddLine(c.P(ix + 3, iy + 10), c.P(ix + 10, iy + 17), col, thk);
+            c.dl->AddLine(c.P(ix + 10, iy + 17), c.P(ix + 22, iy + 2), col, thk);
         }
+        // its kind at the right, in small type: "Disc image", "Folder", what choosing the folder is for
+        std::string kind;
+        if (e.kind == Entry::Folder) kind = "Folder";
+        else if (e.kind == Entry::Choose) kind = mode.choose_hint;
+        else if (e.kind == Entry::File)
+            for (const auto& [ext, words] : mode.kinds)
+                if (Upper(app::Utf8(e.path.extension())) == ext) kind = words;
+        const float kw = kind.empty() ? 0 : TextWidth(fonts.medium, 13, kind) + 16;
+        if (!kind.empty()) Text(fonts.medium, 13, x + w - 12 - kw + 16, y + 6, f ? th.accent : th.ink_faint, kind);
         ImFont* font = e.kind == Entry::File || e.kind == Entry::Folder ? fonts.body : fonts.medium;
-        Text(font, 18, x + 38, y + 3, col, Fit(font, 18, e.label, w - 44));
+        Text(font, 18, x + 38, y + 3, col, Fit(font, 18, e.label, w - 50 - kw));
     }
     if (n > rows) {  // where the window is in the list
         const float h = rows * row - 8, bar = std::max(30.f, h * rows / n), at = (h - bar) * g_br.top / std::max(1, n - rows);
@@ -435,15 +492,17 @@ void BrowserScreen(app::Launcher& l, bool input) {
     std::vector<Line> lines;
     lines.push_back({g_br.places ? "Choose where to start." : PathLines(fonts.medium, 18, app::Utf8(g_br.dir), kPanelWrap),
                      th.ink, true});
-    lines.push_back({"White and Black (LB and RB), or Page Up and Page Down, move a page at a time."});
     if (!g_br.error.empty()) lines.push_back({g_br.error, th.bad});
     lines.push_back({""});
     lines.push_back({mode.help});
-    if (n > 0 && (g_br.entries[size_t(g_br.focus)].kind == Entry::File || g_br.entries[size_t(g_br.focus)].kind == Entry::Folder))
+    // the focused name in full, where its row had to cut it short
+    if (n > 0 && (g_br.entries[size_t(g_br.focus)].kind == Entry::File || g_br.entries[size_t(g_br.focus)].kind == Entry::Folder) &&
+        TextWidth(fonts.body, 18, g_br.entries[size_t(g_br.focus)].label) > w - 150)
         lines.push_back({""}), lines.push_back({g_br.entries[size_t(g_br.focus)].label});
     Panel(g_br.places ? "Places" : "This Folder", lines);
-    if (g_br.places) DrawBar({{'A', "Enter", "Open"}, {'B', "Esc", "Back"}, {'Y', "F3", "System dialog"}});
-    else DrawBar({{'A', "Enter", "Open"}, {'B', "Esc", "Up a folder"}, {'X', "F2", "Places"}, {'Y', "F3", "System dialog"}});
+    if (g_br.places) DrawBar({{'A', "Enter", "Open"}, {'B', "Esc", "Back"}, {'P', "PgUp  PgDn", "Page"}, {'Y', "F3", "System file picker"}});
+    else DrawBar({{'A', "Enter", "Open"}, {'B', "Esc", "Up one folder"}, {'P', "PgUp  PgDn", "Page"}, {'X', "F2", "Places"},
+                  {'Y', "F3", "System file picker"}});
 
     if (chosen >= 0) {
         const Entry e = g_br.entries[size_t(chosen)];

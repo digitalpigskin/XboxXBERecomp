@@ -4314,6 +4314,7 @@ void VulkanBackend::CountFps() {
     if (el >= 0.5) { fps_ = fpsN_ / el; fpsN_ = 0; fpsT_ = now; }
 }
 void VulkanBackend::ApplySettings() {
+    if (app::Paused()) return;  // the paused frame is shown again from its targets: rebuilding them waits for the resume
     float want = app::RenderScale(guestH_); float wide = app::AspectWiden(); float aspect = app::HostAspect(); float ana = AnamorphicX();
     if (std::fabs(want - scale_) > 1e-4f || std::fabs(wide - widen_) > 1e-4f || std::fabs(aspect - hostAspect_) > 1e-4f || std::fabs(ana - anamorphic_) > 1e-4f) {
         Flush();

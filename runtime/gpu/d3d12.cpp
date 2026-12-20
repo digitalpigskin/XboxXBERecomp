@@ -4676,6 +4676,7 @@ void D3D12Backend::DeliverVisReports(bool all) {
 }
 
 void D3D12Backend::ApplySettings() {
+    if (app::Paused()) return;  // the paused frame is shown again from its targets: rebuilding them waits for the resume
     float want = app::RenderScale(guest_h_);
     float wide = app::AspectWiden();
     float ana = AnamorphicX();
