@@ -1,6 +1,9 @@
 # Xbox XBE Recomp
 
-A tool for creating unofficial native PC ports of original Xbox games. Games are statically recompiled from their x86 XBE into native 64 bit Windows executables. The game's x86 code is translated to C++ ahead of time. The Xbox kernel and the XDK libraries (Direct3D 8, DirectSound, XAPI, XNet) are implemented at the API level on Windows. Everything is drawn with a native Direct3D 12 renderer and played through XAudio2.
+A tool for creating unofficial native PC ports of original Xbox games. Games are statically recompiled from their x86 XBE into native 64 bit Windows and Linux executables. The game's x86 code is translated to C++ ahead of time. The Xbox kernel and the XDK libraries (Direct3D 8, DirectSound, XAPI, XNet) are implemented at the API level. Everything is drawn with a native Vulkan or Direct3D 12 renderer, and sound plays through SDL3 or XAudio2.
+
+> [!NOTE]
+> **This is a fork.** It adds a Linux build with a Vulkan renderer and SDL3 audio, input and windowing (also used on Windows), a startup menu module for each game's launcher and in-game panel, and the runtime fixes found while porting [College Football 2004](https://github.com/digitalpigskin/college-football-2004). Its base and how to sync with upstream are in [UPSTREAM.md](UPSTREAM.md).
 
 This tool was originally created for porting [Tom Clancy's Splinter Cell: Double Agent](https://github.com/TGP482/SCDoubleAgent-XBERecomp).
 
@@ -57,13 +60,14 @@ A new XDK build needs `xdk/<build>/layout.toml` and signatures made from titles 
 
 ### Graphics
 - **Direct3D 8** - Implements Direct3D 8 as the XDK does it, including immediate mode draws, palettes, gamma ramps and Direct3D code built into the game.
+- **Vulkan Renderer** - The same translation to SPIR-V on Linux and Windows (HLSL through glslang, built into the executable on Linux, or DXC), with reversed depth, MSAA for frame-sized targets and asynchronous visibility reports.
 - **Native Direct3D 12 Renderer** - Translates the Xbox's vertex programs, pixel combiners and fixed function pipeline to HLSL, with rendering on its own thread.
 - **Shader Cache** - Compiles shaders and pipelines on worker threads and keeps them in a `shadercache` folder beside the exe between runs; pipeline blobs are only reused on the adapter and driver that made them.
 - **HDR Output** - Presents through an HDR swap chain when `hdr` in the settings file is `auto` (only when the window's display has HDR on in Windows) or `on`, mapping the game's SDR image so its white lands at `hdr_paper_white` nits and highlights stay within `hdr_peak` (0 takes the display's own maximum). `off`, the default, keeps the SDR swap chain and present exactly as before. What the swap chain ended up as, and why, is `app::Hdr()`, for a game's settings UI to show.
 - **Renderer Extensions** - Allows a game to change render targets, add passes and add to the generated shaders through `gpu::Extension`, set with `gpu::SetExtension` from `GameInfo::init`.
 
 ### Audio
-- **DirectSound** - Mixes sound in software through XAudio2, with Xbox ADPCM, streams, mix bins and the effects image.
+- **DirectSound** - Mixes sound in software through SDL3 audio or XAudio2, with Xbox ADPCM, streams, mix bins and the effects image.
 
 ### Input
 - **Controller** - Supports Xbox, PlayStation and Switch controllers through SDL3, with hot plugging and rumble.
