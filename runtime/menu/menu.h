@@ -38,6 +38,7 @@ namespace menu {
 constexpr float kW = 960, kH = 540;
 constexpr float kBand = 64;                      // the hint band
 constexpr float kPanelBottom = kH - kBand - 32;  // panels end this far above the band
+constexpr float kPanelWrap = 312 - 2 * 22;       // the text width of a Panel at its default width
 // type sizes (the design's display-l, menu-item, row, body, eyebrow and caption styles)
 constexpr float kTitlePx = 44, kMenuPx = 32, kRowPx = 20, kBodyPx = 16, kEyebrowPx = 13, kCaptionPx = 12;
 
@@ -72,6 +73,9 @@ ImU32 Alpha(ImU32 col, float a);
 void Text(ImFont* f, float px, float x, float y, ImU32 col, const std::string& t, float wrap = 0);
 float TextWidth(ImFont* f, float px, const std::string& t);
 float WrappedHeight(ImFont* f, float px, const std::string& t, float wrap);  // lines wrapped to a width
+// a path broken into lines that fit a width, after its separators where it can: ImGui's wrap breaks only at spaces,
+// so a path without them was cut mid-name
+std::string PathLines(ImFont* f, float px, const std::string& path, float wrap);
 std::string Upper(std::string s);
 // a soft glow with no edge: alpha `strength` at the centre, falling as (1 - r)^2 to nothing at the rim
 void Glow(ImVec2 centre, ImVec2 radius, ImU32 col, float strength);

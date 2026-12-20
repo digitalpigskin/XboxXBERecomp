@@ -50,6 +50,33 @@ float WrappedHeight(ImFont* f, float px, const std::string& t, float wrap) {
     return f->CalcTextSizeA(px, FLT_MAX, wrap, t.c_str()).y;
 }
 
+std::string PathLines(ImFont* f, float px, const std::string& path, float wrap) {
+    std::string out, line;
+    size_t i = 0;
+    while (i < path.size()) {
+        // the next piece: up to and including a separator, or the rest
+        size_t j = path.find_first_of("/\\", i);
+        j = j == std::string::npos ? path.size() : j + 1;
+        const std::string piece = path.substr(i, j - i);
+        i = j;
+        if (!line.empty() && TextWidth(f, px, line + piece) > wrap) out += line + "\n", line.clear();
+        // a piece wider than the line by itself: cut where it fills the line, keeping UTF-8 characters whole
+        std::string rest = piece;
+        while (TextWidth(f, px, line + rest) > wrap && rest.size() > 1) {
+            size_t k = 1;
+            while (k < rest.size() && TextWidth(f, px, line + rest.substr(0, k + 1)) <= wrap) k++;
+            while (k < rest.size() && (uint8_t(rest[k]) & 0xC0) == 0x80) k--;
+            // after the last _, -, . or space that fits, if there is one
+            const size_t soft = rest.find_last_of("_-. ", k - 1);
+            if (soft != std::string::npos && soft > 0) k = soft + 1;
+            if (k == 0) k = 1;
+            out += line + rest.substr(0, k) + "\n", line.clear(), rest.erase(0, k);
+        }
+        line += rest;
+    }
+    return out + line;
+}
+
 std::string Upper(std::string s) {
     for (char& ch : s) ch = char(std::toupper(uint8_t(ch)));
     return s;
@@ -565,6 +592,7 @@ Leaving g_leaving = Leaving::No;
 int g_leave_focus = 0;  // 0 Exit, 1 Stay
 double g_fade_from = 0;
 int g_asked_frame = -1;  // the frame the confirm opened: the press that opened it doesn't answer it
+double g_guard_until = 0;  // input is ignored until then: a screen just opened by a press isn't answered by the next
 
 void Ask() { g_leaving = Leaving::Asking, g_leave_focus = 0, g_asked_frame = ImGui::GetFrameCount(); }
 
@@ -732,6 +760,8 @@ void OfferScreen(const Game& g, bool input, bool first) {
     SaveNow(chosen == 0 ? "recommended settings applied" : "recommended settings declined");
     focus = 0;
     screen = first && chosen == 1 ? kGraphics : first ? kHome : kGraphics;
+    // Choose myself lands on Graphics, whose rows change on Enter or A: a second press made in haste would change one
+    if (screen == kGraphics) g_guard_until = ImGui::GetTime() + 0.5;
 }
 
 // ---- Home: Play, Game, the game's items, Settings, Graphics, Exit ----
@@ -867,7 +897,7 @@ void Frame(app::Launcher& l, const Game& g) {
     // the first start: once the game is found, offer settings for this PC (answered once, remembered)
     if (g.hardware_checked && !*g.hardware_checked && !g_offered && screen == kHome && GameFound())
         g_offered = true, screen = kFirstRun;
-    const bool input = !busy && g_leaving == Leaving::No;
+    const bool input = !busy && g_leaving == Leaving::No && ImGui::GetTime() >= g_guard_until;
     g_click = input ? g_click_next : 0;
     g_click_next = 0;
     g_dialog_up = g_leaving != Leaving::No;
