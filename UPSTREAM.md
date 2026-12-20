@@ -1,12 +1,12 @@
 # Upstream
 
-This is a private working copy of XboxXBERecomp used by
+This is a fork of XboxXBERecomp, developed for
 [college-football-2004](https://github.com/digitalpigskin/college-football-2004).
 
 | | |
 |---|---|
 | Upstream | https://github.com/abilliontokens/XboxXBERecomp (itself a fork of TGP482/XboxXBERecomp) |
-| Base branch | `sims1-port` at `2c5c844` |
+| Base branch | upstream `sims1-port`, at its commit `2c5c844` (`89a6d55` in this repository) |
 | Our branch | `college-football-2004` |
 | License | MIT (unchanged, see `LICENSE`) |
 
