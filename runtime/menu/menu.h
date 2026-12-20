@@ -217,6 +217,11 @@ struct Game {
 // the whole menu, one frame: GameInfo::launcher's body
 void Frame(app::Launcher& l, const Game& g);
 
+// ---- the first start of a build without the game's code (app::Prepare): its window, one frame ----
+// GameInfo::prepare's body, with the game's menu::Game; DefaultLook() when a game supplies none
+void PrepareFrame(app::Prepare& p, const Game& g);
+const Game& DefaultLook();
+
 // ---- the in-game panel: Resume, Settings, Graphics and Quit to desktop, over the paused game (app::SetPaused) ----
 // Opens with F1, or both stick clicks held for half a second; B, Esc or F1 resume. Settings and Graphics are the
 // launcher's own pages; a change that needs a restart says so. The window's close button asks before quitting.

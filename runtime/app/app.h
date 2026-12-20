@@ -146,8 +146,8 @@ bool FindGame(GameFiles& game);
 std::string Sha1Hex(const std::vector<uint8_t>& data);  // lowercase hex
 // XBE_SPLIT_IMAGE (app/game_module.cpp): builds the game module from the game's xbe the first time, in the
 // module folder beside the executable, then loads it; false after telling the player what went wrong.
-// progress(done, total) reports the build, from the module's first source to its link.
-bool PrepareGameModule(const GameFiles& game, void (*progress)(int done, int total) = nullptr);
+// A window (Prepare) shows the build; closing it stops the build and returns false.
+bool PrepareGameModule(const GameFiles& game);
 // what a disc image, folder or xbe holds, without mounting it or asking anything (the launcher's check)
 enum class GameMatch { None, This, Incomplete, Other };  // This: the release this build was made from
 struct GameProbe {
@@ -185,6 +185,18 @@ struct Launcher {
     // the host's side
     int state = 0;  // 0 running, 1 play, 2 quit
 };
+// The first start of a build without the game's code (XBE_SPLIT_IMAGE, app/game_module.cpp): a window up while the
+// game is built from the player's disc, drawn by GameInfo::prepare (menu::PrepareFrame with the game's look) or, when
+// that is null, by the SDK's own look. Only the drawing is the game's: the window closes when the build ends.
+struct Prepare {
+    bool setup = false;           // the first call, before any frame: add fonts; draw nothing
+    float width = 0, height = 0;  // the window's size in pixels, each frame
+    float fraction = 0;           // of the whole build, 0 to 1
+    const char* stage = "";       // what it is doing, for the player
+    double seconds = 0;           // since the build began
+};
+// XBE_LAUNCHER_SHOT=<dir> (diagnostic): the picture of a launcher or prepare window as <name>_NNNN.bmp each 30 frames
+void LauncherShot(struct SDL_Renderer* renderer, int frame, const char* name);
 // false: quit. Not shown when GameInfo::launcher is null, launcher_wanted says no, --game is on the command line,
 // XBE_NO_LAUNCHER=1, or SDL's video driver is dummy or offscreen; main does not call it for a relaunch
 bool RunLauncher();
@@ -251,6 +263,7 @@ struct GameInfo {
     // the event-loop thread each iteration (SDL_GetMouseState may only be called there). The game
     // caches them for its pad hook. Null: the mouse is not sampled.
     void (*mouse)(float x, float y, bool right, bool middle) = nullptr;
+    void (*prepare)(Prepare&) = nullptr;  // each frame of the first start's window (see Prepare); null: the SDK's look
 };
 extern const GameInfo kGame;
 
