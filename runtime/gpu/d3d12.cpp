@@ -327,7 +327,7 @@ D3D12_COMPARISON_FUNC Cmp(uint32_t v) {
 // Reversed depth, as the Vulkan renderer does it (on by default; XBE_VK_REVERSED_Z=0 turns it off for both): the host
 // depth buffer holds 1 - z (near 1, far 0). Titles keep their depths a few 24-bit steps from the far plane, where a
 // float32 step is as large as a console one, so the clip and divide arithmetic flipped coplanar layers drawn 2 steps
-// apart (the turf flashes, #81); near 0 float32 has precision to spare. Vertex shaders write the reversed depth
+// apart (the turf flashes); near 0 float32 has precision to spare. Vertex shaders write the reversed depth
 // (XBE_VS_REVERSED_DEPTH), ordered depth tests swap direction, depth clears store 1 - z, depth bias changes sign, and
 // shadow compares flip their reference (XBE_PS_REVERSED_DEPTH) and swap direction. A depth copy (DepthCopy) moves the
 // stored values as they are, and depth is never read back to guest memory.
@@ -657,7 +657,7 @@ private:
     void ReadGpuTime(Frame& f);
     // Textures are placed in shared heaps rather than each made committed: a committed texture took about
     // 0.6 ms to make, and a scene change makes 100-170 at once (a 100-250 ms hitch). First fit over each
-    // heap's free ranges, which merge with their neighbours when freed (as Vulkan's sub-allocation, SDK #57)
+    // heap's free ranges, which merge with their neighbours when freed (as Vulkan's sub-allocation)
     struct TexHeap {
         ComPtr<ID3D12Heap> heap;
         std::map<uint64_t, uint64_t> free;  // offset to size
