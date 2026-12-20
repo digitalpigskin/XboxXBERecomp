@@ -1,0 +1,15 @@
+; What a game module takes from the Universal C Runtime (maths): the import library the module links
+; against is made from this list (cmake add_xbe_split_image).
+LIBRARY ucrtbase.dll
+EXPORTS
+    atan2
+    cos
+    exp2
+    fmod
+    frexp
+    ldexp
+    log2
+    sin
+    sqrt
+    sqrtf
+    tan

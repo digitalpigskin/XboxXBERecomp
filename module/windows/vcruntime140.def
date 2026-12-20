@@ -1,0 +1,9 @@
+; What a game module takes from the Visual C++ runtime the executable also uses: the import library the
+; module links against is made from this list (cmake add_xbe_split_image).
+LIBRARY vcruntime140.dll
+EXPORTS
+    memcpy
+    memmove
+    memset
+    _CxxThrowException
+    __CxxFrameHandler3

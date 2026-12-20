@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
 
 #include "core/log.h"
 
@@ -956,6 +957,69 @@ void Frame(app::Launcher& l, const Game& g) {
     }
     DrawToast();
     ExitDialog(l, !((g.busy && g.busy()) || choose::Busy()));  // again: a screen may have started a slow step this frame
+    ImGui::End();
+}
+
+// ---- the first start of a build without the game's code ----
+
+const Game& DefaultLook() {
+    static const Game g = [] {
+        Game m;
+        m.theme = {IM_COL32(16, 18, 24, 255),   IM_COL32(28, 31, 40, 255),  IM_COL32(38, 42, 54, 255),
+                   IM_COL32(255, 255, 255, 28), IM_COL32(236, 238, 244, 255), IM_COL32(150, 156, 172, 255),
+                   IM_COL32(96, 156, 255, 255), IM_COL32(10, 14, 24, 255),  IM_COL32(60, 96, 200, 255),
+                   IM_COL32(40, 60, 140, 255),  IM_COL32(96, 200, 140, 255), IM_COL32(240, 96, 96, 255),
+                   IM_COL32(240, 190, 90, 255), IM_COL32(0, 0, 0, 160)};
+        return m;
+    }();
+    return g;
+}
+
+void PrepareFrame(app::Prepare& p, const Game& g) {
+    g_game = &g;
+    if (p.setup) {
+        AddFonts(g, std::max(1.0f, p.height / kH));
+        return;
+    }
+    BeginCanvas("##prepare");
+    const Theme& th = g.theme;
+    if (g.backdrop) g.backdrop();
+    else c.dl->AddRectFilled({0, 0}, {c.win_w, c.win_h}, th.bg);
+
+    const float x = 48, w = 520;
+    float y = 0;
+    if (g.lockup) y = g.lockup(x, 64, "First start");
+    if (y <= 0) {
+        Eyebrow(x, 64, "First start");
+        y = 84;
+    }
+    y = std::max(y + 40, 250.0f);
+    Text(fonts.title, kMenuPx, x, y, th.ink, Upper("Preparing the game from your disc"));
+    Text(fonts.body, kBodyPx, x, y + 46, th.ink_faint,
+         "This happens once, and takes a few minutes. Later starts go straight to the game.", w);
+
+    // the bar, with the stage beneath it and the share done at its right
+    const float by = y + 112, bh = 6, f = std::clamp(p.fraction, 0.0f, 1.0f);
+    c.dl->AddRectFilled(c.P(x, by), c.P(x + w, by + bh), th.surface, c.S(bh / 2));
+    if (f > 0) c.dl->AddRectFilled(c.P(x, by), c.P(x + w * f, by + bh), th.accent, c.S(bh / 2));
+    // a light running along the filled part while it works
+    const float run = float(std::fmod(ImGui::GetTime() * 0.6, 1.0));
+    if (f > 0.02f && f < 1) {
+        const float cx = x + w * f * run;
+        c.dl->AddRectFilledMultiColor(c.P(std::max(x, cx - 40), by), c.P(cx, by + bh), Alpha(th.ink, 0), Alpha(th.ink, 0.35f),
+                                      Alpha(th.ink, 0.35f), Alpha(th.ink, 0));
+    }
+    Text(fonts.medium, kRowPx - 4, x, by + 18, th.ink, p.stage);
+    const std::string pct = std::to_string(int(f * 100 + 0.5f)) + "%";
+    Text(fonts.medium, kRowPx - 4, x + w - TextWidth(fonts.medium, kRowPx - 4, pct), by + 18, th.ink, pct);
+    const int secs = int(p.seconds);
+    char elapsed[32];
+    std::snprintf(elapsed, sizeof elapsed, "%d:%02d", secs / 60, secs % 60);
+    Text(fonts.body, kCaptionPx + 1, x, by + 44, th.ink_faint, elapsed);
+
+    const char* note = "Closing the window stops it; it starts over next time.";
+    const float top = (c.win_h - c.S(kBand) - c.origin.y) / c.s;
+    Text(fonts.medium, kCaptionPx + 1, kW - 48 - TextWidth(fonts.medium, kCaptionPx + 1, note), top + 26, th.ink_faint, note);
     ImGui::End();
 }
 
