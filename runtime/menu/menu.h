@@ -82,21 +82,25 @@ void Glow(ImVec2 centre, ImVec2 radius, ImU32 col, float strength);
 // text with its letters spaced apart by a fraction of the size; returns the x after the last letter and its space
 float Tracked(ImFont* f, float px, float x, float y, ImU32 col, const std::string& t, float tracking);
 void Eyebrow(float x, float y, const std::string& t, ImU32 col = 0);  // small capitals; 0: the theme's ink_faint
-void DrawTitle(const std::string& title, const std::string& crumb = "Home");  // a screen's title and trail
+// a screen's title. crumb is no longer drawn (B and the hint band say how to go back); kept for old callers
+void DrawTitle(const std::string& title, const std::string& crumb = "");
 
 struct Hint {
-    char button;      // A, B, X, Y, or '<' for left and right
+    char button;      // A, B, X, Y, '<' for left and right, or 'P' for the shoulder buttons (a page)
     const char* key;  // the keyboard's key for it, or nullptr
     const char* label;
 };
 // The hint band: one hint per action, the pad's button and the keyboard's key side by side ("A / Enter"), the
 // action named once underneath. The first hint is the primary action. A dialog's hints replace the screen's.
 void DrawBar(std::initializer_list<Hint> hints, bool dialog = false);
+// a short note at the right of the hint band ("Saved automatically"), said once instead of in every panel
+void DrawNote(const char* text);
 
 struct Item {
     std::string label;
     bool enabled = true;
     std::string value;  // a setting's value: shown at the right, changed with left and right
+    bool apart = false;  // an action among settings ("Recommended settings"): a rule above it sets it apart
 };
 enum class Style { Home, Rows };
 // Home's menu column (Style::Home) or a panel of setting rows (Style::Rows). Returns the item chosen this frame, or
@@ -132,7 +136,10 @@ extern int screen;
 struct BrowseMode {
     std::string title, crumb;             // the screen's title and its trail ("Home · Rosters")
     std::vector<std::string> extensions;  // the files shown, upper case with the dot (".CSV"); none: folders only
-    std::string choose_label;             // an entry atop every folder that chooses the folder itself; "": none
+    std::string choose_label;             // an entry, last in every folder, that chooses the folder itself; "": none
+    std::string choose_hint;              // a word on what choose_label is for, at its right ("For extracted files")
+    // a file's kind by its extension, at its row's right ({".ISO", "Disc image"}); none: no word
+    std::vector<std::pair<std::string, std::string>> kinds;
     std::string help;                     // the panel's line on what to choose
     std::string history;                  // modes with the same history start in the same last folder
     std::string dialog_name, dialog_filters;  // the system's dialog: the kind's name and its filters ("csv")
@@ -194,7 +201,7 @@ struct Game {
     std::string msaa_text, aniso_text;  // Graphics: what anti-aliasing and texture filtering do in this game
     std::string other_release;          // Choose Game: a line for a different release of the game; "": none
     // Home: Play, Game (choosing it), the game's items, Settings, Graphics, Exit
-    std::string game_item = "Game";                // the label of the entry that chooses the game
+    std::string game_item = "Game disc";           // the label of the entry that chooses the game, and its title
     std::function<std::vector<Line>()> play_extra;  // the Play panel's last lines
     std::vector<HomeItem> items;
     std::function<void(app::Launcher&)> setup;  // the first call, after the fonts and the first look for the game
