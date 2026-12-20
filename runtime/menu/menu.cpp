@@ -598,60 +598,73 @@ void SettingsScreen(const Game& g, bool input) {
 
 enum class Leaving { No, Asking, Fading };
 Leaving g_leaving = Leaving::No;
-int g_leave_focus = 0;  // 0 Exit, 1 Stay
+int g_leave_focus = 0;  // 0 Stay, 1 Exit
 double g_fade_from = 0;
-int g_asked_frame = -1;  // the frame the confirm opened: the press that opened it doesn't answer it
 double g_guard_until = 0;  // input is ignored until then: a screen just opened by a press isn't answered by the next
+double g_confirm_guard = 0;  // the same for a confirm: a mashed button doesn't answer it
 
-void Ask() { g_leaving = Leaving::Asking, g_leave_focus = 0, g_asked_frame = ImGui::GetFrameCount(); }
+// A confirm before leaving, the one look for the launcher's Exit and the game's Quit to desktop: a title, a line, and
+// two buttons, staying (the focus, in the accent) and leaving (in the theme's bad colour). Returns 0 to stay, 1 to
+// leave, -1 while it asks. Input waits until guard_until.
+int Confirm(const char* title, const char* body, const char* stay, const char* leave, int& focus, double guard_until, bool input) {
+    const Theme& th = T();
+    input = input && ImGui::GetTime() >= guard_until;
+    c.dl->AddRectFilled({0, 0}, {c.win_w, c.win_h}, th.scrim);
+    const float w = 440, h = 176, x = (kW - w) / 2, y = (kH - kBand - h) / 2;
+    c.dl->AddRectFilled(c.P(x, y), c.P(x + w, y + h), th.surface, c.S(12));
+    c.dl->AddRect(c.P(x, y), c.P(x + w, y + h), th.hairline, c.S(12), 0, c.S(1));
+    Text(fonts.title, 30, x + 28, y + 24, th.ink, Upper(title));
+    Text(fonts.body, kBodyPx, x + 28, y + 62, th.ink_faint, body);
+    const std::string labels[2] = {Upper(stay), Upper(leave)};
+    float bx = x + 28;
+    int chosen = -1;
+    for (int i = 0; i < 2; i++) {
+        const float bw = std::max(110.0f, TextWidth(fonts.title, 20, labels[i]) + 40), by = y + 110, bh = 40;
+        const bool f = focus == i;
+        // the mouse moves the focus only when it moves, so a pointer resting on a button doesn't take it
+        if (input && ImGui::IsMouseHoveringRect(c.P(bx, by), c.P(bx + bw, by + bh), false)) {
+            const ImVec2 d = ImGui::GetIO().MouseDelta;
+            if (d.x != 0 || d.y != 0) focus = i;
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) chosen = i;
+        }
+        const ImU32 fill = i == 1 ? th.bad : th.accent;
+        c.dl->AddRectFilled(c.P(bx, by), c.P(bx + bw, by + bh), f ? fill : th.raised, c.S(6));
+        c.dl->AddRect(c.P(bx, by), c.P(bx + bw, by + bh), f ? fill : i == 1 ? Alpha(th.bad, 0.6f) : th.hairline, c.S(6), 0, c.S(1));
+        const ImU32 ink = f ? (i == 1 ? IM_COL32(255, 255, 255, 255) : th.accent_ink) : i == 1 ? th.bad : th.ink;
+        Text(fonts.title, 20, bx + (bw - TextWidth(fonts.title, 20, labels[i])) / 2, by + 9, ink, labels[i]);
+        bx += bw + 12;
+    }
+    static std::string stay_hint;
+    stay_hint = stay;
+    DrawBar({{'A', "Enter", "Choose"}, {'B', "Esc", stay_hint.c_str()}}, true);
+    if (input) {
+        if (Key({ImGuiKey_LeftArrow, ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadLStickLeft})) focus = 0;
+        if (Key({ImGuiKey_RightArrow, ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickRight})) focus = 1;
+        if (KeyOnce({ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_GamepadFaceDown}) || Clicked('A'))
+            chosen = focus;
+        if (Back(input)) chosen = 0;
+    }
+    return chosen;
+}
 
-// the confirm over the current screen; true while it is up
+void Ask() { g_leaving = Leaving::Asking, g_leave_focus = 0, g_confirm_guard = ImGui::GetTime() + 0.5; }
+
+// the confirm over the current screen, then a short fade to black; true while it is up
 bool ExitDialog(app::Launcher& l, bool input) {
     if (g_leaving == Leaving::No) return false;
-    const Theme& th = T();
-    input = input && ImGui::GetFrameCount() != g_asked_frame;
-    c.dl->AddRectFilled({0, 0}, {c.win_w, c.win_h}, th.scrim);
     if (g_leaving == Leaving::Fading) {
+        c.dl->AddRectFilled({0, 0}, {c.win_w, c.win_h}, T().scrim);
         const double t = (ImGui::GetTime() - g_fade_from) / 0.5;
         c.dl->AddRectFilled({0, 0}, {c.win_w, c.win_h}, IM_COL32(0, 0, 0, int(std::clamp(t, 0.0, 1.0) * 255)));
         if (t >= 1.0) l.Quit();
         return true;
     }
-    const float w = 400, h = 170, x = (kW - w) / 2, y = (kH - kBand - h) / 2;
-    c.dl->AddRectFilled(c.P(x, y), c.P(x + w, y + h), th.surface, c.S(12));
-    c.dl->AddRect(c.P(x, y), c.P(x + w, y + h), th.hairline, c.S(12), 0, c.S(1));
-    Text(fonts.title, 30, x + 28, y + 24, th.ink, "LEAVE THE GAME?");
-    Text(fonts.body, kBodyPx, x + 28, y + 62, th.ink_faint, "Your settings are already saved.");
-    const char* labels[2] = {"EXIT", "STAY"};
-    float bx = x + 28;
-    int chosen = -1;
-    for (int i = 0; i < 2; i++) {
-        const float bw = 110, by = y + 104, bh = 40;
-        const bool f = g_leave_focus == i;
-        // the mouse moves the focus only when it moves, so a pointer resting on a button doesn't take it
-        if (input && ImGui::IsMouseHoveringRect(c.P(bx, by), c.P(bx + bw, by + bh), false)) {
-            const ImVec2 d = ImGui::GetIO().MouseDelta;
-            if (d.x != 0 || d.y != 0) g_leave_focus = i;
-            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) chosen = i;
-        }
-        c.dl->AddRectFilled(c.P(bx, by), c.P(bx + bw, by + bh), f ? th.accent : th.raised, c.S(6));
-        if (!f) c.dl->AddRect(c.P(bx, by), c.P(bx + bw, by + bh), th.hairline, c.S(6), 0, c.S(1));
-        Text(fonts.title, 20, bx + (bw - TextWidth(fonts.title, 20, labels[i])) / 2, by + 9, f ? th.accent_ink : th.ink, labels[i]);
-        bx += bw + 12;
-    }
-    DrawBar({{'A', "Enter", "Choose"}, {'B', "Esc", "Stay"}}, true);
-    if (input) {
-        if (Key({ImGuiKey_LeftArrow, ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadLStickLeft})) g_leave_focus = 0;
-        if (Key({ImGuiKey_RightArrow, ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickRight})) g_leave_focus = 1;
-        if (KeyOnce({ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_GamepadFaceDown}) || Clicked('A'))
-            chosen = g_leave_focus;
-        if (Back(input)) chosen = 1;
-    }
-    if (chosen == 0) {
+    const int chosen = Confirm("Leave the game?", "Your settings are already saved.", "Stay", "Exit", g_leave_focus, g_confirm_guard, input);
+    if (chosen == 1) {
         g_leaving = Leaving::Fading;
         g_fade_from = ImGui::GetTime();
         LOGR("launcher: exit");
-    } else if (chosen == 1) {
+    } else if (chosen == 0) {
         g_leaving = Leaving::No;
     }
     return true;
@@ -966,7 +979,7 @@ void ClosePause() {
 
 void AskQuit() {
     g_quit = Quit::Asking, g_quit_focus = 0, g_quit_up = true;
-    g_guard_until = ImGui::GetTime() + 0.5;  // a mashed button doesn't answer it
+    g_confirm_guard = ImGui::GetTime() + 0.5;  // a mashed button doesn't answer it
 }
 
 // F1, or both stick clicks held for half a second
@@ -1016,42 +1029,10 @@ void PauseHome(const Game& g, bool input) {
     else if (g_pause_open && Back(input)) ClosePause();
 }
 
-// Quit to desktop? Keep playing (the focus) or Quit (in the danger colour)
+// Quit to desktop? Keep playing (the focus) or Quit (in the danger colour), as the launcher's Exit asks
 void QuitDialog(bool input) {
-    const Theme& th = T();
-    input = input && ImGui::GetTime() >= g_guard_until;  // not the press that opened it, this frame or the next
-    c.dl->AddRectFilled({0, 0}, {c.win_w, c.win_h}, th.scrim);
-    const float w = 440, h = 176, x = (kW - w) / 2, y = (kH - kBand - h) / 2;
-    c.dl->AddRectFilled(c.P(x, y), c.P(x + w, y + h), th.surface, c.S(12));
-    c.dl->AddRect(c.P(x, y), c.P(x + w, y + h), th.hairline, c.S(12), 0, c.S(1));
-    Text(fonts.title, 30, x + 28, y + 24, th.ink, "QUIT TO DESKTOP?");
-    Text(fonts.body, kBodyPx, x + 28, y + 62, th.ink_faint, "Anything since your last save in the game is lost.");
-    const char* labels[2] = {"KEEP PLAYING", "QUIT"};
-    float bx = x + 28;
-    int chosen = -1;
-    for (int i = 0; i < 2; i++) {
-        const float bw = TextWidth(fonts.title, 20, labels[i]) + 40, by = y + 110, bh = 40;
-        const bool f = g_quit_focus == i;
-        if (input && ImGui::IsMouseHoveringRect(c.P(bx, by), c.P(bx + bw, by + bh), false)) {
-            const ImVec2 d = ImGui::GetIO().MouseDelta;
-            if (d.x != 0 || d.y != 0) g_quit_focus = i;
-            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) chosen = i;
-        }
-        const ImU32 fill = i == 1 ? th.bad : th.accent;
-        c.dl->AddRectFilled(c.P(bx, by), c.P(bx + bw, by + bh), f ? fill : th.raised, c.S(6));
-        c.dl->AddRect(c.P(bx, by), c.P(bx + bw, by + bh), f ? fill : i == 1 ? Alpha(th.bad, 0.6f) : th.hairline, c.S(6), 0, c.S(1));
-        const ImU32 ink = f ? (i == 1 ? IM_COL32(255, 255, 255, 255) : th.accent_ink) : i == 1 ? th.bad : th.ink;
-        Text(fonts.title, 20, bx + 20, by + 9, ink, labels[i]);
-        bx += bw + 12;
-    }
-    DrawBar({{'A', "Enter", "Choose"}, {'B', "Esc", "Keep playing"}}, true);
-    if (input) {
-        if (Key({ImGuiKey_LeftArrow, ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadLStickLeft})) g_quit_focus = 0;
-        if (Key({ImGuiKey_RightArrow, ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickRight})) g_quit_focus = 1;
-        if (KeyOnce({ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_GamepadFaceDown}) || Clicked('A'))
-            chosen = g_quit_focus;
-        if (Back(input)) chosen = 0;
-    }
+    const int chosen = Confirm("Quit to desktop?", "Anything since your last save in the game is lost.", "Keep playing", "Quit",
+                               g_quit_focus, g_confirm_guard, input);
     if (chosen == 0) {
         g_quit = Quit::No, g_quit_up = false;
     } else if (chosen == 1) {
