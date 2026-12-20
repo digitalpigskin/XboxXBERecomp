@@ -60,12 +60,15 @@ std::string PathLines(ImFont* f, float px, const std::string& path, float wrap) 
         const std::string piece = path.substr(i, j - i);
         i = j;
         if (!line.empty() && TextWidth(f, px, line + piece) > wrap) out += line + "\n", line.clear();
-        // a piece wider than the line by itself: cut it where it fills the line, keeping UTF-8 characters whole
+        // a piece wider than the line by itself: cut where it fills the line, keeping UTF-8 characters whole
         std::string rest = piece;
         while (TextWidth(f, px, line + rest) > wrap && rest.size() > 1) {
             size_t k = 1;
             while (k < rest.size() && TextWidth(f, px, line + rest.substr(0, k + 1)) <= wrap) k++;
             while (k < rest.size() && (uint8_t(rest[k]) & 0xC0) == 0x80) k--;
+            // after the last _, -, . or space that fits, if there is one
+            const size_t soft = rest.find_last_of("_-. ", k - 1);
+            if (soft != std::string::npos && soft > 0) k = soft + 1;
             if (k == 0) k = 1;
             out += line + rest.substr(0, k) + "\n", line.clear(), rest.erase(0, k);
         }
