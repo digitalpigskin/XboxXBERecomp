@@ -193,6 +193,12 @@ void LoadDir(const fs::path& dir) {
         std::error_code ec2;
         const std::string name = app::Utf8(it->path().filename());
         if (name.empty() || name[0] == '.' || name[0] == '$') continue;  // hidden and system entries
+#if defined(_WIN32)
+        // and Windows' own: hidden or system (the profile's junctions to old folder names open to nothing)
+        if (const DWORD a = GetFileAttributesW(it->path().c_str());
+            a != INVALID_FILE_ATTRIBUTES && (a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)))
+            continue;
+#endif
         if (it->is_directory(ec2)) folders.push_back({Entry::Folder, name, it->path()});
         else if (it->is_regular_file(ec2) && Matches(*g_br.mode, it->path())) files.push_back({Entry::File, name, it->path()});
     }
@@ -202,8 +208,20 @@ void LoadDir(const fs::path& dir) {
     // what can be chosen first, then where to look: files, folders, and choosing the folder itself last
     for (auto* v : {&files, &folders}) g_br.entries.insert(g_br.entries.end(), v->begin(), v->end());
     if (!g_br.mode->choose_label.empty()) g_br.entries.push_back({Entry::Choose, g_br.mode->choose_label, dir});
-    // the focus on the first file, where there is one: a player who presses A at once takes their disc
-    g_br.focus = files.empty() ? 0 : 1;
+    // The focus on the file a player most likely wants, so A at once takes it: the one in use (the game chosen
+    // before), else the first of the mode's first kind (a disc image before the default.xbe beside it).
+    g_br.focus = 0;
+    const std::string current = GamePath();
+    size_t best = SIZE_MAX;
+    for (size_t i = 0; i < files.size(); i++) {
+        if (!current.empty() && app::Utf8(files[i].path) == current) {
+            g_br.focus = int(i) + 1;
+            break;
+        }
+        const std::string ext = Upper(app::Utf8(files[i].path.extension()));
+        const size_t rank = size_t(std::find(g_br.mode->extensions.begin(), g_br.mode->extensions.end(), ext) - g_br.mode->extensions.begin());
+        if (rank < best) best = rank, g_br.focus = int(i) + 1;
+    }
     g_br.top = 0;
 }
 
