@@ -143,6 +143,11 @@ struct GameFiles {
 };
 // where: --game on the command line, else Settings::game, else the assets folder found beside the executable
 bool FindGame(GameFiles& game);
+std::string Sha1Hex(const std::vector<uint8_t>& data);  // lowercase hex
+// XBE_SPLIT_IMAGE (app/game_module.cpp): builds the game module from the game's xbe the first time, in the
+// module folder beside the executable, then loads it; false after telling the player what went wrong.
+// progress(done, total) reports the build, from the module's first source to its link.
+bool PrepareGameModule(const GameFiles& game, void (*progress)(int done, int total) = nullptr);
 // what a disc image, folder or xbe holds, without mounting it or asking anything (the launcher's check)
 enum class GameMatch { None, This, Incomplete, Other };  // This: the release this build was made from
 struct GameProbe {

@@ -1,9 +1,13 @@
 #pragma once
+#ifdef X86_FREESTANDING
+#include "x86_freestanding.h"  // the game module built on the player's machine
+#else
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <type_traits>
+#endif
 
 #include "x86_context.h"
 

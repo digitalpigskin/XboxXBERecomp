@@ -650,6 +650,14 @@ int main(int argc, char** argv) {
     if (!relaunched && !app::RunLauncher()) return 0;
     app::GameFiles game;
     if (!app::FindGame(game)) return 1;
+#ifdef X86_SPLIT_HOST
+    // the recompiled code: built from this game's xbe on the first start, loaded on every start
+    if (!app::PrepareGameModule(game, [](int done, int total) {
+            std::fprintf(stderr, "\rPreparing the game from your disc: %d/%d", done, total);
+            if (done == total) std::fprintf(stderr, "\n");
+        }))
+        return 1;
+#endif
 
     bool splash = app::OpenSplash(), handover = app::StartHandover();
 

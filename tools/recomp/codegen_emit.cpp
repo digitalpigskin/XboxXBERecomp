@@ -117,7 +117,9 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     out += body_;
     if (seh) out += "\t} catch (const X86Resume& r) {\n\t\tif (r.esp >= x86_frame) throw;\n\t\tx86_resume(ctx, base, r);\n\t}\n";
     out += "}\n";
-    if (an_.cfg.trace.count(entry))
+    if (host_funcs.count(entry))
+        out += "\n";  // the host executable defines this one
+    else if (an_.cfg.trace.count(entry))
         out += F("X86_TRACED_FUNC(%s, __imp__%s, 0x%XU)\n\n", FuncName(entry).c_str(), FuncName(entry).c_str(), entry);
     else  // weak, so a host function of the same name replaces it
         out += F("X86_WEAK_FUNC(%s, __imp__%s)\n\n", FuncName(entry).c_str(), FuncName(entry).c_str());
@@ -199,39 +201,46 @@ void CodeGen::EmitHooks(uint32_t va, bool after) {
     }
 }
 
-bool CodeGen::Run() {
-    std::vector<uint32_t> funcs(an_.functions.begin(), an_.functions.end());
-    std::sort(funcs.begin(), funcs.end());
-    if (!an_.cfg.hooks.empty() && !CheckHooks(funcs)) return false;
-
-    // symbols the host binds to by name; one missing from this image gets a placeholder address whose
-    // recompiled body traps, so the host override still links
+// symbols the host binds to by name; one missing from this image gets a placeholder address whose recompiled
+// body traps, so the host override still links
+std::vector<uint32_t> WriteImageSymbols(const Config& cfg, const fs::path& out) {
     std::string syms = "#pragma once\n";
-    syms += F("#define IMAGE_XBE \"%s\"\n", fs::path(an_.cfg.xbe_path).filename().string().c_str());
+    syms += F("#define IMAGE_XBE \"%s\"\n", fs::path(cfg.xbe_path).filename().string().c_str());
     std::vector<uint32_t> absent;
-    for (auto& [name, va] : an_.cfg.symbols) {
+    for (auto& [name, va] : cfg.symbols) {
         uint32_t a = va ? va : 0xFFFF0000u + uint32_t(absent.size());
         if (!va) absent.push_back(a);
         syms += F("#define SYM_%s %08X\n#define HAS_%s %d\n", name.c_str(), a, name.c_str(), va ? 1 : 0);
     }
-    for (auto& [name, va] : an_.cfg.data) syms += F("#define SYM_%s %08X\n#define HAS_%s %d\n", name.c_str(), va, name.c_str(), va ? 1 : 0);
-    for (auto& [name, v] : an_.cfg.layout) syms += F("#define XDK_%s 0x%X\n", name.c_str(), v);
+    for (auto& [name, va] : cfg.data) syms += F("#define SYM_%s %08X\n#define HAS_%s %d\n", name.c_str(), va, name.c_str(), va ? 1 : 0);
+    for (auto& [name, v] : cfg.layout) syms += F("#define XDK_%s 0x%X\n", name.c_str(), v);
     // argument maps, one X(name, location...) row each; xdk/hle.h makes the table
-    if (!an_.cfg.abi.empty()) {
+    if (!cfg.abi.empty()) {
         syms += "#define IMAGE_ABI(X)";
-        for (auto& [name, locs] : an_.cfg.abi) {
+        for (auto& [name, locs] : cfg.abi) {
             syms += " \\\n\tX(" + name;
             for (auto& l : locs) syms += ", " + l;
             syms += ")";
         }
         syms += "\n";
     }
-    WriteIfChanged(out_ / "image_symbols.h", syms);
+    WriteIfChanged(out / "image_symbols.h", syms);
+    return absent;
+}
+
+bool CodeGen::Run() {
+    std::vector<uint32_t> funcs(an_.functions.begin(), an_.functions.end());
+    std::sort(funcs.begin(), funcs.end());
+    if (!an_.cfg.hooks.empty() && !CheckHooks(funcs)) return false;
+
+    std::vector<uint32_t> absent = WriteImageSymbols(an_.cfg, out_);
 
     // shared declarations
     std::string shared = "#pragma once\n#include \"cpu/x86_ops.h\"\n\n";
     for (uint32_t f : funcs) shared += F("X86_EXTERN_FUNC(%s);\n", FuncName(f).c_str());
+    for (uint32_t f : funcs) shared += F("X86_EXTERN_FUNC(__imp__%s);\n", FuncName(f).c_str());
     for (uint32_t f : absent) shared += F("X86_EXTERN_FUNC(%s);\n", FuncName(f).c_str());
+    for (uint32_t f : absent) shared += F("X86_EXTERN_FUNC(__imp__%s);\n", FuncName(f).c_str());
     std::map<std::string, bool> hooks;
     for (auto& [va, h] : an_.cfg.hooks) hooks.emplace(h.call, h.Returns());
     for (auto& [name, returns] : hooks) shared += F("%s %s(X86Context& ctx, uint8_t* base);\n", returns ? "bool" : "void", name.c_str());
@@ -276,12 +285,18 @@ bool CodeGen::Run() {
     map += "const X86FuncMapping X86FuncMappings[] = {\n";
     for (uint32_t f : funcs) map += F("\t{0x%Xu, %s},\n", f, FuncName(f).c_str());
     map += "\t{0, nullptr},\n};\n";
+    // the recompiled bodies themselves, for a host executable that loads this code as a module: its hooks
+    // reach the original of a function they replace through this table
+    map += "\nconst X86FuncMapping X86ImpMappings[] = {\n";
+    for (uint32_t f : funcs) map += F("\t{0x%Xu, __imp__%s},\n", f, FuncName(f).c_str());
+    for (uint32_t f : absent) map += F("\t{0x%Xu, __imp__%s},\n", f, FuncName(f).c_str());
+    map += "\t{0, nullptr},\n};\n";
     map += "\nconst uint32_t X86Continuations[] = {\n";
     for (uint32_t c : an_.continuations) map += F("\t0x%Xu,\n", c);
     map += "\t0,\n};\n";
     for (uint32_t f : absent) {
         map += F("\nX86_FUNC(__imp__%s) { x86_trap(ctx, 0x%Xu, \"not in this image\"); }\n", FuncName(f).c_str(), f);
-        map += F("X86_WEAK_FUNC(%s, __imp__%s)\n", FuncName(f).c_str(), FuncName(f).c_str());
+        if (!host_funcs.count(f)) map += F("X86_WEAK_FUNC(%s, __imp__%s)\n", FuncName(f).c_str(), FuncName(f).c_str());
     }
     WriteIfChanged(out_ / "x86_func_mapping.cpp", map);
 
