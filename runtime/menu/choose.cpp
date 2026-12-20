@@ -439,7 +439,7 @@ void BrowserScreen(app::Launcher& l, bool input) {
     for (int i = g_br.top; input && i < std::min(n, g_br.top + rows); i++) {
         const float y = y0 + float(i - g_br.top) * row;
         if (!ImGui::IsMouseHoveringRect(c.P(x - 12, y - 2), c.P(x + w, y + row - 6), false)) continue;
-        if (ImGui::GetIO().MouseDelta.x != 0 || ImGui::GetIO().MouseDelta.y != 0) g_br.focus = i;
+        if (MouseMoved()) g_br.focus = i;
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) g_br.focus = chosen = i;
     }
     for (int i = g_br.top; i < std::min(n, g_br.top + rows); i++) {

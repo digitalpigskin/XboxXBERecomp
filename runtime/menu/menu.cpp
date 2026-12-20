@@ -237,7 +237,7 @@ int Menu(int& focus, const std::vector<Item>& items, bool input, Style style) {
     for (size_t i = 0; input && i < items.size(); i++) {
         const float y = y0 + float(i) * step;
         if (!items[i].enabled || !ImGui::IsMouseHoveringRect(c.P(x, y), c.P(x + w, y + step - 4), false)) continue;
-        if (ImGui::GetIO().MouseDelta.x != 0 || ImGui::GetIO().MouseDelta.y != 0) focus = int(i);
+        if (MouseMoved()) focus = int(i);
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) focus = chosen = int(i);
     }
     if (!home) {
@@ -338,6 +338,15 @@ bool KeyOnce(std::initializer_list<ImGuiKey> keys) {
 }
 
 bool Clicked(char button) { return g_click == button; }
+
+bool MouseMoved() {
+    static ImVec2 size{0, 0};
+    static int changed = -100;  // the frame the window's size last changed
+    const ImGuiIO& io = ImGui::GetIO();
+    const int frame = ImGui::GetFrameCount();
+    if (io.DisplaySize.x != size.x || io.DisplaySize.y != size.y) size = io.DisplaySize, changed = frame;
+    return frame - changed > 10 && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0);
+}
 
 bool Back(bool input) { return input && (KeyOnce({ImGuiKey_Escape, ImGuiKey_Backspace, ImGuiKey_GamepadFaceRight}) || Clicked('B')); }
 
@@ -623,8 +632,7 @@ int Confirm(const char* title, const char* body, const char* stay, const char* l
         const bool f = focus == i;
         // the mouse moves the focus only when it moves, so a pointer resting on a button doesn't take it
         if (input && ImGui::IsMouseHoveringRect(c.P(bx, by), c.P(bx + bw, by + bh), false)) {
-            const ImVec2 d = ImGui::GetIO().MouseDelta;
-            if (d.x != 0 || d.y != 0) focus = i;
+            if (MouseMoved()) focus = i;
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) chosen = i;
         }
         const ImU32 fill = i == 1 ? th.bad : th.accent;
@@ -756,8 +764,7 @@ void OfferScreen(const Game& g, bool input, bool first) {
         const float bw = TextWidth(fonts.title, 18, labels[i]) + 36, by = y + h - 58, bh = 38;
         const bool f = focus == i;
         if (input && ImGui::IsMouseHoveringRect(c.P(bx, by), c.P(bx + bw, by + bh), false)) {
-            const ImVec2 d = ImGui::GetIO().MouseDelta;
-            if (d.x != 0 || d.y != 0) focus = i;
+            if (MouseMoved()) focus = i;
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) chosen = i;
         }
         c.dl->AddRectFilled(c.P(bx, by), c.P(bx + bw, by + bh), f ? th.accent : th.raised, c.S(6));
@@ -965,6 +972,7 @@ Quit g_quit = Quit::No;
 int g_quit_focus = 0;  // 0 Keep playing, 1 Quit
 std::atomic<bool> g_close_asked{false};  // the window's close button, from the window thread
 std::atomic<bool> g_quit_up{false};      // the confirm is up: a second close closes the window
+bool g_quit_from_play = false;           // the window's close opened it during play: Keep playing goes back to the game
 
 void OpenPause() {
     g_pause_open = true, g_pause_focus = 0, screen = kHome;
@@ -978,7 +986,7 @@ void ClosePause() {
 }
 
 void AskQuit() {
-    g_quit = Quit::Asking, g_quit_focus = 0, g_quit_up = true;
+    g_quit = Quit::Asking, g_quit_focus = 0, g_quit_up = true, g_quit_from_play = false;
     g_confirm_guard = ImGui::GetTime() + 0.5;  // a mashed button doesn't answer it
 }
 
@@ -1035,6 +1043,7 @@ void QuitDialog(bool input) {
                                g_quit_focus, g_confirm_guard, input);
     if (chosen == 0) {
         g_quit = Quit::No, g_quit_up = false;
+        if (g_quit_from_play) ClosePause();
     } else if (chosen == 1) {
         LOGR("game: quit to desktop from the in-game panel");
         app::RequestQuit();
@@ -1064,8 +1073,10 @@ bool PausePanel(const Game& g) {
     if (!fonts.title) return false;  // PauseSetup hasn't run
     bool toggled = Toggled();
     if (g_close_asked.exchange(false)) {
-        if (!g_pause_open) OpenPause();
+        const bool playing = !g_pause_open;
+        if (playing) OpenPause();
         AskQuit();
+        g_quit_from_play = playing;
         toggled = false;
     }
     if (toggled) {

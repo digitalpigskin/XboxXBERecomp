@@ -122,6 +122,9 @@ bool Key(std::initializer_list<ImGuiKey> keys);      // pressed, with repeat
 bool KeyOnce(std::initializer_list<ImGuiKey> keys);  // pressed, without repeat
 bool Clicked(char button);                           // a click on that button's hint, this frame
 bool Back(bool input);                               // B, Esc or Backspace
+// the pointer moved this frame: by the player, not because the window changed size (a display mode change) or moved
+// under a still pointer, which would otherwise move the focus to whatever row is now under it
+bool MouseMoved();
 
 // a setting changed: saved to the settings file at once, logged and shown with a "Saved" toast
 void SaveNow(const char* what);

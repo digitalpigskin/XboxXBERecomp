@@ -738,6 +738,9 @@ int main(int argc, char** argv) {
     // HDR: the Vulkan renderer has none, from the start; Direct3D 12 reports its own once it looks at the display.
     if (app::ActiveRenderer() == app::Renderer::Vulkan) app::SetHdr({false, false, 0, app::NoHdrWhy()});
 
+    // The game window's close button is handled below (WINDOW_CLOSE_REQUESTED, which a game may take for its own
+    // confirm): SDL must not also queue a quit for the last window closing. A quit from the system still quits.
+    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
