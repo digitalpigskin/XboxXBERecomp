@@ -433,7 +433,8 @@ void BrowserScreen(app::Launcher& l, bool input) {
         chosen = g_br.focus;
 
     std::vector<Line> lines;
-    lines.push_back({g_br.places ? "Choose where to start." : app::Utf8(g_br.dir), th.ink, true});
+    lines.push_back({g_br.places ? "Choose where to start." : PathLines(fonts.medium, 18, app::Utf8(g_br.dir), kPanelWrap),
+                     th.ink, true});
     lines.push_back({"White and Black (LB and RB), or Page Up and Page Down, move a page at a time."});
     if (!g_br.error.empty()) lines.push_back({g_br.error, th.bad});
     lines.push_back({""});
