@@ -178,12 +178,12 @@ VkCompareOp CmpOp(uint32_t v) { return VkCompareOp(v >= 0x200 && v <= 0x207 ? v 
 // XBE_VK_REVERSED_Z=0 turns off reversed depth (Vulkan backend only; on by default; D3D12 keeps normal depth):
 // the host depth buffer holds 1 - z (near 1, far 0). Titles keep
 // their depths a few 24-bit steps from the far plane, where a float32 step is as large as a console one, so the
-// clip and divide arithmetic flipped coplanar layers drawn 2 steps apart (#81); near 0 float32 has precision to
+// clip and divide arithmetic flipped coplanar layers drawn 2 steps apart; near 0 float32 has precision to
 // spare. Vertex shaders write the reversed depth (XBE_VS_REVERSED_DEPTH), ordered depth tests swap direction,
 // depth clears store 1 - z, depth bias changes sign, and shadow compares flip their reference
 // (XBE_PS_REVERSED_DEPTH) and swap direction. Depth is never read back to guest memory.
 bool ReversedDepth() {
-    static const bool on = [] { const char* v = XBE_GETENV("XBE_VK_REVERSED_Z"); return !(v && *v == '0'); }();  // XBE_VK_REVERSED_Z=0: normal depth; Vulkan only, reversed by default (#81)
+    static const bool on = [] { const char* v = XBE_GETENV("XBE_VK_REVERSED_Z"); return !(v && *v == '0'); }();  // XBE_VK_REVERSED_Z=0: normal depth; Vulkan only, reversed by default
     return on;
 }
 // XBE_VK_DEBUG_MOTION=1: present each pixel's motion since the last frame in place of the frame: red right, green
@@ -458,7 +458,7 @@ private:
     void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh);
     VkPipeline EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps);
     VkPipeline EnsureBlitPipeline(VkFormat rtv, bool over, bool depthWrite = false, bool swap = false, uint32_t samples = 1, bool motion = false);
-    // MSAA (#145): samples of a pass into these targets, 1 unless every one bound has a multisampled image
+    // MSAA: samples of a pass into these targets, 1 unless every one bound has a multisampled image
     uint32_t PassSamples(const Target* rt, const Target* ds) const;
     VkRenderPass MsRenderPassFor(VkFormat color, VkFormat depth, bool hasColor, bool hasDepth, uint32_t samples, bool resolve = false);
     ImageRes& Resolved(Target& t);
@@ -599,7 +599,7 @@ private:
     static constexpr uint32_t kVisQueries = 512;
     uint32_t visNext_ = 0;
     std::vector<uint32_t> visCounted_;
-    // Visibility reports (#160; XBE_VIS_ASYNC=0 turns this off): a report is written once the GPU is past its draws instead of
+    // Visibility reports (college-football-2004#8; XBE_VIS_ASYNC=0 turns this off): a report is written once the GPU is past its draws instead of
     // submitting and waiting at the report. Each segment copies the slots it counted into its frame's
     // readback buffer when it is submitted (the next segment's pool reset clears them); a report waits,
     // unwritten (the title sees it pending), until that segment's fence has signalled.
@@ -1219,8 +1219,8 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
         }
     }
     // Each visibility report is written once the GPU is past its draws, instead of submitting and waiting
-    // for it at the report; until then the title sees it pending (#160). XBE_VIS_ASYNC=0 waits as before.
-    const char* visAsyncEnv = XBE_GETENV("XBE_VIS_ASYNC");  // XBE_VIS_ASYNC=0: visibility reports wait for the GPU, as before #160
+    // for it at the report; until then the title sees it pending (college-football-2004#8). XBE_VIS_ASYNC=0 waits as before.
+    const char* visAsyncEnv = XBE_GETENV("XBE_VIS_ASYNC");  // XBE_VIS_ASYNC=0: visibility reports wait for the GPU, as before college-football-2004#8
     if (visPool_ && !(visAsyncEnv && visAsyncEnv[0] == '0')) {
         visAsync_ = true;
         for (int i = 0; i < kFrames && visAsync_; i++) {
@@ -2859,7 +2859,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // A blended draw that also writes depth relies on the console's integer depth: a game lays flattened
     // shadow meshes on one plane at one depth, and the LESS test then rejects every later triangle over a
     // pixel already shaded, so overlaps darken once. Float depth after the host's divide differs by an ulp
-    // between triangles, and overlaps darkened again in a polygon pattern that shimmered (#107). Those draws
+    // between triangles, and overlaps darkened again in a polygon pattern that shimmered. Those draws
     // round their depth to the console's steps; other draws keep early depth tests.
     pk.console_depth = boundDs_ && s.rs[kRsZEnable] && SimpleState(s, kMZWriteEnable) && SimpleState(s, kMBlendEnable) &&
                        s.zscale >= 1.0f && s.zscale <= 16777215.0f;

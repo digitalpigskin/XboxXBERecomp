@@ -272,7 +272,7 @@ void Init(bool host_pumps_events) {
     // Windows backends are SDL's defaults: HIDAPI takes PlayStation and Switch pads, XInput takes Xbox pads (triggers
     // apart), and DirectInput takes every other pad (generic pads, arcade sticks), skipping the XInput ones, so each
     // pad is listed once. Turning XInput and DirectInput off for WGI dropped DirectInput-only pads entirely, and
-    // DirectInput alone would claim Xbox pads with both triggers on one axis (game repo issue #181).
+    // DirectInput alone would claim Xbox pads with both triggers on one axis (college-football-2004#12).
     SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (!SDL_Init(SDL_INIT_GAMEPAD)) {

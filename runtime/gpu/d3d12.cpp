@@ -710,7 +710,7 @@ private:
         MsResolve(t);
         if (t.range != 1 && ext_) ext_->Resolve(*this, t);
     }
-    // MSAA (#145): samples of a draw into these targets, 1 unless each one bound has a multisampled image
+    // MSAA: samples of a draw into these targets, 1 unless each one bound has a multisampled image
     uint32_t SamplesFor(const Target* rt, const Target* ds) const;
     // the view a draw into t goes to, in the state for it: the multisampled one when ms, else res, resolved first
     D3D12_CPU_DESCRIPTOR_HANDLE DrawView(Target& t, bool ms);
@@ -1225,8 +1225,8 @@ void D3D12Backend::CreateFrames() {
         LOGE("d3d12: visibility queries not made; reports stay pending");
     } else {
         // Each visibility report is written once the GPU is past its draws, instead of submitting and waiting for
-        // it at the report; until then the title sees the report pending (#160). XBE_VIS_ASYNC=0 waits as before.
-        const char* async = XBE_GETENV("XBE_VIS_ASYNC");  // XBE_VIS_ASYNC=0: visibility reports wait for the GPU, as before #160
+        // it at the report; until then the title sees the report pending (college-football-2004#8). XBE_VIS_ASYNC=0 waits as before.
+        const char* async = XBE_GETENV("XBE_VIS_ASYNC");  // XBE_VIS_ASYNC=0: visibility reports wait for the GPU, as before college-football-2004#8
         vis_async_ = !(async && async[0] == '0');
         vis_busy_.assign(kVisQueries, 0);
         if (vis_async_) LOGI("d3d12: visibility reports delivered once the GPU is past them (XBE_VIS_ASYNC)");
@@ -1333,7 +1333,7 @@ void D3D12Backend::WaitFence(uint64_t value) {
     fence_->SetEventOnCompletion(value, event_);
     // A vsynced flip swap chain covering the whole monitor can stop being taken by the compositor about 8 frames in
     // (seen on Windows 11 with an AMD Vega 8, about half of all boots in borderless): the queue waits for a back buffer
-    // that never comes back, the GPU idles, and the game stands still until the window changes (#119). A frame not
+    // that never comes back, the GPU idles, and the game stands still until the window changes. A frame not
     // done after a second is that stall: the window is made a pixel shorter, which ends it, and set back once the
     // frame is done. Moved to the same place, or shrunk and set back at once, it stays. Asynchronous, so this thread
     // never waits on the window thread.
@@ -2971,7 +2971,7 @@ void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
     FillFogConstants(s, sh.prog, c);
     FillCombinerConstants(s, c);
     // every draw, as on Vulkan: a stage's coordinates are scaled by 1 unless something sets otherwise. Set only with the
-    // fixed function transforms, a vertex program's draws sampled with texscale 0, every texel at its corner (#112)
+    // fixed function transforms, a vertex program's draws sampled with texscale 0, every texel at its corner
     for (int t = 0; t < 4; t++) c.texscale[t][0] = c.texscale[t][1] = c.texscale[t][2] = c.texscale[t][3] = 1.0f;
     if (ext_) ext_->Constants(reinterpret_cast<float(*)[4]>(vc.cpu), c.ext, bound_rt_, k.blend ? k.src : 1);
     FillTextureConstants(s, stages, c);
@@ -3400,7 +3400,7 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         // as on Vulkan: a blended draw that writes depth (the game's flattened shadow meshes, one plane at one
         // depth) rounds its depth to the console's integer steps, so the LESS test rejects every later triangle
         // over a shaded pixel and overlaps darken once. Interpolated depths otherwise land on different D24 steps
-        // and the overlaps darkened again in a speckle (#107)
+        // and the overlaps darkened again in a speckle
         pk.console_depth = bound_ds_ && s.rs[kRsZEnable] && SimpleState(s, kMZWriteEnable) &&
                            SimpleState(s, kMBlendEnable) && s.zscale >= 1.0f && s.zscale <= 16777215.0f;
         sh.pkey = Hash(&pk, sizeof(pk));
@@ -3741,7 +3741,7 @@ void D3D12Backend::ResizeSwap() {
 // client covers its whole monitor (borderless, or a window as large as the display). A swap chain the size of the
 // monitor is promoted by Windows to independent flip, and on some drivers that switch stalls presents: about 8
 // frames in, Present blocks for some 2 s, then frame 9 waits on a back buffer that doesn't come back until
-// WaitFence's watchdog resizes the window, about 5 s in all (#104, #119; 6 of 20 windowed 1920x1080 starts and 4 of
+// WaitFence's watchdog resizes the window, about 5 s in all (6 of 20 windowed 1920x1080 starts and 4 of
 // 21 borderless on one machine, none on Vulkan). A row short, the desktop compositor keeps drawing the window and
 // that switch never happens (0 in 60 such starts, and 90 s runs). The window itself still covers the monitor, so the
 // taskbar stays hidden (a window a pixel short shows it); the missing bottom row is black (DXGI_SCALING_NONE).

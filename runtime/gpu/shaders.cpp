@@ -245,7 +245,7 @@ const char* kVsEpilogue = R"(
     q.y = 1 - p.y * 2 / surf.y;
 #ifdef XBE_VS_REVERSED_DEPTH
     // reversed depth (near 1, far 0): zscale - z is exact for the console's integer depths, and float32 keeps
-    // its precision near 0, so coplanar layers a step or two apart near the far plane keep their order (#81)
+    // its precision near 0, so coplanar layers a step or two apart near the far plane keep their order
     q.z = (surf.w - p.z) * surf.z;
 #else
     q.z = p.z * surf.z;
