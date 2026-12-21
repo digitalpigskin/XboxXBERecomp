@@ -50,6 +50,8 @@ struct Settings {
     // Windows: "vulkan" (the default) or "d3d12", read at start (a change applies on the next launch).
     // Other platforms have only Vulkan; a "renderer" line there is ignored, with a log line.
     std::string renderer = "vulkan";
+    // the startup menu's device (Device below): auto detects it, else desktop, tv or handheld
+    std::string interface_mode = "auto";
 };
 
 // The renderer this run uses: the setting, unless it could not start (main_sdl.cpp), or the host's only one.
@@ -82,6 +84,16 @@ struct Hardware {
     bool steam_deck = false, big_picture = false;
 };
 Hardware DetectHardware();
+// Where the startup menu runs (hardware.cpp): it decides which file browser leads, where it starts and whether the
+// window opens full screen. Detected from Steam's and gamescope's environment and the machine's product name, read
+// once and logged; Settings::interface_mode overrides it.
+enum class Device { Desktop, Tv, DeckGaming, DeckDesktop, Handheld };
+Device DetectedDevice();
+Device ActiveDevice();             // the setting, else the detected device
+const char* DeviceName(Device d);  // "Steam Deck, Gaming Mode"
+// a pad-first device: the menu's own browser only (the system's dialog can't be used under gamescope), the
+// handheld's places first, and a full-screen window
+bool PadFirst(Device d);
 uint64_t ThreadCpuNs();  // CPU time the calling thread has used, in ns (diagnostics)
 // XBE_PROF_TITLE (Linux): samples the calling thread's instruction pointer every ~1 ms of its CPU time.
 // TitleProfileArm targets the calling thread (call it once a frame from the presenting thread);
@@ -182,6 +194,9 @@ struct Launcher {
     bool close_requested = false;
     // a file or folder dropped on the window (UTF-8), set by the host for one frame; the launcher takes it
     std::string dropped;
+    // false where the system's file dialog can't be used or can open behind the window (a pad-first device, or a TV
+    // with the window full screen): the menu then offers only its own browser. Set by the host each frame.
+    bool system_picker = true;
     // the host's side
     int state = 0;  // 0 running, 1 play, 2 quit
 };

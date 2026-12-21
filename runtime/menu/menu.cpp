@@ -455,6 +455,17 @@ uint32_t StepOf(const std::vector<uint32_t>& list, uint32_t cur, uint32_t fallba
     return fallback;
 }
 
+std::string Cycle(const std::vector<std::string>& list, const std::string& cur) {
+    for (size_t i = 0; i < list.size(); i++)
+        if (list[i] == cur) return list[(i + list.size() + size_t(g_dir)) % list.size()];
+    return list.front();
+}
+
+// the interface setting as the menu names it
+std::string InterfaceName(const std::string& mode) {
+    return mode == "desktop" ? "Desktop" : mode == "tv" ? "TV" : mode == "handheld" ? "Handheld" : "Auto";
+}
+
 app::Hardware g_hw;      // the machine, read when an offer of settings is first drawn
 bool g_hw_read = false;
 bool g_offered = false;  // the first-start offer was shown this session
@@ -555,6 +566,8 @@ void SettingsScreen(const Game& g, bool input) {
     items.push_back({"Frame rate counter", true, OnOff(ShowFps())});
     const int kPack = int(items.size());
     items.push_back({"Texture pack", true, OnOff(st.texture_pack), false, AfterRestart()});
+    const int kInterface = int(items.size());
+    items.push_back({"Interface", true, InterfaceName(st.interface_mode)});
     // Dump textures, for making a pack, is a settings-file switch (texture_dump), not a player's setting
     const int chosen = Menu(g_focus_settings, items, input);
     if (g_focus_settings == kRenderer) {
@@ -576,6 +589,13 @@ void SettingsScreen(const Game& g, bool input) {
         Panel("Frame rate counter", {{ShowFps() ? "On" : "Off (default)", th.ink, true},
                                      {""},
                                      {"Shows a small frame rate readout in the top right corner of the game."}});
+    else if (g_focus_settings == kInterface)
+        Panel("Interface", {{st.interface_mode == "auto" ? std::string("Auto (default)") : InterfaceName(st.interface_mode),
+                             th.ink, true},
+                            {std::string("Detected: ") + app::DeviceName(app::DetectedDevice())},
+                            {""},
+                            {"How this menu fits the screen. TV and Handheld fill the screen and use this menu's own "
+                             "file browser, for a controller. Choose one if Auto guesses wrong."}});
     else {
         std::vector<Line> lines = {{st.texture_pack ? "On" : "Off (default)", th.ink, true},
                                    {""},
@@ -600,6 +620,10 @@ void SettingsScreen(const Game& g, bool input) {
         st.texture_pack = !st.texture_pack;
         SaveNow(st.texture_pack ? "texture pack on" : "texture pack off");
         RestartChanged();
+    } else if (chosen == kInterface) {
+        static const std::vector<std::string> kInterfaces = {"auto", "desktop", "tv", "handheld"};
+        st.interface_mode = Cycle(kInterfaces, st.interface_mode);
+        SaveNow(("interface " + st.interface_mode).c_str());
     }
     if (Back(input)) screen = kHome;
 }
@@ -1017,7 +1041,7 @@ void PrepareFrame(app::Prepare& p, const Game& g) {
     std::snprintf(elapsed, sizeof elapsed, "%d:%02d", secs / 60, secs % 60);
     Text(fonts.body, kCaptionPx + 1, x, by + 44, th.ink_faint, elapsed);
 
-    const char* note = "Closing the window stops it; it starts over next time.";
+    const char* note = "Closing the window stops it; it carries on from there next time.";
     const float top = (c.win_h - c.S(kBand) - c.origin.y) / c.s;
     Text(fonts.medium, kCaptionPx + 1, kW - 48 - TextWidth(fonts.medium, kCaptionPx + 1, note), top + 26, th.ink_faint, note);
     ImGui::End();
