@@ -493,11 +493,33 @@ void BrowserScreen(app::Launcher& l, bool input) {
     }
     if (g_br.focus < g_br.top) g_br.top = g_br.focus;
     if (g_br.focus >= g_br.top + rows) g_br.top = g_br.focus - rows + 1;
+    // a touch screen (a Deck's): a drag on the list scrolls it, and a tap opens a row when the finger lifts
+    const ImGuiIO& io = ImGui::GetIO();
+    const bool touch = io.MouseSource == ImGuiMouseSource_TouchScreen;
+    static bool dragged = false;  // this touch has scrolled, so its lift opens nothing
+    static float drag_rows = 0;   // the part of a row dragged so far
+    const bool on_list = ImGui::IsMouseHoveringRect(c.P(x - 12, y0 - 2), c.P(x + w, y0 + float(rows) * row), false);
+    if (input && touch && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) dragged = false, drag_rows = 0;
+    if (input && touch && on_list && ImGui::IsMouseDragging(ImGuiMouseButton_Left, c.S(8))) {
+        dragged = true;
+        drag_rows += io.MouseDelta.y / c.S(row);
+        const int by = int(drag_rows);
+        if (by != 0) {
+            drag_rows -= float(by);
+            g_br.top = std::clamp(g_br.top - by, 0, std::max(0, n - rows));
+            g_br.focus = std::clamp(g_br.focus, g_br.top, std::min(n, g_br.top + rows) - 1);
+        }
+    }
     int chosen = -1;
     // the mouse first, so the whole list is drawn with one focus
     for (int i = g_br.top; input && i < std::min(n, g_br.top + rows); i++) {
         const float y = y0 + float(i - g_br.top) * row;
         if (!ImGui::IsMouseHoveringRect(c.P(x - 12, y - 2), c.P(x + w, y + row - 6), false)) continue;
+        if (touch) {
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) g_br.focus = i;
+            if (ImGui::IsMouseReleased(ImGuiMouseButton_Left) && !dragged) g_br.focus = chosen = i;
+            continue;
+        }
         if (MouseMoved()) g_br.focus = i;
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) g_br.focus = chosen = i;
     }
