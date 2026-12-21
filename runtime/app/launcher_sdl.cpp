@@ -44,7 +44,7 @@ void SDLCALL OnPicked(void*, const char* const* files, int) {
 // XBE_LAUNCHER_KEYS (diagnostic, off by default): a comma list of keys (up, down, left, right, a, b) or pad buttons
 // (pad_up, pad_down, pad_left, pad_right, pad_a, pad_b, pad_x, pad_y, pad_lb, pad_rb), click:X:Y (window units),
 // close (the window's close button), drop:PATH (a file or folder dropped on the window; no commas in PATH), or a
-// touch: tap:X:Y, or swipe:X:Y1:Y2 (a drag from Y1 to Y2)
+// touch: tap:X:Y, or swipe:X:Y1:Y2 (a drag from Y1 to Y2); wheel:N turns the mouse wheel N notches
 // pressed one each 20 frames
 // from frame 60, to drive the launcher without a desktop
 void ScriptedKeys(int frame) {
@@ -114,6 +114,11 @@ void ScriptedKeys(int frame) {
             ev.drop.data = path.c_str();
             SDL_PushEvent(&ev);
         }
+        return;
+    }
+    // wheel:N, the mouse wheel turned N notches (negative: down, toward the list's end)
+    if (k.rfind("wheel:", 0) == 0) {
+        if (at == 0) ImGui::GetIO().AddMouseWheelEvent(0, std::strtof(k.c_str() + 6, nullptr));
         return;
     }
     // click:X:Y, a left click at X,Y in window units

@@ -489,7 +489,11 @@ void BrowserScreen(app::Launcher& l, bool input) {
         if (KeyOnce({ImGuiKey_Home})) g_br.focus = 0;
         if (KeyOnce({ImGuiKey_End})) g_br.focus = n - 1;
         const float wheel = ImGui::GetIO().MouseWheel;
-        if (wheel != 0) g_br.top = std::clamp(g_br.top - int(wheel * 3), 0, std::max(0, n - rows));
+        // the focus moves into view with the list, else the view would be put back on it below
+        if (wheel != 0) {
+            g_br.top = std::clamp(g_br.top - int(wheel * 3), 0, std::max(0, n - rows));
+            g_br.focus = std::clamp(g_br.focus, g_br.top, std::min(n, g_br.top + rows) - 1);
+        }
     }
     if (g_br.focus < g_br.top) g_br.top = g_br.focus;
     if (g_br.focus >= g_br.top + rows) g_br.top = g_br.focus - rows + 1;
