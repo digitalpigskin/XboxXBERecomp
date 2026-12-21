@@ -5,6 +5,8 @@
 #include <SDL3/SDL.h>
 
 #include <imgui.h>
+
+#include "app/imgui_frame.h"
 #include <backends/imgui_impl_sdl3.h>
 #include <backends/imgui_impl_sdlrenderer3.h>
 
@@ -416,7 +418,7 @@ bool ShowProgress(std::future<Outcome>& build, std::chrono::steady_clock::time_p
         p.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
-        ImGui::NewFrame();
+        app::ImGuiNewFrame();  // app/imgui_frame.h
         draw(p);
         ImGui::Render();
         SDL_SetRenderScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);

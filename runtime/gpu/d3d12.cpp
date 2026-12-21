@@ -29,6 +29,8 @@
 #include <unordered_set>
 
 #include <imgui.h>
+
+#include "app/imgui_frame.h"
 #include <backends/imgui_impl_dx12.h>
 
 #include "app/app.h"
@@ -4278,7 +4280,7 @@ void D3D12Backend::RenderUi() {
     std::lock_guard lock(app::UiLock());
     ImGui_ImplDX12_NewFrame();
     app::UiPlatformNewFrame();  // SDL3 or Win32, whichever host made the window
-    ImGui::NewFrame();
+    app::ImGuiNewFrame();  // app/imgui_frame.h
     if (app::kGame.ui) app::kGame.ui(fps_);
     ImGui::Render();
     ID3D12DescriptorHeap* uh[] = {ui_heap_.Get()};
