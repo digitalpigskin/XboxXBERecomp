@@ -75,7 +75,7 @@ VulkanHandles g_handles;
 using VkPerfClock = std::chrono::steady_clock;
 double VkPerfMs(VkPerfClock::time_point t) { return std::chrono::duration<double, std::milli>(VkPerfClock::now() - t).count(); }
 struct VkPerf {
-    double draw = 0, present = 0, clear = 0, copy = 0, texDecode = 0;
+    double draw = 0, present = 0, clear = 0, copy = 0, texDecode = 0, shaderMs = 0, psoMs = 0, texCreateMs = 0;
     uint64_t draws = 0, skipped = 0, nopipeline = 0, nopipeShader = 0, nopipePso = 0, nopipeSet = 0, staleAlloc = 0, verts = 0, raw = 0;
     uint64_t upload = 0, overflow = 0, texups = 0, texupBytes = 0, newtex = 0;
     uint64_t targets = 0, rtups = 0, syncs = 0, shaders = 0, psos = 0, clears = 0, copies = 0;
@@ -1684,6 +1684,7 @@ void VulkanBackend::EnsureVertexShader(const State& s, const Assembled& a, DrawS
         if (mit != modules_.end()) { sh.vs = mit->second; sh.vh = it->second; return; }
         if (failedModules_.count(it->second)) { sh.vs = VK_NULL_HANDLE; sh.vh = it->second; return; }
     }
+    VkPerfScope perfShader{g_vkPerf.shaderMs};
     std::string src = sh.prog ? VertexProgramHlsl(s.vs->program, a.regs, a.decode) : FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk);
     if (sh.quad) src = QuadHlsl(std::move(src));
     sh.vs = CompileModule(src, "main", false, sh.vh); shaderSrc_[sh.vkey] = sh.vh;
@@ -1696,6 +1697,7 @@ void VulkanBackend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh) {
         if (mit != modules_.end()) { sh.ps = mit->second; sh.ph = it->second; return; }
         if (failedModules_.count(it->second)) { sh.ps = VK_NULL_HANDLE; sh.ph = it->second; return; }
     }
+    VkPerfScope perfShader{g_vkPerf.shaderMs};
     sh.ps = CompileModule(PixelHlsl(pk), "main", true, sh.ph); shaderSrc_[sh.pkey ^ kSalt] = sh.ph;
 }
 VkSampler VulkanBackend::GetSampler(const VkSamplerCreateInfo& ci) {
@@ -1772,7 +1774,8 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
     ci.renderPass = k.samples > 1 ? MsRenderPassFor(VkFormat(k.rtfmt), depthFormat_, k.has_rt != 0, k.has_ds != 0, k.samples)
                                   : RenderPassFor(VkFormat(k.rtfmt), depthFormat_, k.has_rt != 0, k.has_ds != 0, k.motion != 0); ci.subpass = 0;
     VkPipeline pipe = VK_NULL_HANDLE;
-    VkResult pr = vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &ci, nullptr, &pipe);
+    VkResult pr;
+    { VkPerfScope perfPso{g_vkPerf.psoMs}; pr = vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &ci, nullptr, &pipe); }
     if (pr != VK_SUCCESS) LOGE("vulkan: pipeline creation failed: VkResult %d vs %llx ps %llx", int(pr), (unsigned long long)k.vs, (unsigned long long)k.ps);
     if (pipe) g_vkPerf.psos++;
     pipelines_[h] = pipe; return pipe;
@@ -1822,6 +1825,7 @@ bool SameTexture(const Tex& tx, const TextureDesc& d) {
     return tx.res.Valid() && tx.d.format == d.format && tx.d.width == d.width && tx.d.height == d.height && tx.d.depth == d.depth && tx.d.levels == d.levels && tx.d.cube == d.cube && tx.d.pitch == d.pitch;
 }
 bool VulkanBackend::CreateTexImage(Tex& tx, const TextureDesc& d, const FormatInfo& fi) {
+    VkPerfScope perfCreate{g_vkPerf.texCreateMs};
     if (tx.res.Valid()) DeferDestroyImage(tx.res);
     tx = Tex{}; tx.d = d; tx.fmt = HostFormatVk(fi.host);
     uint32_t w = d.width, h = d.height; tx.levels = d.levels;
@@ -4094,11 +4098,13 @@ void VulkanBackend::Present(const Surface& front) {
                 auto d = [](auto cur, auto prev) { return cur >= prev ? cur - prev : cur; };
                 const uint64_t wait = g_perf_wait_ns.load(std::memory_order_relaxed);
                 LOGI("vk-pacing: slow present %llu: %.2f ms | this frame: %llu draws, %llu shaders, %llu psos, "
-                     "%llu tex uploads (%llu new, decode %.2f ms), %.2f MB upload, host draw %.2f ms, present %.2f ms, title waited %.2f ms",
+                     "%llu tex uploads (%llu new, decode %.2f ms), %.2f MB upload, host draw %.2f ms (shaders %.2f, psos %.2f, tex create %.2f), "
+                     "present %.2f ms, title waited %.2f ms",
                      (unsigned long long)presents_, ms, (unsigned long long)d(p.draws, prevPerf.draws),
                      (unsigned long long)d(p.shaders, prevPerf.shaders), (unsigned long long)d(p.psos, prevPerf.psos),
                      (unsigned long long)d(p.texups, prevPerf.texups), (unsigned long long)d(p.newtex, prevPerf.newtex), d(p.texDecode, prevPerf.texDecode),
                      double(d(p.upload, prevPerf.upload)) / 1048576.0, d(p.draw, prevPerf.draw),
+                     d(p.shaderMs, prevPerf.shaderMs), d(p.psoMs, prevPerf.psoMs), d(p.texCreateMs, prevPerf.texCreateMs),
                      d(p.present, prevPerf.present), double(d(wait, prevWait)) / 1e6);
             }
         } else {
