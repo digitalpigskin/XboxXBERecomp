@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -89,7 +91,99 @@ bool EnvIs(const char* name, const char* value) {
     return v && std::strcmp(v, value) == 0;
 }
 
+bool EnvSet(const char* name) {
+    const char* v = std::getenv(name);
+    return v && *v;
+}
+
+// the machine's maker, product and version, as its firmware (SMBIOS) names them
+struct Product {
+    std::string vendor, name, version;
+};
+
+#if defined(_WIN32)
+std::string BiosValue(const wchar_t* value) {
+    wchar_t buf[256]{};
+    DWORD size = sizeof buf - sizeof(wchar_t);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\BIOS", value, RRF_RT_REG_SZ, nullptr, buf, &size) !=
+        ERROR_SUCCESS)
+        return {};
+    char out[512]{};
+    WideCharToMultiByte(CP_UTF8, 0, buf, -1, out, int(sizeof out) - 1, nullptr, nullptr);
+    return out;
+}
+Product ReadProduct() { return {BiosValue(L"SystemManufacturer"), BiosValue(L"SystemProductName"), BiosValue(L"SystemVersion")}; }
+#else
+std::string DmiValue(const char* name) {
+    std::ifstream f(std::string("/sys/class/dmi/id/") + name);
+    std::string v;
+    std::getline(f, v);
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\r')) v.pop_back();
+    return v;
+}
+Product ReadProduct() { return {DmiValue("sys_vendor"), DmiValue("product_name"), DmiValue("product_version")}; }
+#endif
+
+// PC handhelds by their firmware's names (vendor, product or version), kept as data: one word that names the line
+constexpr const char* kHandhelds[] = {"ROG Ally", "Legion Go", "Claw", "AYANEO", "AYA NEO", "OneXPlayer", "ONEXPLAYER"};
+
+bool IsHandheld(const Product& p) {
+    for (const char* h : kHandhelds)
+        for (const std::string* s : {&p.vendor, &p.name, &p.version})
+            if (s->find(h) != std::string::npos) return true;
+    return false;
+}
+
+Device Detect() {
+    const Product p = ReadProduct();
+    // Steam sets SteamDeck=1 on a Deck; its firmware says Valve, Jupiter (LCD) or Galileo (OLED)
+    const bool deck = EnvIs("SteamDeck", "1") || (p.vendor == "Valve" && (p.name == "Jupiter" || p.name == "Galileo"));
+    // a gamescope session: the Deck's Gaming Mode and the same on other handhelds and TV boxes
+    const bool gamescope = EnvIs("XDG_CURRENT_DESKTOP", "gamescope") || EnvSet("GAMESCOPE_WAYLAND_DISPLAY");
+    const bool big_picture = EnvIs("SteamGamepadUI", "1") || EnvIs("SteamTenfoot", "1");
+    const bool handheld = IsHandheld(p);
+    Device d = Device::Desktop;
+    if (deck) d = gamescope ? Device::DeckGaming : Device::DeckDesktop;
+    else if (handheld && (gamescope || big_picture)) d = Device::Handheld;
+#if defined(_WIN32)
+    else if (handheld) d = Device::Handheld;  // a Windows handheld: the same pad-first menu as the Deck's Gaming Mode
+#endif
+    else if (gamescope || big_picture) d = Device::Tv;
+    LOGR("device: %s (product \"%s\" \"%s\" \"%s\"%s%s%s%s)", DeviceName(d), p.vendor.c_str(), p.name.c_str(),
+         p.version.c_str(), EnvIs("SteamDeck", "1") ? ", SteamDeck=1" : "", gamescope ? ", gamescope" : "",
+         big_picture ? ", Big Picture" : "", handheld ? ", a known handheld" : "");
+    return d;
+}
+
 }  // namespace
+
+const char* DeviceName(Device d) {
+    switch (d) {
+    case Device::Tv: return "TV / Big Picture";
+    case Device::DeckGaming: return "Steam Deck, Gaming Mode";
+    case Device::DeckDesktop: return "Steam Deck, Desktop Mode";
+    case Device::Handheld: return "Handheld";
+    default: return "Desktop";
+    }
+}
+
+Device DetectedDevice() {
+    static const Device d = Detect();
+    return d;
+}
+
+Device ActiveDevice() {
+    const std::string& m = Get().interface_mode;
+    if (m == "desktop") return Device::Desktop;
+    if (m == "tv") return Device::Tv;
+    if (m == "handheld") {
+        const Device d = DetectedDevice();
+        return d == Device::DeckGaming || d == Device::DeckDesktop ? Device::DeckGaming : Device::Handheld;
+    }
+    return DetectedDevice();
+}
+
+bool PadFirst(Device d) { return d == Device::DeckGaming || d == Device::Handheld; }
 
 Hardware DetectHardware() {
     Hardware hw;
@@ -102,8 +196,8 @@ Hardware DetectHardware() {
         hw.display_h = uint32_t(float(m->h) * density + 0.5f);
         hw.refresh = m->refresh_rate;
     }
-    // Steam sets these: SteamDeck=1 on a Steam Deck, SteamTenfoot=1 in Big Picture and the Deck's game mode
-    hw.steam_deck = EnvIs("SteamDeck", "1");
+    // Steam sets SteamTenfoot=1 in Big Picture and the Deck's game mode; a Deck is the detected device (Detect)
+    hw.steam_deck = DetectedDevice() == Device::DeckGaming || DetectedDevice() == Device::DeckDesktop;
     hw.big_picture = EnvIs("SteamTenfoot", "1") || EnvIs("SteamGamepadUI", "1");
     static const char* kKinds[] = {"unknown", "discrete", "integrated", "software"};
     LOGR("hardware: GPU %s (%s, %llu MiB), %llu MiB RAM, %u threads, display %ux%u at %.0f Hz%s%s", hw.gpu_name.c_str(),

@@ -91,6 +91,10 @@ void Load() {
         if (*r != "vulkan") LOGW("settings: renderer \"%s\" ignored: this platform has only Vulkan", r->c_str());
 #endif
     }
+    if (auto v = t["interface"].value<std::string>()) {
+        if (*v == "auto" || *v == "desktop" || *v == "tv" || *v == "handheld") s.interface_mode = *v;
+        else LOGW("settings: interface \"%s\" is not auto, desktop, tv or handheld; keeping %s", v->c_str(), s.interface_mode.c_str());
+    }
     for (const Option& o : kGame.options) {
         if (o.flag) *o.flag = t[o.key].value_or(*o.flag);
         else *o.value = t[o.key].value_or(*o.value);
@@ -120,7 +124,8 @@ toml::table Table() {
                   {"game", s.game},
                   {"hdr", s.hdr},
                   {"hdr_paper_white", int64_t(s.hdr_paper_white)},
-                  {"hdr_peak", int64_t(s.hdr_peak)}};
+                  {"hdr_peak", int64_t(s.hdr_peak)},
+                  {"interface", s.interface_mode}};
 #if defined(_WIN32)
     t.insert("renderer", s.renderer);  // off Windows there is nothing to choose
 #endif

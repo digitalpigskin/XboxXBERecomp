@@ -1,7 +1,7 @@
 // Choosing files in the startup menu (menu.h): where the game is and whether it's the right one (the Choose Game
 // screen, app::ProbeGame), and the file browser every pick goes through. The browser works from a pad; the system's
-// own dialog stays one button away (Y / F3). Browse modes are data: the game's disc image is the SDK's own mode, and a
-// game adds its own (menu::BrowseMode, menu::Browse).
+// own dialog stays one button away (Y / F3) where it can be used (app::Launcher::system_picker). Browse modes are
+// data: the game's disc image is the SDK's own mode, and a game adds its own (menu::BrowseMode, menu::Browse).
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <map>
 
@@ -129,6 +130,8 @@ bool Matches(const BrowseMode& mode, const fs::path& p) {
     return std::find(mode.extensions.begin(), mode.extensions.end(), ext) != mode.extensions.end();
 }
 
+// The places the browser starts from, in the device's order (app::ActiveDevice): on a Deck or handheld its cards and
+// internal storage lead, with an emulation folder's Xbox games where one exists; on a TV the removable drives lead
 void LoadPlaces() {
     g_br.places = true;
     g_br.error.clear();
@@ -140,34 +143,90 @@ void LoadPlaces() {
             if (e.path == p) return;
         g_br.entries.push_back({Entry::Place, label, p});
     };
-    if (!LastDir(*g_br.mode).empty()) add("Last Folder Used", LastDir(*g_br.mode));
-    if (!g_where.empty()) {
-        fs::path gp = app::PathFromUtf8(g_where);
-        add("Where Your Game Is", fs::is_directory(gp, ec) ? gp : gp.parent_path());
-    }
+    const app::Device device = app::ActiveDevice();
+    const bool deck = device == app::Device::DeckGaming || device == app::Device::DeckDesktop;
+    const bool handheld = deck || app::PadFirst(device);
     const fs::path home = HomeDir();
-    add("Home", home);
-    for (const char* sub : {"Desktop", "Documents", "Downloads", "Games"}) add(sub, home / sub);
-    add("This Program's Folder", app::ExeDir());
+    // a common emulation-folder layout keeps the Xbox games here, in the home folder or on a card
+    auto emulation = [&](const std::string& label, const fs::path& root) { add(label, root / "Emulation" / "roms" / "xbox"); };
+
+    struct Drive {
+        std::string label;
+        fs::path path;
+        bool removable;
+    };
+    std::vector<Drive> drives;
 #if defined(_WIN32)
     // drive letters from the system's list, without touching the media: probing an empty card reader or a
     // disconnected network drive can block for seconds. Network drives are listed, not checked.
-    const DWORD drives = GetLogicalDrives();
+    const DWORD letters = GetLogicalDrives();
     for (int d = 0; d < 26; d++) {
-        if (!(drives & (1u << d))) continue;
+        if (!(letters & (1u << d))) continue;
         const wchar_t root[] = {wchar_t(L'A' + d), L':', L'\\', 0};
         const UINT type = GetDriveTypeW(root);
         if (type == DRIVE_NO_ROOT_DIR || type == DRIVE_UNKNOWN) continue;
         const std::string letter = std::string(1, char('A' + d)) + ":";
         const char* kind = type == DRIVE_REMOTE ? "Network " : type == DRIVE_REMOVABLE ? "Removable " : type == DRIVE_CDROM ? "Disc " : "Drive ";
-        g_br.entries.push_back({Entry::Place, kind + letter, fs::path(root)});
+        drives.push_back({kind + letter, fs::path(root), type == DRIVE_REMOVABLE});
     }
 #else
-    // removable and other mounted drives, then the whole file system
-    for (const fs::path base : {fs::path("/run/media") / app::PathFromUtf8(std::getenv("USER") ? std::getenv("USER") : ""),
-                                fs::path("/media"), fs::path("/mnt")})
-        for (const auto& e : fs::directory_iterator(base, fs::directory_options::skip_permission_denied, ec))
-            if (e.is_directory(ec)) add("Drive " + app::Utf8(e.path().filename()), e.path());
+    // removable media mounts under /run/media/<user> (and, on older SteamOS, a card straight under /run/media), or
+    // /media; other mounted drives under /mnt
+    // a card in a card slot (an SD reader's mmcblk device, as /proc/mounts lists the mount) is named as one
+    std::map<std::string, std::string> sources;  // mount point -> device
+    {
+        std::ifstream mounts("/proc/mounts");
+        std::string dev, point, rest;
+        while (mounts >> dev >> point && std::getline(mounts, rest)) {
+            // the file writes a space in a name as \040 (a card's label often has one)
+            for (size_t at; (at = point.find("\\040")) != std::string::npos;) point.replace(at, 4, " ");
+            sources[point] = dev;
+        }
+    }
+    auto card = [&](const fs::path& p) { return sources[p.string()].starts_with("/dev/mmcblk"); };
+    const fs::path user_media = fs::path("/run/media") / app::PathFromUtf8(std::getenv("USER") ? std::getenv("USER") : "");
+    for (const fs::path base : {user_media, fs::path("/run/media"), fs::path("/media"), fs::path("/mnt")})
+        for (const auto& e : fs::directory_iterator(base, fs::directory_options::skip_permission_denied, ec)) {
+            if (!e.is_directory(ec) || e.path() == user_media) continue;
+            if (base == fs::path("/run/media") && !e.path().filename().string().starts_with("mmcblk")) continue;  // a user's folder
+            const bool removable = base != fs::path("/mnt");
+            drives.push_back({(card(e.path()) ? "microSD " : "Drive ") + app::Utf8(e.path().filename()), e.path(), removable});
+        }
+#endif
+
+    if (!LastDir(*g_br.mode).empty()) add("Last Folder Used", LastDir(*g_br.mode));
+    if (!g_where.empty()) {
+        fs::path gp = app::PathFromUtf8(g_where);
+        add("Where Your Game Is", fs::is_directory(gp, ec) ? gp : gp.parent_path());
+    }
+    // a drive: on Windows listed without checking its media (above), so only by path
+    auto drive = [&](const Drive& d) {
+#if defined(_WIN32)
+        if (std::none_of(g_br.entries.begin(), g_br.entries.end(), [&](const Entry& e) { return e.path == d.path; }))
+            g_br.entries.push_back({Entry::Place, d.label, d.path});
+#else
+        add(d.label, d.path);
+#endif
+    };
+    if (handheld) {
+        for (const Drive& d : drives)
+            if (d.removable) drive(d);
+        add(deck ? "Internal Storage" : "Home", home);
+        add("Downloads", home / "Downloads");
+#if !defined(_WIN32)  // a card's folders are looked at only where that can't block (above)
+        for (const Drive& d : drives)
+            if (d.removable) emulation("Xbox Games on " + d.label, d.path);
+#endif
+        emulation("Xbox Games (Emulation)", home);
+    } else if (device == app::Device::Tv) {
+        for (const Drive& d : drives)
+            if (d.removable) drive(d);
+    }
+    add("Home", home);
+    for (const char* sub : {"Desktop", "Documents", "Downloads", "Games"}) add(sub, home / sub);
+    add("This Program's Folder", app::ExeDir());
+    for (const Drive& d : drives) drive(d);
+#if !defined(_WIN32)
     add("Computer (/)", fs::path("/"));
 #endif
     g_br.focus = g_br.top = 0;
@@ -500,9 +559,14 @@ void BrowserScreen(app::Launcher& l, bool input) {
         TextWidth(fonts.body, 18, g_br.entries[size_t(g_br.focus)].label) > w - 150)
         lines.push_back({""}), lines.push_back({g_br.entries[size_t(g_br.focus)].label});
     Panel(g_br.places ? "Places" : "This Folder", lines);
-    if (g_br.places) DrawBar({{'A', "Enter", "Open"}, {'B', "Esc", "Back"}, {'P', "PgUp  PgDn", "Page"}, {'Y', "F3", "System file picker"}});
-    else DrawBar({{'A', "Enter", "Open"}, {'B', "Esc", "Up one folder"}, {'P', "PgUp  PgDn", "Page"}, {'X', "F2", "Places"},
-                  {'Y', "F3", "System file picker"}});
+    // the system's dialog where the host offers it (app::Launcher::system_picker)
+    if (g_br.places && l.system_picker)
+        DrawBar({{'A', "Enter", "Open"}, {'B', "Esc", "Back"}, {'P', "PgUp  PgDn", "Page"}, {'Y', "F3", "System file picker"}});
+    else if (g_br.places) DrawBar({{'A', "Enter", "Open"}, {'B', "Esc", "Back"}, {'P', "PgUp  PgDn", "Page"}});
+    else if (l.system_picker)
+        DrawBar({{'A', "Enter", "Open"}, {'B', "Esc", "Up one folder"}, {'P', "PgUp  PgDn", "Page"}, {'X', "F2", "Places"},
+                 {'Y', "F3", "System file picker"}});
+    else DrawBar({{'A', "Enter", "Open"}, {'B', "Esc", "Up one folder"}, {'P', "PgUp  PgDn", "Page"}, {'X', "F2", "Places"}});
 
     if (chosen >= 0) {
         const Entry e = g_br.entries[size_t(chosen)];
@@ -525,7 +589,7 @@ void BrowserScreen(app::Launcher& l, bool input) {
         else LoadDir(g_br.dir.parent_path());
     }
     if (input && (KeyOnce({ImGuiKey_GamepadFaceLeft, ImGuiKey_F2}) || Clicked('X'))) LoadPlaces();
-    if (input && (KeyOnce({ImGuiKey_GamepadFaceUp, ImGuiKey_F3}) || Clicked('Y'))) {
+    if (input && l.system_picker && (KeyOnce({ImGuiKey_GamepadFaceUp, ImGuiKey_F3}) || Clicked('Y'))) {
         g_pick = &mode;
         if (mode.dialog_save) l.PickSaveFile(mode.dialog_name.c_str(), mode.dialog_filters.c_str());
         else l.PickFile(mode.dialog_name.c_str(), mode.dialog_filters.c_str());
