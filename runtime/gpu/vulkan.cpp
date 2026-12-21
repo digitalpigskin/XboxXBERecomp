@@ -24,6 +24,8 @@
 
 #if __has_include(<imgui.h>)
 #include <imgui.h>
+
+#include "app/imgui_frame.h"
 #if __has_include(<backends/imgui_impl_vulkan.h>)
 #include <backends/imgui_impl_vulkan.h>
 #define XBE_VK_IMGUI 1
@@ -3974,7 +3976,7 @@ void VulkanBackend::RenderUi(VkCommandBuffer cmd) {
 #ifdef XBE_VK_IMGUI_SDL3
     ImGui_ImplSDL3_NewFrame();
 #endif
-    ImGui::NewFrame();
+    app::ImGuiNewFrame();  // app/imgui_frame.h
     if (app::kGame.ui) app::kGame.ui(fps_);
     ImGui::Render();
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);

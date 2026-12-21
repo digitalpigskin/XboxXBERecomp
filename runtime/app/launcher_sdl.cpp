@@ -4,6 +4,8 @@
 #include <SDL3/SDL.h>
 
 #include <imgui.h>
+
+#include "app/imgui_frame.h"
 #include <backends/imgui_impl_sdl3.h>
 #include <backends/imgui_impl_sdlrenderer3.h>
 
@@ -313,7 +315,7 @@ bool RunLauncher() {
         ImGui_ImplSDL3_NewFrame();
         ScriptedKeys(frame);
         input::TickTestPads();
-        ImGui::NewFrame();
+        app::ImGuiNewFrame();  // app/imgui_frame.h
         kGame.launcher(launcher);
         launcher.dropped.clear();
         ImGui::Render();
