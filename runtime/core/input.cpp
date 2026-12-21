@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <mutex>
 #include <string>
@@ -18,11 +19,20 @@ namespace input {
 
 namespace {
 
-// a controller takes the lowest free port when it is plugged in and keeps it until it is unplugged
+// a controller takes a free port when it is plugged in (AddPad) and keeps it until it is unplugged
 std::mutex g_lock;
 bool g_sdl = false;
 bool g_host_pumps = false;
 SDL_Gamepad* g_pads[4] = {};
+// the controller a port last had, kept once it's unplugged so the same one gets the port back (a wireless pad that
+// slept): its serial number where the pad reports one, and its GUID (the model)
+struct Left {
+    bool held = false;
+    std::string serial;
+    SDL_GUID guid{};
+};
+Left g_left[4];
+Left g_had[4];  // the same, for the controller a port has now: read when it's plugged in, as SDL can't say once it's gone
 
 const char* TypeName(SDL_GamepadType t) {
     switch (t) {
@@ -40,25 +50,59 @@ const char* TypeName(SDL_GamepadType t) {
     }
 }
 
-// A controller takes the lowest free port when it is plugged in and keeps it until it is unplugged. Its player
-// index is set to the port, so pads whose lights SDL drives (PlayStation and Switch over HIDAPI) show the player;
-// an Xbox pad's ring follows Windows' own slot, which no backend lets SDL set.
+// The port for a controller being plugged in:
+// 1. the free port it had before, known by its serial number, or by its GUID when that matches only one free port
+//    (two pads of one model without serials can't be told apart);
+// 2. else the lowest free port no unplugged controller had;
+// 3. else the lowest free port.
+// So a pad that sleeps and wakes gets its player back, and a new pad doesn't take a sleeping one's port.
+int ChoosePort(const std::string& serial, const SDL_GUID& guid, bool& back) {
+    back = true;
+    if (!serial.empty())
+        for (int i = 0; i < 4; i++)
+            if (!g_pads[i] && g_left[i].held && g_left[i].serial == serial) return i;
+    int match = -1, matches = 0;
+    for (int i = 0; i < 4; i++)
+        if (!g_pads[i] && g_left[i].held && std::memcmp(&g_left[i].guid, &guid, sizeof guid) == 0 &&
+            (serial.empty() || g_left[i].serial.empty()))
+            match = matches++ ? match : i;
+    if (matches == 1) return match;
+    back = false;
+    for (int i = 0; i < 4; i++)
+        if (!g_pads[i] && !g_left[i].held) return i;
+    for (int i = 0; i < 4; i++)
+        if (!g_pads[i]) return i;
+    return -1;
+}
+
+// A controller keeps its port until it is unplugged (ChoosePort above for which one). Its player index is set to
+// the port, so pads whose lights SDL drives (PlayStation and Switch over HIDAPI) show the player; an Xbox pad's ring
+// follows Windows' own slot, which no backend lets SDL set.
 void AddPad(SDL_JoystickID id) {
     for (SDL_Gamepad* pad : g_pads)
         if (pad && SDL_GetGamepadID(pad) == id) return;
-    SDL_Gamepad** slot = std::find(std::begin(g_pads), std::end(g_pads), nullptr);
-    if (slot == std::end(g_pads)) {
-        const char* name = SDL_GetGamepadNameForID(id);
+    SDL_Gamepad* opened = SDL_OpenGamepad(id);
+    if (!opened) {
+        LOGW("input: a controller failed to open: %s", SDL_GetError());
+        return;
+    }
+    const char* serial_c = SDL_GetGamepadSerial(opened);
+    const std::string serial = serial_c ? serial_c : "";
+    const SDL_GUID model = SDL_GetJoystickGUIDForID(id);
+    bool back = false;
+    const int port = ChoosePort(serial, model, back);
+    if (port < 0) {
+        const char* name = SDL_GetGamepadName(opened);
         LOGW("input: %s not used: all four ports are taken", name ? name : "a controller");
+        SDL_CloseGamepad(opened);
         return;
     }
-    const int port = int(slot - g_pads);
-    *slot = SDL_OpenGamepad(id);
-    if (!*slot) {
-        LOGW("input: controller %d failed to open: %s", port + 1, SDL_GetError());
-        return;
-    }
+    g_left[port] = {};
+    g_had[port] = {true, serial, model};
+    SDL_Gamepad** slot = &g_pads[port];
+    *slot = opened;
     SDL_SetGamepadPlayerIndex(*slot, port);
+    if (back) LOGI("input: controller %d back on its port", port + 1);
     const char* name = SDL_GetGamepadName(*slot);
     char guid[33] = {};
     SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, sizeof guid);
@@ -236,6 +280,7 @@ void RunTestScript() {
 void RemovePad(SDL_JoystickID id) {
     for (int i = 0; i < 4; i++) {
         if (!g_pads[i] || SDL_GetGamepadID(g_pads[i]) != id) continue;
+        g_left[i] = g_had[i];
         SDL_CloseGamepad(g_pads[i]);
         g_pads[i] = nullptr;
         LOGI("input: controller %d unplugged", i + 1);
