@@ -90,9 +90,11 @@ struct Hint {
     const char* key;  // the keyboard's key for it, or nullptr
     const char* label;
 };
-// The hint band: one hint per action, the pad's button and the keyboard's key side by side ("A / Enter"), the
-// action named once underneath. The first hint is the primary action. A dialog's hints replace the screen's.
+// The hint band: one hint per action, the button of the input used last (PadLast: the pad's "A", else the keyboard's
+// "Enter"), the action named underneath. The first hint is the primary action. A dialog's hints replace the screen's.
 void DrawBar(std::initializer_list<Hint> hints, bool dialog = false);
+// a pad was the last input (a press), not the keyboard or mouse; before any input, true on a TV or pad-first device
+bool PadLast();
 // a short note at the right of the hint band ("Saved automatically"), said once instead of in every panel
 void DrawNote(const char* text);
 

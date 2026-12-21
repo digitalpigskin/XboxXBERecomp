@@ -43,7 +43,8 @@ void SDLCALL OnPicked(void*, const char* const* files, int) {
 
 // XBE_LAUNCHER_KEYS (diagnostic, off by default): a comma list of keys (up, down, left, right, a, b) or pad buttons
 // (pad_up, pad_down, pad_left, pad_right, pad_a, pad_b, pad_x, pad_y, pad_lb, pad_rb), click:X:Y (window units),
-// close (the window's close button) or drop:PATH (a file or folder dropped on the window; no commas in PATH)
+// close (the window's close button), drop:PATH (a file or folder dropped on the window; no commas in PATH), or a
+// touch: tap:X:Y, or swipe:X:Y1:Y2 (a drag from Y1 to Y2); wheel:N turns the mouse wheel N notches
 // pressed one each 20 frames
 // from frame 60, to drive the launcher without a desktop
 void ScriptedKeys(int frame) {
@@ -63,10 +64,28 @@ void ScriptedKeys(int frame) {
     if (keys.empty()) return;
     // ImGui drops pad buttons while the backend reports no pad; the scripted presses stand in for one
     ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_HasGamepad;
-    if (frame < 60 || (frame - 60) % 20 > 1) return;
+    if (frame < 60) return;
     const size_t i = size_t((frame - 60) / 20);
     if (i >= keys.size()) return;
     const std::string& k = keys[i];
+    const int at = (frame - 60) % 20;  // the frame within this key's 20
+    // tap:X:Y, a touch at X,Y in window units; swipe:X:Y1:Y2, a finger down at Y1, moved to Y2 over 15 frames
+    // and lifted. Sent as a touch screen's pointer, as SDL turns a finger into one.
+    if (k.rfind("tap:", 0) == 0 || k.rfind("swipe:", 0) == 0) {
+        const bool swipe = k[0] == 's';
+        float x = 0, y1 = 0, y2 = 0;
+        const int got = std::sscanf(k.c_str() + (swipe ? 6 : 4), "%f:%f:%f", &x, &y1, &y2);
+        if (got < 2 || (swipe && got < 3)) return;
+        if (!swipe) y2 = y1;
+        ImGuiIO& io = ImGui::GetIO();
+        io.ConfigInputTrickleEventQueue = false;
+        if (at > 16) return;
+        io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+        io.AddMousePosEvent(x, y1 + (y2 - y1) * float(std::min(at, 15)) / 15.0f);
+        io.AddMouseButtonEvent(0, at < 16);
+        return;
+    }
+    if (at > 1) return;
     // keyboard names, or pad_ names for the pad's buttons as ImGui sees them
     static const std::pair<const char*, ImGuiKey> kNames[] = {
         {"up", ImGuiKey_UpArrow}, {"down", ImGuiKey_DownArrow}, {"left", ImGuiKey_LeftArrow}, {"right", ImGuiKey_RightArrow},
@@ -95,6 +114,11 @@ void ScriptedKeys(int frame) {
             ev.drop.data = path.c_str();
             SDL_PushEvent(&ev);
         }
+        return;
+    }
+    // wheel:N, the mouse wheel turned N notches (negative: down, toward the list's end)
+    if (k.rfind("wheel:", 0) == 0) {
+        if (at == 0) ImGui::GetIO().AddMouseWheelEvent(0, std::strtof(k.c_str() + 6, nullptr));
         return;
     }
     // click:X:Y, a left click at X,Y in window units

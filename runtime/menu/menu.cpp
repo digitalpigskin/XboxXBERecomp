@@ -169,8 +169,44 @@ float KeyCap(float x, float cy, const std::string& t, bool primary, bool draw = 
 
 }  // namespace
 
+namespace {
+
+// The hints show the buttons of what was used last: a pad's after a pad press, the keyboard's after a key press, a
+// click or a mouse move. Before any input, the pad's on a TV or pad-first device, else the keyboard's.
+bool g_pad_last = false;
+
+void TrackInput() {
+    static int seen = -1;
+    if (seen == ImGui::GetFrameCount()) return;
+    if (seen < 0) {
+        const app::Device d = app::ActiveDevice();
+        g_pad_last = d == app::Device::Tv || app::PadFirst(d);
+    }
+    seen = ImGui::GetFrameCount();
+    for (int k = ImGuiKey_GamepadStart; k <= ImGuiKey_GamepadRStickDown; k++)
+        if (ImGui::IsKeyPressed(ImGuiKey(k), false)) {
+            if (!g_pad_last) LOGR("menu: hints for the pad");
+            g_pad_last = true;
+            return;
+        }
+    // a touch is neither: on a Deck the hints stay with its buttons
+    bool keys = ImGui::GetIO().MouseSource != ImGuiMouseSource_TouchScreen &&
+                (MouseMoved() || ImGui::IsMouseClicked(ImGuiMouseButton_Left));
+    for (int k = ImGuiKey_NamedKey_BEGIN; !keys && k < ImGuiKey_GamepadStart; k++) keys = ImGui::IsKeyPressed(ImGuiKey(k), false);
+    if (keys && g_pad_last) LOGR("menu: hints for the keyboard and mouse");
+    if (keys) g_pad_last = false;
+}
+
+}  // namespace
+
+bool PadLast() {
+    TrackInput();
+    return g_pad_last;
+}
+
 void DrawBar(std::initializer_list<Hint> hints, bool dialog) {
     if (g_dialog_up && !dialog) return;
+    const bool pad_hints = PadLast();
     const Theme& th = T();
     const float top = c.win_h - c.S(kBand);
     c.dl->AddRectFilled({0, top}, {c.win_w, c.win_h}, Alpha(th.bg, 0.7f));
@@ -179,22 +215,17 @@ void DrawBar(std::initializer_list<Hint> hints, bool dialog) {
     float x = 48;
     bool first = true;
     for (const Hint& h : hints) {
+        // one cap: the pad's button, or the keyboard's key where the hint has one
         const std::string pad = h.button == '<' ? "<>" : h.button == 'P' ? "LB  RB" : std::string(1, h.button);
-        const std::string key = h.key ? h.key : "";
-        float keys_w = KeyCap(0, 0, pad, false, false);
-        if (!key.empty()) keys_w += 14 + KeyCap(0, 0, key, false, false);
+        const std::string cap = pad_hints || !h.key ? pad : std::string(h.key);
+        const float keys_w = KeyCap(0, 0, cap, false, false);
         const float label_w = TextWidth(fonts.medium, kCaptionPx, h.label), w = std::max(keys_w, label_w);
         const ImVec2 ha = c.P(x - 6, cy - 16), hb = c.P(x + w + 6, ly + 16);
         if (h.button != '<' && h.button != 'P' && ImGui::IsMouseHoveringRect(ha, hb, false)) {
             c.dl->AddRectFilled(ha, hb, Alpha(th.ink, 0.08f), c.S(6));
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) g_click_next = h.button;
         }
-        float kx = x + (w - keys_w) / 2;
-        kx += KeyCap(kx, cy, pad, first);
-        if (!key.empty()) {
-            Text(fonts.body, kCaptionPx, kx + 4, cy - 8, Alpha(th.ink_faint, 0.7f), "/");
-            KeyCap(kx + 14, cy, key, first);
-        }
+        KeyCap(x + (w - keys_w) / 2, cy, cap, first);
         Text(fonts.medium, kCaptionPx, x + (w - label_w) / 2, ly, th.ink_faint, h.label);
         x += w + 28;
         first = false;
