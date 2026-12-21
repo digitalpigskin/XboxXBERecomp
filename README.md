@@ -43,6 +43,8 @@ Beside the executable the build writes `module-kit/`: `xbe_recomp`, the config, 
 
 The executable reaches the module through stubs generated at its link from its objects' undefined symbols (`cmake/XbeSplitStubs.cmake`), bound when the module loads (`runtime/cpu/x86_module.h`). The module calls the executable's runtime entry points (`x86_*`) and hooks (`sub_*`), which the executable exports, and the C library's maths and memory functions. The generated code is compiled with the same flags as in an ordinary build.
 
+The module takes the C++ runtime from the process: catching the guest's exceptions needs `__cxa_begin_catch`, `__gxx_personality_v0` and the type-info vtables. On Linux, link the executable with the shared libstdc++; with `-static-libstdc++` those symbols aren't exported, the module fails to load at first start, and configuring stops with an error. On Windows, the module imports `vcruntime140.dll` and `ucrtbase.dll` itself, so a release ships `vcruntime140.dll` even when the executable links the CRT statically.
+
 A new XDK build needs `xdk/<build>/layout.toml` and signatures made from titles whose configs are complete: `xbe_symbols --sign config/a.toml [config/b.toml] --out sdk/xdk/<build>/signatures.toml`. Signatures are lengths and hashes of the functions with addresses masked, never library code.
 
 ## Features
