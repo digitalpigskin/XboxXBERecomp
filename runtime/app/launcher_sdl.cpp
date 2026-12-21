@@ -245,6 +245,11 @@ bool RunLauncher() {
     }
     SDL_SetRenderVSync(renderer, 1);
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    // a TV or a pad-first device: the whole screen (Settings, Interface: Desktop gives a window)
+    Device device = ActiveDevice();
+    LOGR("launcher: interface %s (setting %s)", DeviceName(device), Get().interface_mode.c_str());
+    auto full_screen = [](Device d) { return d == Device::Tv || PadFirst(d); };
+    if (full_screen(device)) SDL_SetWindowFullscreen(window, true);
     g_launcher_window = window;
     LOGR("launcher: open (%s renderer)", SDL_GetRendererName(renderer));
 
@@ -269,6 +274,18 @@ bool RunLauncher() {
     SDL_ShowWindow(window);
 
     for (int frame = 0; launcher.state == 0; frame++) {
+        // the system's dialog: not on a pad-first device, and on a TV only while windowed (it can open behind)
+        // and the window follows a change of the Interface setting
+        {
+            const Device d = ActiveDevice();
+            if (d != device) {
+                if (full_screen(d) != full_screen(device)) SDL_SetWindowFullscreen(window, full_screen(d));
+                LOGR("launcher: interface %s", DeviceName(d));
+                device = d;
+            }
+            const bool full = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+            launcher.system_picker = !PadFirst(d) && !(d == Device::Tv && full);
+        }
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             ImGui_ImplSDL3_ProcessEvent(&e);
