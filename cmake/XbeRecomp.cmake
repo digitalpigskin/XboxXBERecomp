@@ -324,7 +324,25 @@ endfunction()
 # headers the generated code includes and the list of functions the executable defines. The compiler comes
 # from module-kit/toolchain.txt: a release puts the path of its bundled clang there, a development build the
 # compiler it was built with.
+# The module's catch continuations import the C++ runtime (__cxa_begin_catch, __gxx_personality_v0, the
+# __class_type_info vtable). On Linux the exe exports only sub_* and x86_*, so a static libstdc++ in it leaves them
+# unresolved, and dlopen fails at the player's first start.
+function(xbe_split_check_libstdcxx target)
+    get_target_property(options ${target} LINK_OPTIONS)
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" config)
+    set(linking " ${CMAKE_EXE_LINKER_FLAGS} ${CMAKE_EXE_LINKER_FLAGS_${config}} ${CMAKE_CXX_FLAGS} ${options} ")
+    string(REPLACE ";" " " linking "${linking}")
+    if(linking MATCHES " -static-libstdc\\+\\+ | -static ")
+        message(FATAL_ERROR "XBE_SPLIT_IMAGE: link ${target} with the shared libstdc++, which the game module takes "
+            "the C++ runtime from (found -static-libstdc++ or -static in its link flags)")
+    endif()
+endfunction()
+
 function(add_xbe_split_image target xbe config game_dir)
+    # checked once the directory is done, so that link options the game adds after this call count too
+    if(NOT WIN32)
+        cmake_language(EVAL CODE "cmake_language(DEFER CALL xbe_split_check_libstdcxx [[${target}]])")
+    endif()
     set(SYMS ${CMAKE_CURRENT_BINARY_DIR}/${target}_symbols)
     file(GLOB configs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml ${XBE_SDK_DIR}/xdk/*/*.toml)
     add_custom_command(
