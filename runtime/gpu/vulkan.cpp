@@ -388,7 +388,7 @@ private:
         uint64_t used = 0; VkDescriptorPool pool = VK_NULL_HANDLE; uint32_t sets = 0; uint64_t gen = 0;
         VkSemaphore imageAvailable = VK_NULL_HANDLE, renderFinished = VK_NULL_HANDLE;
         std::vector<std::function<void()>> garbage;
-        bool timed = false;  // XBE_VK_TRACE_GPU_TIME: the submitted segment carries a timestamp pair
+        bool timed = false;  // the submitted segment carries a timestamp pair
     };
     struct Alloc { VkBuffer buffer = VK_NULL_HANDLE; uint64_t off = 0; uint8_t* cpu = nullptr; };
     struct Late {
@@ -594,8 +594,9 @@ private:
     // into the 16-byte hardware report. The pool is reset when a command segment
     // opens (vkCmdResetQueryPool is illegal inside a render pass).
     VkQueryPool visPool_ = VK_NULL_HANDLE;
-    // XBE_VK_TRACE_GPU_TIME: two timestamps per frame slot (segment start, segment end).
+    // two timestamps per frame slot (segment start, segment end).
     VkQueryPool gpuTimePool_ = VK_NULL_HANDLE;
+    bool gpuTimeLog_ = false;  // XBE_VK_TRACE_GPU_TIME: on the pacing line too
     double gpuTickNs_ = 0.0;
     void ReadGpuTime(Frame& f);
     static constexpr uint32_t kVisQueries = 512;
@@ -964,6 +965,7 @@ void VulkanBackend::ReadGpuTime(Frame& f) {
     if (ts[1] < ts[0]) return;
     const uint64_t ns = uint64_t(double(ts[1] - ts[0]) * gpuTickNs_);
     g_gpuTimeNs.fetch_add(ns, std::memory_order_relaxed);
+    g_gpu_busy_ns.fetch_add(ns, std::memory_order_relaxed);
     g_gpuSegments.fetch_add(1, std::memory_order_relaxed);
     uint64_t m = g_gpuMaxSegNs.load(std::memory_order_relaxed);
     while (ns > m && !g_gpuMaxSegNs.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
@@ -1247,11 +1249,12 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
         if (visAsync_) LOGI("vulkan: visibility reports delivered once the GPU is past them (XBE_VIS_ASYNC)");
         else LOGW("vulkan: XBE_VIS_ASYNC readback buffers failed; visibility reports stay synchronous");
     }
-    // Diagnostic: XBE_VK_TRACE_GPU_TIME=1 (with XBE_VK_TRACE_PACING=1) times every submitted
-    // segment on the GPU with a pair of timestamps and adds the GPU busy time per present to the
-    // pacing line. Read back only after the segment's fence has signalled, so it adds no stall.
-    // Off by default.
-    if (XBE_GETENV("XBE_VK_TRACE_GPU_TIME")) {
+    // Every submitted segment is timed on the GPU with a pair of timestamps, for the last game's summary
+    // (app/last_game.h). Read back only after the segment's fence has signalled, so it adds no stall.
+    // Diagnostic: XBE_VK_TRACE_GPU_TIME=1 (with XBE_VK_TRACE_PACING=1) also adds the GPU busy time per
+    // present to the pacing line. Off by default.
+    gpuTimeLog_ = XBE_GETENV("XBE_VK_TRACE_GPU_TIME") != nullptr;
+    {
         VkPhysicalDeviceProperties props; vkGetPhysicalDeviceProperties(physical_, &props);
         uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nq, nullptr);
         std::vector<VkQueueFamilyProperties> qf(nq); vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nq, qf.data());
@@ -4113,7 +4116,7 @@ void VulkanBackend::Present(const Surface& front) {
         last = now;
         prevPerf = g_vkPerf; prevWait = g_perf_wait_ns.load(std::memory_order_relaxed);
         if (now - windowStart >= 1000000000 && count) {
-            if (gpuTimePool_) {
+            if (gpuTimePool_ && gpuTimeLog_) {
                 const uint64_t gns = g_gpuTimeNs.exchange(0, std::memory_order_relaxed);
                 const uint64_t segs = g_gpuSegments.exchange(0, std::memory_order_relaxed);
                 const uint64_t gmax = g_gpuMaxSegNs.exchange(0, std::memory_order_relaxed);

@@ -4,6 +4,7 @@
 #include <fstream>
 
 #include "app/app.h"
+#include "app/last_game.h"
 #include "kernel/kernel.h"
 
 #ifdef _WIN32
@@ -427,6 +428,7 @@ void Relaunch(const char* exe) {
 }
 
 void Shutdown(int code) {
+    app::SaveLastGame();
     LOGR("Exit (%d)", code);
     logx::Flush();
     std::_Exit(code);

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include "app/last_game.h"
 #include "core/log.h"
 
 namespace menu {
@@ -322,6 +323,7 @@ int Menu(int& focus, const std::vector<Item>& items, bool input, Style style) {
 }
 
 float g_panel_top = 106;  // the panel's top: the list's, beside the row it explains (Home sets its own)
+float g_panel_end = 0;    // the last panel's bottom edge
 
 void Panel(const std::string& heading, const std::vector<Line>& lines, float x, float w) {
     const Theme& th = T();
@@ -332,6 +334,7 @@ void Panel(const std::string& heading, const std::vector<Line>& lines, float x, 
         else h += WrappedHeight(l.bold ? fonts.medium : fonts.body, l.bold ? 18 : kBodyPx, l.text, wrap) + 6;
     }
     h = std::min(h + pad - 6, kPanelBottom - y);
+    g_panel_end = y + h;
     c.dl->AddRectFilled(c.P(x + 4, y + 14), c.P(x + w + 4, y + h + 18), IM_COL32(0, 0, 0, 60), c.S(14));
     c.dl->AddRectFilled(c.P(x, y), c.P(x + w, y + h), th.surface, c.S(12));
     c.dl->AddRect(c.P(x, y), c.P(x + w, y + h), th.hairline, c.S(12), 0, c.S(1));
@@ -849,6 +852,67 @@ void OfferScreen(const Game& g, bool input, bool first) {
     if (screen == kGraphics) g_guard_until = ImGui::GetTime() + 0.5;
 }
 
+// ---- the last game's advice: under the Play panel, one step of settings to try, or to keep what there is ----
+
+app::LastGame g_last_game;
+bool g_last_game_read = false;
+
+app::Advice LastGameAdvice(const Game& g) {
+    if (!g_last_game_read) g_last_game = app::ReadLastGame(), g_last_game_read = true;
+    const app::Settings& st = app::Get();
+    if (st.temporal_upscaling || st.frame_lock != 60) return {};
+    const app::LastGame now = app::CurrentSetup();
+    app::Advice a = app::Advise(g_last_game, now, 8);
+    // more anti-aliasing takes memory: the machine is read only when that's what is offered
+    if (a.dir > 0 && a.msaa && g.rules.low_ram_mib) {
+        if (!g_hw_read) g_hw = app::DetectHardware(), g_hw_read = true;
+        if (g_hw.ram_mib && g_hw.ram_mib < g.rules.low_ram_mib) a = app::Advise(g_last_game, now, g.rules.low_ram_max_msaa);
+    }
+    return a;
+}
+
+std::string AdviceValue(const app::Advice& a, uint32_t v) {
+    if (!a.msaa) return std::to_string(v) + "% render scale";
+    return v >= 2 ? std::to_string(v) + "x anti-aliasing" : "no anti-aliasing";
+}
+
+// the short form, for the hint band: "4x", "100%"
+std::string AdviceShort(const app::Advice& a, uint32_t v) {
+    return !a.msaa ? std::to_string(v) + "%" : v >= 2 ? std::to_string(v) + "x" : "off";
+}
+
+void AdviceCard(const app::Advice& a, float x, float w) {
+    const Theme& th = T();
+    const bool down = a.dir < 0;
+    std::string body;
+    if (down) {
+        const uint32_t pct = (g_last_game.dipped * 100 + g_last_game.seconds / 2) / g_last_game.seconds;
+        body = "Under 60 for " + std::to_string(pct) + "% of play. Try " + AdviceValue(a, a.to) + "?";
+    } else {
+        body = "Your graphics card has room to spare. Try " + AdviceValue(a, a.to) + "?";
+    }
+    const float pad = 22, wrap = w - 2 * pad, h = pad + 22 + 28 + WrappedHeight(fonts.body, kBodyPx, body, wrap) + pad - 2;
+    const float y = std::min(g_panel_end + 14, kPanelBottom - h);
+    c.dl->AddRectFilled(c.P(x + 4, y + 14), c.P(x + w + 4, y + h + 18), IM_COL32(0, 0, 0, 60), c.S(14));
+    c.dl->AddRectFilled(c.P(x, y), c.P(x + w, y + h), th.surface, c.S(12));
+    c.dl->AddRect(c.P(x, y), c.P(x + w, y + h), Alpha(down ? th.warn : th.good, 0.5f), c.S(12), 0, c.S(1));
+    Eyebrow(x + pad, y + pad - 2, "Your last game");
+    Text(fonts.medium, 18, x + pad, y + pad + 22, th.ink, down ? "Dipped below 60" : "Held a steady 60");
+    Text(fonts.body, kBodyPx, x + pad, y + pad + 50, th.ink_faint, body, wrap);
+}
+
+void AnswerAdvice(const app::Advice& a, bool yes) {
+    if (yes) {
+        app::Settings& st = app::Get();
+        (a.msaa ? st.msaa : st.render_percent) = a.to;
+        SaveNow(("the last game's advice taken: " + AdviceValue(a, a.to)).c_str());
+    } else {
+        app::DeclineLastGame(a.dir);
+        g_last_game.declined = a.dir;
+        LOGR("launcher: the last game's advice declined: %s", AdviceValue(a, a.to).c_str());
+    }
+}
+
 // ---- Home: Play, Game, the game's items, Settings, Graphics, Exit ----
 
 void HomeScreen(app::Launcher& l, const Game& g, bool input) {
@@ -865,14 +929,16 @@ void HomeScreen(app::Launcher& l, const Game& g, bool input) {
     const int kGraphicsItem = kSettingsItem + 1, kExit = kSettingsItem + 2;
     const int chosen = Menu(g_focus_home, items, input, Style::Home);
     const float px = 488, pw = 424;
+    const app::Advice advice = g_focus_home == 0 && choose::PlayEnabled(g) ? LastGameAdvice(g) : app::Advice{};
     g_panel_top = std::min(g_home_y, kH - kBand - 12 - float(items.size()) * 42) - 10;  // the menu's top, as Menu has it
     if (g_focus_home == 0) {
         std::vector<Line> lines = choose::PlayLines(g);
-        if (g.play_extra) {
+        if (g.play_extra && !advice.dir) {  // the advice needs the room until it's answered
             lines.push_back({""});
             for (Line& x : g.play_extra()) lines.push_back(std::move(x));
         }
         Panel("Play", lines, px, pw);
+        if (advice.dir) AdviceCard(advice, px, pw);
     } else if (g_focus_home == 1) {
         Panel(g.game_item, choose::Lines(g), px, pw);
     } else if (g_focus_home < kSettingsItem) {
@@ -890,7 +956,16 @@ void HomeScreen(app::Launcher& l, const Game& g, bool input) {
     } else {
         Panel("Exit", {{"Close without starting the game."}}, px, pw);
     }
-    DrawBar({{'A', "Enter", "Select"}});
+    if (advice.dir) {
+        const std::string to = AdviceShort(advice, advice.to), from = AdviceShort(advice, advice.from);
+        DrawBar({{'A', "Enter", "Select"}, {'Y', "T", ("Try " + to).c_str()}, {'X', "K", ("Keep " + from).c_str()}});
+        if (input && chosen < 0) {
+            if (KeyOnce({ImGuiKey_T, ImGuiKey_GamepadFaceUp}) || Clicked('Y')) AnswerAdvice(advice, true);
+            else if (KeyOnce({ImGuiKey_K, ImGuiKey_GamepadFaceLeft}) || Clicked('X')) AnswerAdvice(advice, false);
+        }
+    } else {
+        DrawBar({{'A', "Enter", "Select"}});
+    }
     if (chosen < 0) return;
     if (chosen == 0) {
         choose::Play(l);

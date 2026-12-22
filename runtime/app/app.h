@@ -279,6 +279,9 @@ struct GameInfo {
     // caches them for its pad hook. Null: the mouse is not sampled.
     void (*mouse)(float x, float y, bool right, bool middle) = nullptr;
     void (*prepare)(Prepare&) = nullptr;  // each frame of the first start's window (see Prepare); null: the SDK's look
+    // the player is in play (not in menus or a load), asked on the title's thread each frame: those seconds are
+    // measured for the last game's summary (app/last_game.h). Null: nothing is measured.
+    bool (*in_play)() = nullptr;
 };
 extern const GameInfo kGame;
 
