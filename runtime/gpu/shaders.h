@@ -104,6 +104,7 @@ struct DrawConstants {
     float lt[8][7][4];   // per light: diffuse, specular, ambient, position range, direction falloff, attenuation, cos theta/2 phi/2
     float uvrect[4][4];  // per stage: the draw's texcoord rect inset by half a texel (min xy, max xy), all zero when unused
     float texscale[4][4];  // per stage: 1, or 1/size when the shader emits texel-space coordinates
-    float jitter[4];       // temporal upscaling: this frame's sub-pixel offset in clip space (xy), 0 when off
+    float jitter[4];       // temporal upscaling: this frame's sub-pixel offset in clip space (xy), 0 when off;
+                           // z: the title's constant depth offset in reversed depth, 0 where the rasterizer applies it
 };
 }  // namespace gpu

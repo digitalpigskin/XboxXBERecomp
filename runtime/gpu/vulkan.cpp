@@ -216,6 +216,11 @@ VkCompareOp DepthCmpOp(uint32_t v) {
     }
 }
 float HostDepth(float z) { return ReversedDepth() ? 1.0f - z : z; }
+// A float buffer's constant depth bias counts float steps at the primitive's depth. Near 0, where reversed depth keeps
+// the far scene, one is a tiny part of a console step and the title's offsets of a few steps round away (NCAA's four
+// shadows per player, 0 to -3 steps, fell on one depth). There the vertex shader adds the offset (DrawConstants
+// jitter[2]); the slope part stays with the rasterizer.
+bool ShaderDepthOffset(VkFormat f) { return ReversedDepth() && f == VK_FORMAT_D32_SFLOAT_S8_UINT; }
 uint32_t CmpIndex(uint32_t v) { return v >= 0x200 && v <= 0x207 ? v - 0x200 : 7; }
 VkStencilOp StencilOpVk(uint32_t v) {
     switch (v) {
@@ -1745,7 +1750,7 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
     if (k.zbias || k.zslope != 0) {
         rs.depthBiasEnable = VK_TRUE;
         const float sign = ReversedDepth() ? -1.0f : 1.0f;  // a push back is toward 0 in reversed depth
-        rs.depthBiasConstantFactor = sign * float(k.zbias) / (depthFormat_ == VK_FORMAT_D16_UNORM ? 256.0f : 1.0f);
+        rs.depthBiasConstantFactor = ShaderDepthOffset(depthFormat_) ? 0.0f : sign * float(k.zbias) / (depthFormat_ == VK_FORMAT_D16_UNORM ? 256.0f : 1.0f);
         rs.depthBiasSlopeFactor = sign * k.zslope;
     }
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO}; ms.rasterizationSamples = VkSampleCountFlagBits(k.samples > 1 ? k.samples : 1);
@@ -2909,6 +2914,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (!pso) { g_vkPerf.skipped++; g_vkPerf.nopipeline++; g_vkPerf.nopipePso++; LOG_FIRST(16, "vulkan: draw skipped, no pipeline: rt %08X vs %llx ps %llx", s.rt.data, (unsigned long long)sh.vh, (unsigned long long)sh.ph); return; }
     GuestExtent size = BoundExtent(boundRt_ ? s.rt : s.zs);
     DrawConstants c{}; FillUvRect(s, prim, count, a, sh, stages, c); FillUvScale(s, a, sh, stages, c); FillConstants(s, sh, stages, size, c);
+    if (ShaderDepthOffset(depthFormat_)) c.jitter[2] = -float(k.zbias) / 16777215.0f;
     if (stepFrame && stepIndex_) {
         const uint32_t all = stepIndex_ - 1;
         LOGI("vk-step-draw index=%u prim=%u count=%u verts=%u vs=%08X ps=%08X rt=%08X zs=%08X blend=%u/%u/%u/%u cw=%u",

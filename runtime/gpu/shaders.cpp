@@ -247,6 +247,8 @@ const char* kVsEpilogue = R"(
     // reversed depth (near 1, far 0): zscale - z is exact for the console's integer depths, and float32 keeps
     // its precision near 0, so coplanar layers a step or two apart near the far plane keep their order
     q.z = (surf.w - p.z) * surf.z;
+    // a depth offset doesn't push a vertex over a clip plane
+    if (jitter.z != 0 && q.z >= 0 && q.z <= 1) q.z = saturate(q.z + jitter.z);
 #else
     q.z = p.z * surf.z;
 #endif
@@ -860,6 +862,7 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     const float fogz = abs(cp.z);  // fixed-function fog reads the console's eye depth, before any reversal
 #ifdef XBE_VS_REVERSED_DEPTH
     cp.z = cp.w - cp.z;
+    if (jitter.z != 0 && cp.z >= 0 && cp.z <= cp.w) cp.z = clamp(cp.z + jitter.z * cp.w, 0, cp.w);
 #endif
     // like the pretransformed ones, target sized passes end half a console pixel short of the far edges
     float2 sp = (float2(cp.x, -cp.y) / cp.w + 1) * 0.5 * surf.xy;
