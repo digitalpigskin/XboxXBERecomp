@@ -4556,6 +4556,12 @@ void D3D12Backend::Present(const Surface& front) {
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (t) Resolve(*t);
     if (t) PeriodicCapture(*t);
+    // XBE_MSAA_FORCE_DEPTH=1 (diagnostic): resolve every multisampled depth buffer at each present, for titles that
+    // never read one, so the pass can run under the debug layer (XBE_D3D12_DEBUG). The picture doesn't change
+    if (XBE_GETENV("XBE_MSAA_FORCE_DEPTH")) {
+        for (auto& [key, target] : targets_)
+            if (target.depth) MsResolve(target);
+    }
     if (ramp_dirty_) UploadGammaRamp();
     Transition(lut_.Get(), lut_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
