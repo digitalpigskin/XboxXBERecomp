@@ -604,8 +604,8 @@ void SettingsScreen(const Game& g, bool input) {
     if (g_focus_settings == kRenderer) {
         std::vector<Line> lines = {{D3D12Chosen() ? "Direct3D 12" : "Vulkan (default)", th.ink, true},
                                    {""},
-                                   {"Vulkan is the tested renderer. Direct3D 12 still lacks some of its fixes, so a few "
-                                    "scenes can look different. HDR output works only with Direct3D 12."},
+                                   {"Vulkan is the default and the more tested renderer. Switch back to it if a scene looks "
+                                    "wrong on Direct3D 12. HDR output works only with Direct3D 12."},
                                    {""},
                                    {"If the chosen renderer can't start, the game uses the other one."}};
         RestartNote(lines);
