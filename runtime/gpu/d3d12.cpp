@@ -647,9 +647,9 @@ private:
         std::vector<ComPtr<ID3D12Resource>> garbage;
         std::vector<TexRange> freed;  // texture-heap ranges of resources in garbage, free once the GPU is past them
         uint32_t srv = 0;
-        bool timed = false;  // XBE_D3D12_TRACE_GPU_TIME: the submitted segment carries a timestamp pair
+        bool timed = false;  // the submitted segment carries a timestamp pair
     };
-    // XBE_D3D12_TRACE_GPU_TIME: two timestamps per frame slot (segment start, segment end), resolved into
+    // two timestamps per frame slot (segment start, segment end), resolved into
     // gpu_time_rb_ at the slot's 16 bytes and read once the slot's fence has signalled
     ComPtr<ID3D12QueryHeap> gpu_time_heap_;
     ComPtr<ID3D12Resource> gpu_time_rb_;
@@ -4384,11 +4384,11 @@ void D3D12Backend::ResetFrame() {
 static std::atomic<uint64_t> g_gpuTimeNs{0}, g_gpuSegments{0}, g_gpuMaxSegNs{0};
 static std::atomic<bool> g_gpuTimeOn{false};
 
-// Diagnostic: XBE_D3D12_TRACE_GPU_TIME=1 (with XBE_VK_TRACE_PACING=1) times every submitted segment on the GPU with
-// a pair of timestamps and adds the GPU busy time per present to the pacing line, in Vulkan's format
-// (XBE_VK_TRACE_GPU_TIME). Read back only after the segment's fence has signalled, so it adds no stall. Off by default.
+// Every submitted segment is timed on the GPU with a pair of timestamps, for the last game's summary (app/last_game.h).
+// Read back only after the segment's fence has signalled, so it adds no stall.
+// Diagnostic: XBE_D3D12_TRACE_GPU_TIME=1 (with XBE_VK_TRACE_PACING=1) also adds the GPU busy time per present to the
+// pacing line, in Vulkan's format (XBE_VK_TRACE_GPU_TIME). Off by default.
 void D3D12Backend::InitGpuTime() {
-    if (!XBE_GETENV("XBE_D3D12_TRACE_GPU_TIME")) return;  // XBE_D3D12_TRACE_GPU_TIME=1 (with XBE_VK_TRACE_PACING=1): GPU ms per present on the pacing line
     UINT64 freq = 0;
     if (SUCCEEDED(queue_->GetTimestampFrequency(&freq)) && freq) {
         D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2 * kFrames, 0};
@@ -4408,7 +4408,7 @@ void D3D12Backend::InitGpuTime() {
             gpu_time_rb_.Reset();
         }
     }
-    g_gpuTimeOn = gpu_time_heap_ != nullptr;
+    g_gpuTimeOn = gpu_time_heap_ && XBE_GETENV("XBE_D3D12_TRACE_GPU_TIME");  // XBE_D3D12_TRACE_GPU_TIME=1 (with XBE_VK_TRACE_PACING=1): GPU ms per present on the pacing line
     LOGI("d3d12-gpu-time: %s (tick %.3f ns)", gpu_time_heap_ ? "on" : "unavailable on this queue", gpu_tick_ns_);
 }
 
@@ -4430,6 +4430,7 @@ void D3D12Backend::ReadGpuTime(Frame& f) {
     if (ts[1] < ts[0]) return;
     const uint64_t ns = uint64_t(double(ts[1] - ts[0]) * gpu_tick_ns_);
     g_gpuTimeNs.fetch_add(ns, std::memory_order_relaxed);
+    g_gpu_busy_ns.fetch_add(ns, std::memory_order_relaxed);
     g_gpuSegments.fetch_add(1, std::memory_order_relaxed);
     uint64_t m = g_gpuMaxSegNs.load(std::memory_order_relaxed);
     while (ns > m && !g_gpuMaxSegNs.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}

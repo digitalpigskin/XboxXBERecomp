@@ -18,6 +18,7 @@
 #include <string_view>
 
 #include "app/app.h"
+#include "app/last_game.h"
 #include "app/platform.h"  // app::HostAspect (Linux Hor+ widening)
 #include "core/diag.h"
 #include "core/input.h"
@@ -1106,6 +1107,7 @@ uint32_t PresentFrame(const char* name) {
     // the in-game panel: the title stands still here, its last frame shown again with the panel over it, at about
     // the display's rate (a vsynced present waits for it; without v-sync the sleep keeps it near 60)
     while (g_backend && app::Paused()) {
+        app::NoteFrameBreak();
         const auto start = std::chrono::steady_clock::now();
         input::Poll(0);  // at rest while paused; keeps pads (and test pads) up to date for the panel
         g_backend->Present(SurfaceOf(g_buffers[1]));
@@ -1122,6 +1124,7 @@ uint32_t PresentFrame(const char* name) {
     }
     const auto paceStart = std::chrono::steady_clock::now();
     app::Pace(vblanks);
+    app::NoteFrame();
     TraceTitleFrame(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - paceStart).count()));
     // like the XDK, the surfaces stay put and their memory rotates: titles keep back buffer pointers and copy its data
     uint32_t last = g_buffers[g_buffer_count - 1], data = R32(last + 4), lk = R32(last + 8);

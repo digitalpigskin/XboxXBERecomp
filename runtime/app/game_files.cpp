@@ -176,7 +176,7 @@ bool IsHostArtefactFile(const fs::path& path) {
     std::string ext = Fold(Utf8(path.extension()));
     if (ext == ".log" || ext == ".dmp") return true;
     if (kGame.settings && name == Fold(std::string(kGame.settings))) return true;
-    if (name == "settings.toml") return true;
+    if (name == "settings.toml" || name == "last-game.toml") return true;
     std::string stem = Fold(Utf8(path.stem()));
     if (stem == "splash") return true;
     if (kGame.splash && stem == Fold(WideToUtf8(kGame.splash))) return true;

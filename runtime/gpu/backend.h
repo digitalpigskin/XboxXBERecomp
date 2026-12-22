@@ -76,6 +76,9 @@ std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner);
 
 // perf diagnostic: the title's thread recording for the render thread, and waiting on it
 inline std::atomic<uint64_t> g_perf_capture_ns{0}, g_perf_wait_ns{0}, g_perf_waits{0};
+// GPU busy time since the start, from the timestamps around every submitted segment (app/last_game.h); stays 0 where
+// the queue has none
+inline std::atomic<uint64_t> g_gpu_busy_ns{0};
 inline std::atomic<uint64_t> g_perf_sendstate_ns{0};  // of the capture time: state deltas + header copies per command
 inline std::atomic<uint64_t> g_perf_hle_ns{0};        // title time inside the XDK draw calls (Walk, state, backend)
 inline std::atomic<uint64_t> g_perf_wait_kind_ns[6];  // read-back, resource, fence, flush, copy, next frame
