@@ -127,7 +127,7 @@ fs::path HomeDir() {
 
 bool Matches(const BrowseMode& mode, const fs::path& p) {
     const std::string ext = Upper(app::Utf8(p.extension()));
-    return std::find(mode.extensions.begin(), mode.extensions.end(), ext) != mode.extensions.end();
+    return std::find(mode.extensions.begin(), mode.extensions.end(), ext) != mode.extensions.end() && (!mode.shown || mode.shown(p));
 }
 
 // The places the browser starts from, in the device's order (app::ActiveDevice): on a Deck or handheld its cards and
@@ -386,6 +386,11 @@ void Poll(app::Launcher& l) {
     if (g_probing.valid() && g_probing.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         g_probe = g_probing.get();
         LOGR("launcher: %s: %s", g_where.c_str(), g_probe.what.c_str());
+        // a game chosen is kept at once, like every other setting: leaving with Exit doesn't lose it
+        if (g_chosen && g_probe.match != app::GameMatch::None && app::Get().game != g_where) {
+            app::Get().game = g_where;
+            app::Save();
+        }
     }
 }
 

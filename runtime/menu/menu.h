@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <initializer_list>
 #include <string>
@@ -142,6 +143,8 @@ extern int screen;
 struct BrowseMode {
     std::string title, crumb;             // the screen's title and its trail ("Home · Rosters")
     std::vector<std::string> extensions;  // the files shown, upper case with the dot (".CSV"); none: folders only
+    // of those files, the ones to show; none: all of them
+    std::function<bool(const std::filesystem::path&)> shown;
     std::string choose_label;             // an entry, last in every folder, that chooses the folder itself; "": none
     std::string choose_hint;              // a word on what choose_label is for, at its right ("For extracted files")
     // a file's kind by its extension, at its row's right ({".ISO", "Disc image"}); none: no word
