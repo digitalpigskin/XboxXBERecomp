@@ -1286,6 +1286,75 @@ KERNEL_EXPORT(29, ExSaveNonVolatileSetting, 4) {
 // widescreen (a 4:3 output plays the console's 4:3), 480p
 static uint32_t VideoFlags() { return (app::Widescreen() ? 0x00010000 : 0) | 0x00080000; }
 
+// The user's settings in one block (index 0xFF). XAPI takes its time zone from there: a bias is minutes to add to local
+// time to get UTC, and a date is the month, which week of it (5 is the last), the day of the week and the hour.
+struct UserSettings {
+    uint32_t checksum = 0;
+    int32_t bias = 0;
+    char standard_name[4] = {}, daylight_name[4] = {};
+    uint32_t unused0[2] = {};
+    uint8_t standard_date[4] = {}, daylight_date[4] = {};
+    uint32_t unused1[2] = {};
+    int32_t standard_bias = 0, daylight_bias = 0;
+    uint32_t language = 1, video_flags = 0, audio_flags = 0;
+    uint32_t others[9] = {};  // parental control, network and DVD settings; +0x58 bit 1 turns daylight time off
+};
+static_assert(sizeof(UserSettings) == 0x60 && offsetof(UserSettings, standard_date) == 0x18 && offsetof(UserSettings, standard_bias) == 0x28);
+
+// the host's time zone, with this year's changes to and from daylight time
+static void FillTimeZone(UserSettings& s) {
+    struct Local {
+        std::tm tm;
+        int offset;  // minutes ahead of UTC
+    };
+    auto local = [](std::time_t t) {
+        Local l{};
+#ifdef _WIN32
+        localtime_s(&l.tm, &t);
+#else
+        localtime_r(&t, &l.tm);
+#endif
+        const int64_t secs = DaysFromCivil(l.tm.tm_year + 1900, unsigned(l.tm.tm_mon + 1), unsigned(l.tm.tm_mday)) * 86400 +
+                             l.tm.tm_hour * 3600 + l.tm.tm_min * 60 + l.tm.tm_sec;
+        l.offset = int((secs - int64_t(t)) / 60);
+        return l;
+    };
+    const std::time_t now = std::time(nullptr);
+    const Local here = local(now);
+    s.bias = -here.offset;
+    // the changes, to the hour: each is dated by the local clock just before it
+    const std::time_t year = std::time_t(DaysFromCivil(here.tm.tm_year + 1900, 1, 1) * 86400);
+    int changes = 0, standard = 0, daylight = 0;
+    Local before = local(year);
+    for (int h = 1; h <= 366 * 24; h++) {
+        const Local after = local(year + h * 3600);
+        if (after.offset != before.offset) changes++;
+        if (after.offset != before.offset && (after.tm.tm_isdst > 0) != (before.tm.tm_isdst > 0)) {
+            const std::time_t shown = year + h * 3600 + before.offset * 60;  // the date the clock would have reached
+            std::tm d{};
+#ifdef _WIN32
+            gmtime_s(&d, &shown);
+#else
+            gmtime_r(&shown, &d);
+#endif
+            const int month = d.tm_mon + 1, days = int(DaysFromCivil(d.tm_year + 1900 + (month == 12), unsigned(month % 12 + 1), 1) -
+                                                       DaysFromCivil(d.tm_year + 1900, unsigned(month), 1));
+            const uint8_t date[4] = {uint8_t(month), uint8_t(d.tm_mday + 7 > days ? 5 : (d.tm_mday - 1) / 7 + 1), uint8_t(d.tm_wday),
+                                     uint8_t(d.tm_hour)};
+            const bool to_daylight = after.tm.tm_isdst > 0;
+            std::memcpy(to_daylight ? s.daylight_date : s.standard_date, date, 4);
+            (to_daylight ? daylight : standard) = after.offset;
+        }
+        before = after;
+    }
+    if (changes == 2 && s.daylight_date[0] && s.standard_date[0]) {
+        s.bias = -standard;
+        s.daylight_bias = standard - daylight;
+    } else {  // no daylight time, or changes the console's rule can't express: the offset of now
+        std::memset(s.standard_date, 0, 4), std::memset(s.daylight_date, 0, 4);
+    }
+}
+
 KERNEL_EXPORT(24, ExQueryNonVolatileSetting, 5) {
     uint32_t index = a[0], type_out = a[1], value = a[2], len = a[3], result_len = a[4];
     uint32_t v = 0;
@@ -1310,6 +1379,20 @@ KERNEL_EXPORT(24, ExQueryNonVolatileSetting, 5) {
             W32(value + 0x2C, 1);                     // factory game region
         }
         if (result_len) W32(result_len, 0x100);
+        return kSuccess;
+    }
+    if (index == 0xFF) {
+        static const UserSettings zone = [] {
+            UserSettings z;
+            FillTimeZone(z);
+            return z;
+        }();
+        UserSettings s = zone;
+        s.video_flags = VideoFlags();
+        if (type_out) W32(type_out, 3);  // REG_BINARY
+        if (value) std::memcpy(HostPtr(value), &s, std::min<size_t>(len, sizeof(s)));
+        if (result_len) W32(result_len, sizeof(s));
+        LOG_FIRST(1, "time zone: %d minutes behind UTC, daylight time %s", s.bias, s.daylight_date[0] ? "observed" : "not observed");
         return kSuccess;
     }
     if (type_out) W32(type_out, 4);  // REG_DWORD
