@@ -1051,6 +1051,10 @@ void Frame(app::Launcher& l, const Game& g) {
         return;
     }
     choose::Poll(l);
+    // Home's focus goes on to Play once the game chosen under it is found
+    static bool found = false;
+    if (GameFound() && !found && g_focus_home == 1) g_focus_home = 0;
+    found = GameFound();
     if (g.poll) g.poll(l);
     choose::TakePick(l);
     // the window's close button: the same confirm as Exit; pressed again while it asks, it closes
