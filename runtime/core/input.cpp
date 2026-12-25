@@ -14,6 +14,7 @@
 
 #include "app/app.h"
 #include "core/log.h"
+#include "core/pad_setup.h"
 
 namespace input {
 
@@ -119,25 +120,16 @@ void NoteJoystick(SDL_JoystickID id) {
     const char* name = SDL_GetJoystickNameForID(id);
     char guid[33] = {};
     SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, sizeof guid);
-    LOGW("input: %s (guid %s) has no controller mapping, so it is not used. Add a line for it to "
-         "gamecontrollerdb.txt next to settings.toml, or map it in Steam Input",
+    LOGW("input: %s (guid %s) has no controller mapping, so it is not used. Set it up in the "
+         "launcher (Set up controller), or map it in Steam Input",
          name ? name : "a joystick", guid);
-}
-
-// gamecontrollerdb.txt next to the settings file: mappings for controllers SDL does not know, in SDL's format.
-// SDL already reads SDL_GAMECONTROLLERCONFIG (which Steam sets with the player's own mappings) at start.
-void LoadUserMappings() {
-    std::string path = app::Utf8(app::ExeDir() / "gamecontrollerdb.txt");
-    SDL_IOStream* io = SDL_IOFromFile(path.c_str(), "rb");
-    if (!io) return;
-    int n = SDL_AddGamepadMappingsFromIO(io, true);
-    if (n < 0) LOGW("input: %s: %s", path.c_str(), SDL_GetError());
-    else LOGI("input: %d controller mappings from %s", n, path.c_str());
 }
 
 // XBE_TEST_PADS=N (testing): N virtual controllers (1 to 4) attached at start, for checking ports with no hardware.
 // XBE_TEST_PADS_SCRIPT, e.g. "8:2+start,9:2-start,12:1x,16:1+": at second 8 controller 2 presses Start, at 9 lets
 // go; at 12 controller 1 is unplugged, at 16 plugged in again. Run from Poll on whichever thread reads pads.
+// XBE_TEST_PADS_RAW=1 (testing): the first test pad is one SDL has no mapping for, with 12 buttons, 6 axes (the last
+// two rest at -32768, as triggers do) and a hat, for checking the launcher's controller setup.
 struct TestPad {
     SDL_JoystickID id = 0;
     SDL_Joystick* joy = nullptr;
@@ -154,9 +146,14 @@ void AttachTestPad(int i) {
     // the name's start goes into the GUID SDL matches mappings by: names alike there would share one mapping, name too
     static const char* kNames[] = {"Pad 1 (test)", "Pad 2 (test)", "Pad 3 (test)", "Pad 4 (test)"};
     d.name = kNames[i];
+    const char* raw_env = std::getenv("XBE_TEST_PADS_RAW");
+    const bool raw = i == 0 && raw_env && *raw_env && *raw_env != '0';
+    if (raw) d.type = SDL_JOYSTICK_TYPE_UNKNOWN, d.nbuttons = 12, d.nhats = 1, d.name = "Generic USB pad (test)";
     g_test[i].id = SDL_AttachVirtualJoystick(&d);
     g_test[i].joy = g_test[i].id ? SDL_OpenJoystick(g_test[i].id) : nullptr;
     if (!g_test[i].joy) LOGW("input: test pad %d: %s", i + 1, SDL_GetError());
+    if (raw && g_test[i].joy)
+        for (int a : {4, 5}) SDL_SetJoystickVirtualAxis(g_test[i].joy, a, -32768);
 }
 
 void DetachTestPad(int i) {
@@ -178,6 +175,7 @@ void StartTestPadsLocked() {
 // from outside. The file holds one line, "<n> <inputs> <seconds>": a new <n> presses <inputs> (SDL button names
 // joined by +, e.g. a, b, start, back, dpup, leftshoulder; lt / rt for a full trigger; lsup / lsdown / lsleft /
 // lsright for the left stick, rsup ... for the right) for <seconds>, then lets go. Read every 50 ms at most.
+// For XBE_TEST_PADS_RAW, by number: #b3 a button, #a2+ / #a2- an axis to its end, #h4 the hat (SDL_HAT_*).
 struct Held {
     std::string inputs;
     uint64_t until = 0;
@@ -194,7 +192,14 @@ void ApplyInputs(const std::string& inputs, bool down) {
         at = end == std::string::npos ? inputs.size() + 1 : end + 1;
         if (in.empty()) continue;
         const int16_t full = down ? 32767 : 0, neg = down ? -32768 : 0;
-        if (in == "lt") SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, down ? 32767 : -32768);
+        if (in[0] == '#') {
+            const int n = in.size() > 2 ? std::atoi(in.c_str() + 2) : 0;
+            const int16_t rest = n >= 4 ? -32768 : 0;
+            if (in[1] == 'b') SDL_SetJoystickVirtualButton(joy, n, down);
+            else if (in[1] == 'a') SDL_SetJoystickVirtualAxis(joy, n, !down ? rest : in.back() == '-' ? -32768 : 32767);
+            else if (in[1] == 'h') SDL_SetJoystickVirtualHat(joy, 0, down ? uint8_t(n) : uint8_t(SDL_HAT_CENTERED));
+        }
+        else if (in == "lt") SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, down ? 32767 : -32768);
         else if (in == "rt") SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, down ? 32767 : -32768);
         else if (in == "lsup") SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTY, neg);
         else if (in == "lsdown") SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTY, full);

@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "core/input.h"
+#include "core/pad_setup.h"
 #include "app/app.h"
 #include "core/log.h"
 
@@ -91,7 +92,8 @@ void ScriptedKeys(int frame) {
     // keyboard names, or pad_ names for the pad's buttons as ImGui sees them
     static const std::pair<const char*, ImGuiKey> kNames[] = {
         {"up", ImGuiKey_UpArrow}, {"down", ImGuiKey_DownArrow}, {"left", ImGuiKey_LeftArrow}, {"right", ImGuiKey_RightArrow},
-        {"a", ImGuiKey_Enter}, {"b", ImGuiKey_Escape}, {"pad_up", ImGuiKey_GamepadDpadUp}, {"pad_down", ImGuiKey_GamepadDpadDown},
+        {"a", ImGuiKey_Enter}, {"b", ImGuiKey_Escape}, {"space", ImGuiKey_Space}, {"backspace", ImGuiKey_Backspace},
+        {"pad_up", ImGuiKey_GamepadDpadUp}, {"pad_down", ImGuiKey_GamepadDpadDown},
         {"pad_left", ImGuiKey_GamepadDpadLeft}, {"pad_right", ImGuiKey_GamepadDpadRight}, {"pad_a", ImGuiKey_GamepadFaceDown},
         {"pad_b", ImGuiKey_GamepadFaceRight}, {"pad_x", ImGuiKey_GamepadFaceLeft}, {"pad_y", ImGuiKey_GamepadFaceUp},
         {"pad_lb", ImGuiKey_GamepadL1}, {"pad_rb", ImGuiKey_GamepadR1}};
@@ -253,6 +255,7 @@ bool RunLauncher() {
         LOGW("launcher: SDL failed to start (%s), going straight to the game", SDL_GetError());
         return true;
     }
+    input::LoadUserMappings();  // before the pads are listed, so a pad set up earlier drives the launcher
     input::StartTestPads();  // testing only (XBE_TEST_PADS)
     // the size of the game window's default, 16:9 at two thirds of the desktop's height
     int w = 1280, h = 720;

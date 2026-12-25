@@ -134,7 +134,8 @@ void SaveNow(const char* what);
 
 // ---- screens ----
 // the screen shown: Home, the SDK's own (negative), or a game's (1 and up)
-constexpr int kHome = 0, kSettings = -1, kGraphics = -2, kFirstRun = -3, kDetect = -4, kChooseGame = -5, kBrowse = -6;
+constexpr int kHome = 0, kSettings = -1, kGraphics = -2, kFirstRun = -3, kDetect = -4, kChooseGame = -5, kBrowse = -6,
+              kController = -7;
 extern int screen;
 
 // ---- choosing files: the browser, which a pad can drive; the system's dialog is one button away (Y / F3) ----
@@ -209,7 +210,8 @@ struct Game {
     Rules rules;
     std::string msaa_text, aniso_text;  // Graphics: what anti-aliasing and texture filtering do in this game
     std::string other_release;          // Choose Game: a line for a different release of the game; "": none
-    // Home: Play, Game (choosing it), the game's items, Settings, Graphics, Exit
+    // Home: Play, Game (choosing it), the game's items, Settings, Graphics, Exit; and Set up controller before Settings
+    // while a controller that can't be used yet is plugged in
     std::string game_item = "Game disc";           // the label of the entry that chooses the game, and its title
     std::function<std::vector<Line>()> play_extra;  // the Play panel's last lines
     std::vector<HomeItem> items;

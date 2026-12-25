@@ -13,6 +13,7 @@
 
 #include "app/last_game.h"
 #include "core/log.h"
+#include "core/pad_setup.h"
 
 namespace menu {
 
@@ -583,6 +584,151 @@ void GraphicsScreen(const Game& g, bool input) {
 
 // The renderer (Windows only: Vulkan, the default, or Direct3D 12), the frame rate (60, or locked to 30 by showing
 // every second frame), the frame rate counter, and texture packs.
+// ---- controller setup: a controller SDL doesn't know, set up by pressing each button when asked ----
+
+bool g_in_launcher = false;  // drawn by the launcher, not the in-game panel
+input::PadSetup g_setup;
+int g_setup_back = kHome;  // where it was opened from
+
+// the controller to set up: one that can't be used yet before one set up earlier
+const input::SetupPad* PadToSetUp() {
+    const std::vector<input::SetupPad>& pads = input::SetupPads();
+    for (const input::SetupPad& p : pads)
+        if (!p.mapped) return &p;
+    return pads.empty() ? nullptr : &pads.front();
+}
+
+std::vector<Line> SetupLines() {
+    const input::SetupPad* p = PadToSetUp();
+    if (!p) return {};
+    if (p->mapped) return {{p->name, T().ink, true}, {""}, {"Set up here before. Choose this to do it again, if a button does the wrong thing."}};
+    return {{p->name, T().ink, true},
+            {""},
+            {"This controller isn't one the game knows, so it can't be used yet."},
+            {""},
+            {"Choose this and press each button when asked. It takes about a minute, once."}};
+}
+
+void StartSetup(int back) {
+    const input::SetupPad* p = PadToSetUp();
+    if (p && g_setup.Begin(*p)) g_setup_back = back, screen = kController;
+}
+
+// a plain controller, the input asked for in the accent colour; x, y its top left, 300 x 190
+void DrawPad(float x, float y, const std::string& ask) {
+    const Theme& th = T();
+    auto is = [&](std::initializer_list<const char*> names) {
+        for (const char* n : names)
+            if (ask == n) return true;
+        return false;
+    };
+    auto fill = [&](bool on) { return on ? th.accent : th.raised; };
+    auto edge = [&](bool on) { return on ? th.accent : th.hairline; };
+    auto box = [&](float bx, float by, float w, float h, float r, bool on) {
+        c.dl->AddRectFilled(c.P(x + bx, y + by), c.P(x + bx + w, y + by + h), fill(on), c.S(r));
+        c.dl->AddRect(c.P(x + bx, y + by), c.P(x + bx + w, y + by + h), edge(on), c.S(r), 0, c.S(1.5f));
+    };
+    auto disc = [&](float cx, float cy, float r, bool on) {
+        c.dl->AddCircleFilled(c.P(x + cx, y + cy), c.S(r), fill(on), 48);
+        c.dl->AddCircle(c.P(x + cx, y + cy), c.S(r), edge(on), 48, c.S(1.5f));
+    };
+    box(48, 0, 52, 20, 7, is({"lefttrigger"}));
+    box(200, 0, 52, 20, 7, is({"righttrigger"}));
+    box(38, 24, 72, 14, 6, is({"leftshoulder"}));
+    box(190, 24, 72, 14, 6, is({"rightshoulder"}));
+    // the body: two grips and the middle between them, one outline colour under one fill
+    for (int pass = 0; pass < 2; pass++) {
+        const float g = pass ? 0.0f : 1.5f;
+        const ImU32 col = pass ? th.bg : th.hairline;
+        c.dl->AddRectFilled(c.P(x + 20 - g, y + 42 - g), c.P(x + 280 + g, y + 152 + g), col, c.S(44 + g));
+        c.dl->AddCircleFilled(c.P(x + 48, y + 138), c.S(42 + g), col, 64);
+        c.dl->AddCircleFilled(c.P(x + 252, y + 138), c.S(42 + g), col, 64);
+        c.dl->AddCircleFilled(c.P(x + 66, y + 88), c.S(46 + g), col, 64);
+        c.dl->AddCircleFilled(c.P(x + 234, y + 88), c.S(46 + g), col, 64);
+    }
+    auto stick = [&](float cx, float cy, bool right, bool down, bool click) {
+        disc(cx, cy, 21, false);
+        disc(cx + (right ? 9.0f : 0.0f), cy + (down ? 9.0f : 0.0f), 14, right || down || click);
+    };
+    stick(66, 82, is({"leftx"}), is({"lefty"}), is({"leftstick"}));
+    stick(190, 124, is({"rightx"}), is({"righty"}), is({"rightstick"}));
+    // the D-pad: four arms round a middle
+    const float dx = 110, dy = 124, a = 12;
+    box(dx - a / 2 - 1, dy - 21, a + 2, 16, 3, is({"dpup"}));
+    box(dx - a / 2 - 1, dy + 5, a + 2, 16, 3, is({"dpdown"}));
+    box(dx - 21, dy - a / 2 - 1, 16, a + 2, 3, is({"dpleft"}));
+    box(dx + 5, dy - a / 2 - 1, 16, a + 2, 3, is({"dpright"}));
+    box(126, 74, 16, 9, 4, is({"back"}));
+    box(158, 74, 16, 9, 4, is({"start"}));
+    const struct { const char* id; const char* label; float cx, cy; } face[] = {
+        {"a", "A", 234, 106}, {"b", "B", 257, 83}, {"x", "X", 211, 83}, {"y", "Y", 234, 60}};
+    for (const auto& f : face) {
+        const bool on = is({f.id});
+        disc(f.cx, f.cy, 11, on);
+        Text(fonts.title, 14, x + f.cx - TextWidth(fonts.title, 14, f.label) / 2, y + f.cy - 8.5f, on ? th.accent_ink : th.ink_faint, f.label);
+    }
+}
+
+void ControllerScreen(bool input) {
+    using S = input::PadSetup::State;
+    const Theme& th = T();
+    DrawTitle("Set up controller");
+    if (input) g_setup.Update();
+    const bool asking = g_setup.state == S::Asking;
+    const float x = 38, y = 106, w = 540, h = kPanelBottom - y;
+    c.dl->AddRectFilled(c.P(x, y), c.P(x + w, y + h), th.surface, c.S(12));
+    c.dl->AddRect(c.P(x, y), c.P(x + w, y + h), th.hairline, c.S(12), 0, c.S(1));
+    std::string head, body;
+    switch (g_setup.state) {
+    case S::Asking: head = input::kSetupSteps[g_setup.step].ask, body = input::kSetupSteps[g_setup.step].where; break;
+    case S::Done: head = "Ready to play", body = "Your controller works in this menu now, and in the game."; break;
+    case S::Failed: head = "It couldn't be saved", body = "The game's folder can't be written to. Move the game to a folder of your own and try again."; break;
+    default: head = "Controller unplugged", body = "Plug it in and start again. Nothing was saved."; break;
+    }
+    Text(fonts.title, 34, x + 26, y + 20, g_setup.held ? th.accent : th.ink, head);
+    Text(fonts.body, kBodyPx, x + 26, y + 62, th.ink_faint, body, w - 52);
+    DrawPad(x + (w - 300) / 2, y + 104, asking ? input::kSetupSteps[g_setup.step].sdl : "");
+    if (asking) {  // how far along: a bar along the card's foot
+        const float bx = x + 26, bw = w - 52, by = y + h - 20;
+        c.dl->AddRectFilled(c.P(bx, by), c.P(bx + bw, by + 4), th.raised, c.S(2));
+        if (g_setup.step) c.dl->AddRectFilled(c.P(bx, by), c.P(bx + bw * float(g_setup.step) / input::kSetupStepCount, by + 4), th.accent, c.S(2));
+    }
+    std::vector<Line> lines = {{g_setup.name, th.ink, true}};
+    if (asking) {
+        lines.push_back({std::to_string(g_setup.step + 1) + " of " + std::to_string(input::kSetupStepCount)});
+        lines.push_back({""});
+        lines.push_back(g_setup.note.empty() ? Line{"Press what is asked for on the controller, then let go."} : Line{g_setup.note, th.warn});
+        lines.push_back({""});
+        lines.push_back({"Not on your controller? Skip it with the keyboard."});
+    } else if (g_setup.state == S::Done) {
+        lines.push_back({""});
+        lines.push_back({"To do this again later, go to Settings."});
+    }
+    Panel("Controller", lines, 600);
+    if (asking) {
+        // the controller's own presses are answers here, so only the keyboard and mouse steer, and the hints say so
+        g_pad_last = false;
+        DrawBar({{'A', "Space", "Skip"}, {'X', "Backspace", "Previous"}, {'B', "Esc", "Cancel"}});
+        if (!input) return;
+        if (KeyOnce({ImGuiKey_Space}) || Clicked('A')) g_setup.Skip();
+        else if (KeyOnce({ImGuiKey_Backspace}) || Clicked('X')) g_setup.Previous();
+        else if (KeyOnce({ImGuiKey_Escape}) || Clicked('B')) g_setup.Cancel();
+        if (g_setup.state == S::Idle) screen = g_setup_back;  // cancelled, or every input skipped
+        return;
+    }
+    DrawBar({{'A', "Enter", "Done"}, {'X', "R", "Set up again"}});
+    if (!input) return;
+    if (KeyOnce({ImGuiKey_R, ImGuiKey_GamepadFaceLeft}) || Clicked('X')) {
+        g_setup.Cancel();
+        if (PadToSetUp()) StartSetup(g_setup_back);
+        else screen = g_setup_back;
+    } else if (KeyOnce({ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_GamepadFaceDown}) || Clicked('A') || Back(input)) {
+        g_setup.Cancel();
+        screen = g_setup_back;
+        if (screen == kHome) g_focus_home = 0;  // on to Play
+    }
+}
+
 void SettingsScreen(const Game& g, bool input) {
     const Theme& th = g.theme;
     DrawTitle("Settings");
@@ -602,6 +748,10 @@ void SettingsScreen(const Game& g, bool input) {
     items.push_back({"Texture pack", true, OnOff(st.texture_pack), false, AfterRestart()});
     const int kInterface = int(items.size());
     items.push_back({"Interface", true, InterfaceName(st.interface_mode)});
+    // a controller that was set up here, or needs to be: only in the launcher, as the game holds the pads
+    const int kSetup = g_in_launcher && !input::SetupPads().empty() ? int(items.size()) : -2;
+    if (kSetup >= 0) items.push_back({"Set up controller", true, "", true});
+    if (g_focus_settings >= int(items.size())) g_focus_settings = int(items.size()) - 1;  // it was unplugged
     // Dump textures, for making a pack, is a settings-file switch (texture_dump), not a player's setting
     const int chosen = Menu(g_focus_settings, items, input);
     if (g_focus_settings == kRenderer) {
@@ -630,6 +780,8 @@ void SettingsScreen(const Game& g, bool input) {
                             {""},
                             {"How this menu fits the screen. TV and Handheld fill the screen and use this menu's own "
                              "file browser, for a controller. Choose one if Auto guesses wrong."}});
+    else if (g_focus_settings == kSetup)
+        Panel("Set up controller", SetupLines());
     else {
         std::vector<Line> lines = {{st.texture_pack ? "On" : "Off (default)", th.ink, true},
                                    {""},
@@ -638,8 +790,13 @@ void SettingsScreen(const Game& g, bool input) {
         RestartNote(lines);
         Panel("Texture pack", lines);
     }
-    DrawBar({{'<', "<->", "Change"}, {'B', "Esc", "Back"}});
+    if (g_focus_settings == kSetup) DrawBar({{'A', "Enter", "Select"}, {'B', "Esc", "Back"}});
+    else DrawBar({{'<', "<->", "Change"}, {'B', "Esc", "Back"}});
     DrawNote("Saved automatically");
+    if (chosen == kSetup) {
+        StartSetup(kSettings);
+        return;
+    }
     if (chosen == kRenderer) {
         st.renderer = D3D12Chosen() ? "vulkan" : "d3d12";
         SaveNow(("renderer " + st.renderer).c_str());
@@ -922,6 +1079,17 @@ void HomeScreen(app::Launcher& l, const Game& g, bool input) {
     g_home_y = std::max(212.0f, bottom > 0 ? bottom + g.lockup_gap : 0);
     std::vector<Item> items = {{"Play", choose::PlayEnabled(g)}, {g.game_item}};
     for (const HomeItem& it : g.items) items.push_back({it.label, !it.enabled || it.enabled()});
+    // a controller that can't be used yet: an entry of its own while it's plugged in. The focus stays on its entry
+    // when this one comes or goes above it
+    const input::SetupPad* pad = PadToSetUp();
+    const bool offer_setup = pad && !pad->mapped;
+    static bool offered = false;
+    if (offer_setup != offered) {
+        if (g_focus_home > int(items.size()) || (offer_setup && g_focus_home == int(items.size()))) g_focus_home += offer_setup ? 1 : -1;
+        offered = offer_setup;
+    }
+    const int kSetupItem = offer_setup ? int(items.size()) : -2;
+    if (offer_setup) items.push_back({"Set up controller"});
     const int kSettingsItem = int(items.size());
     items.push_back({"Settings"});
     items.push_back({"Graphics"});
@@ -941,6 +1109,8 @@ void HomeScreen(app::Launcher& l, const Game& g, bool input) {
         if (advice.dir) AdviceCard(advice, px, pw);
     } else if (g_focus_home == 1) {
         Panel(g.game_item, choose::Lines(g), px, pw);
+    } else if (g_focus_home == kSetupItem) {
+        Panel("Set up controller", SetupLines(), px, pw);
     } else if (g_focus_home < kSettingsItem) {
         const HomeItem& it = g.items[size_t(g_focus_home - 2)];
         Panel(it.heading, it.lines ? it.lines() : std::vector<Line>{}, px, pw);
@@ -971,6 +1141,8 @@ void HomeScreen(app::Launcher& l, const Game& g, bool input) {
         choose::Play(l);
     } else if (chosen == 1) {
         screen = kChooseGame;
+    } else if (chosen == kSetupItem) {
+        StartSetup(kHome);
     } else if (chosen < kSettingsItem) {
         const HomeItem& it = g.items[size_t(chosen - 2)];
         if (it.chosen) it.chosen();
@@ -1064,6 +1236,7 @@ void Frame(app::Launcher& l, const Game& g) {
         else if (g_leaving == Leaving::Asking) l.Quit();
     }
 
+    g_in_launcher = true;
     BeginCanvas("##launcher");
 
     const bool busy = (g.busy && g.busy()) || choose::Busy();
@@ -1083,6 +1256,7 @@ void Frame(app::Launcher& l, const Game& g) {
     case kGraphics: GraphicsScreen(g, input); break;
     case kFirstRun: OfferScreen(g, input, true); break;
     case kDetect: OfferScreen(g, input, false); break;
+    case kController: ControllerScreen(input); break;
     case kChooseGame: choose::GameScreen(g, input); break;
     case kBrowse: choose::BrowserScreen(l, input); break;
     default:
@@ -1282,6 +1456,7 @@ bool PausePanel(const Game& g) {
         else OpenPause();
     }
     if (!g_pause_open) return false;
+    g_in_launcher = false;
     BeginCanvas("##pause");
     const Theme& th = g.theme;
     c.dl->AddRectFilled({0, 0}, {c.win_w, c.win_h}, Alpha(th.bg, 0.86f));  // the paused game, dimmed behind the pages
