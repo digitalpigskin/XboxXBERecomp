@@ -6,6 +6,7 @@
 #include <sstream>
 
 #include "codegen.h"
+#include "core/host_path.h"
 
 namespace fs = std::filesystem;
 
@@ -19,6 +20,8 @@ static std::string F(const char* f, ...) {
     return buf;
 }
 
+static bool g_write_failed = false;
+
 // rewriting identical files would force a full rebuild of the generated code
 static void WriteIfChanged(const fs::path& p, const std::string& text) {
     std::ifstream in(p, std::ios::binary);
@@ -28,7 +31,13 @@ static void WriteIfChanged(const fs::path& p, const std::string& text) {
     }
     std::ofstream out(p, std::ios::binary);
     out << text;
+    out.close();
+    if (out) return;
+    std::fprintf(stderr, "cannot write %s: is the disk full?\n", host_path::Utf8(p).c_str());
+    g_write_failed = true;
 }
+
+bool WritesFailed() { return g_write_failed; }
 
 std::string CodeGen::EmitFunction(uint32_t entry) {
     entry_ = entry;
@@ -304,5 +313,5 @@ bool CodeGen::Run() {
     for (auto& [k, v] : unimpl_) stats += F("unimplemented %s %zu\n", k.c_str(), v);
     WriteIfChanged(out_ / "x86_recomp_stats.txt", stats);
     std::fprintf(stderr, "%s", stats.c_str());
-    return true;
+    return !WritesFailed();
 }

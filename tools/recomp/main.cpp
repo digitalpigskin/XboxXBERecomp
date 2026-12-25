@@ -233,7 +233,7 @@ static int Run(const std::vector<fs::path>& argv) {
     if (symbols_only) {
         fs::create_directories(out_dir);
         WriteImageSymbols(cfg, out_dir);
-        return 0;
+        return WritesFailed() ? 1 : 0;
     }
     std::set<uint32_t> host_funcs;
     if (!host_funcs_path.empty()) {
