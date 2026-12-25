@@ -1479,7 +1479,7 @@ HLE_STDCALL(D3DDevice_SetVertexShader, 1) {
     Set(g_state.vs, nullptr);
     if (XDK_CDevice_VertexShader != xdk::kUnknown) {
         W32(kDevice + XDK_CDevice_VertexShader, (h & 1) ? (h & ~1u) : 0x33CC0u);
-        W32(kDevice + 0x380, h);
+        W32(kDevice + XDK_CDevice_VertexShader + 4, h);  // the handle follows the object
     }
     if (h & 1) {
         auto it = g_vs.find(h);
@@ -1567,7 +1567,7 @@ static void SelectGuestVertexShader(uint32_t handle) {
     Set(g_state.vs, nullptr);
     if (XDK_CDevice_VertexShader != xdk::kUnknown) {
         W32(kDevice + XDK_CDevice_VertexShader, (handle & 1) ? (handle & ~1u) : 0x33CC0u);
-        W32(kDevice + 0x380, handle);
+        W32(kDevice + XDK_CDevice_VertexShader + 4, handle);  // the handle follows the object
     }
     if (!(handle & 1)) return;
     auto it = g_vs.find(handle);
