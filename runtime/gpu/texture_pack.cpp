@@ -14,6 +14,7 @@
 #include <unordered_set>
 
 #include "app/app.h"
+#include "core/host_path.h"
 #include "core/log.h"
 #include "gpu/shaders.h"
 
@@ -22,6 +23,7 @@
 #define STBI_ONLY_PNG
 #define STBI_NO_STDIO_WARNINGS
 #include "stb_image.h"
+#define STBIW_WINDOWS_UTF8
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #define STB_IMAGE_WRITE_STATIC
 #include "stb_image_write.h"
@@ -63,7 +65,7 @@ void IndexPack() {
     g_index.clear();
     std::error_code ec;
     if (!fs::is_directory(PackDir(), ec)) {
-        LOGI("texture pack: no %s folder", PackDir().string().c_str());
+        LOGI("texture pack: no %s folder", host_path::Utf8(PackDir()).c_str());
         return;
     }
     for (fs::recursive_directory_iterator it(PackDir(), ec), end; !ec && it != end; it.increment(ec)) {
@@ -72,9 +74,9 @@ void IndexPack() {
             continue;
         }
         const fs::path& p = it->path();
-        std::string ext = p.extension().string();
+        std::string ext = host_path::Utf8(p.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-        std::string stem = p.stem().string();
+        std::string stem = host_path::Utf8(p.stem());
         if (ext != ".png" || stem.size() < 16) continue;
         uint64_t h = 0;
         bool hex = true;
@@ -85,7 +87,7 @@ void IndexPack() {
         }
         if (hex) g_index[h] = p;
     }
-    LOGI("texture pack: %zu replacement image(s) in %s", g_index.size(), PackDir().string().c_str());
+    LOGI("texture pack: %zu replacement image(s) in %s", g_index.size(), host_path::Utf8(PackDir()).c_str());
 }
 
 // a box-filtered half of a BGRA8 level (an odd edge repeats its last texel)
@@ -118,7 +120,7 @@ std::shared_ptr<const Image> Load(const fs::path& p, bool mipped) {
     stbi_uc* rgba = stbi_load_from_file(f, &w, &h, &n, 4);
     std::fclose(f);
     if (!rgba) {
-        LOGW("texture pack: %s is not a PNG this reader takes (%s)", p.string().c_str(), stbi_failure_reason());
+        LOGW("texture pack: %s is not a PNG this reader takes (%s)", host_path::Utf8(p).c_str(), stbi_failure_reason());
         return nullptr;
     }
     auto img = std::make_shared<Image>();
@@ -261,7 +263,7 @@ std::shared_ptr<const Image> Find(uint64_t hash, bool mipped) {
         g_failed.insert(hash);
         return nullptr;
     }
-    LOG_FIRST(64, "texture pack: %s replaces %016llX (%ux%u, %zu level(s))", it->second.filename().string().c_str(),
+    LOG_FIRST(64, "texture pack: %s replaces %016llX (%ux%u, %zu level(s))", host_path::Utf8(it->second.filename()).c_str(),
               (unsigned long long)hash, img->width, img->height, img->levels.size());
     g_loaded[hash] = img;
     return img;
@@ -300,11 +302,11 @@ void Dump(uint64_t hash, uint32_t address, const TextureDesc& d, const uint8_t* 
     std::snprintf(name, sizeof name, "%s_%ux%u_%016llX.png", FormatTag(d.format), d.width, d.height, (unsigned long long)hash);
     const fs::path p = DumpDir() / name;
     if (fs::exists(p, ec)) return;
-    if (!stbi_write_png(p.string().c_str(), int(d.width), int(d.height), 4, rgba.data(), int(d.width) * 4)) {
-        LOGW("texture dump: could not write %s", p.string().c_str());
+    if (!stbi_write_png(host_path::Utf8(p).c_str(), int(d.width), int(d.height), 4, rgba.data(), int(d.width) * 4)) {
+        LOGW("texture dump: could not write %s", host_path::Utf8(p).c_str());
         return;
     }
-    if (++g_dumpCount % 100 == 1) LOGI("texture dump: %u written to %s", g_dumpCount, DumpDir().string().c_str());
+    if (++g_dumpCount % 100 == 1) LOGI("texture dump: %u written to %s", g_dumpCount, host_path::Utf8(DumpDir()).c_str());
 }
 
 }  // namespace gpu::texture_pack

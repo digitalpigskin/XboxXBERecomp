@@ -51,8 +51,10 @@ Settings& Get() {
 void Load() {
     Settings& s = Get();
     toml::table t;
+    std::ifstream f(File(), std::ios::binary);  // toml++ takes a file name as a narrow string
+    if (!f) return;
     try {
-        t = toml::parse_file(File().string());
+        t = toml::parse(f);
     } catch (...) {
         return;
     }

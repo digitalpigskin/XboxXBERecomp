@@ -62,8 +62,10 @@ void Write(const LastGame& g) {
 LastGame Read() {
     LastGame g;
     toml::table t;
+    std::ifstream f(File(), std::ios::binary);  // toml++ takes a file name as a narrow string
+    if (!f) return g;
     try {
-        t = toml::parse_file(File().string());
+        t = toml::parse(f);
     } catch (...) {
         return g;
     }
