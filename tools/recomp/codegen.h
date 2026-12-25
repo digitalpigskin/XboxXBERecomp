@@ -70,4 +70,6 @@ private:
 // image_symbols.h from the config alone: the addresses the host binds to by name. Returns the placeholder
 // addresses of the symbols this image lacks.
 std::vector<uint32_t> WriteImageSymbols(const Config& cfg, const std::filesystem::path& out);
+// a file could not be written whole (a full disk): what is there must not be built
+bool WritesFailed();
 
