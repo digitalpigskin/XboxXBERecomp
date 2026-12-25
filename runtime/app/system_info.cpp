@@ -230,10 +230,8 @@ void LogSystem() {
     char date[32] = {};
     std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
     LOGR("%ls (%s), %s", kGame.title, IMAGE_XBE, date);
-#if defined(_WIN32)
-    LOGR("Path: %ls", ExeDir().c_str());
-#else
-    LOGR("Path: %s", ExeDir().string().c_str());
+    LOGR("Path: %s", Utf8(ExeDir()).c_str());
+#if !defined(_WIN32)
     std::string exe = ExePath();
     if (exe.empty()) {
         

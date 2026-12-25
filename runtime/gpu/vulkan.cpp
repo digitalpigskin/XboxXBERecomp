@@ -40,6 +40,7 @@
 #include "app/platform.h"
 #include "core/diag.h"
 #include "core/env.h"
+#include "core/host_path.h"
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/shot.h"
@@ -2064,7 +2065,7 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
                     std::ofstream out(file, std::ios::binary);
                     if (out) out.write(static_cast<const char*>(kernel::HostPtr(d.data)), rawSize);
                     LOGI("surface-cache raw tex=%08X bytes=%u written=%u: %s", d.data, rawSize,
-                         unsigned(bool(out)), file.string().c_str());
+                         unsigned(bool(out)), host_path::Utf8(file).c_str());
                 }
             }
         }
@@ -2849,7 +2850,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                     std::snprintf(name, sizeof(name), "before_p%05llu_draw_%05u.bmp", (unsigned long long)presents_, current);
                     if (CapSaveColorAs(*target, dir / name))
                         LOGI("vk-step: present %llu before draw %u rt %08X prim %u count %u: %s",
-                             (unsigned long long)presents_, current, s.rt.data, prim, count, (dir / name).string().c_str());
+                             (unsigned long long)presents_, current, s.rt.data, prim, count, host_path::Utf8(dir / name).c_str());
                     else LOGW("vk-step: failed to capture present %llu before draw %u", (unsigned long long)presents_, current);
                 }
                 break;
@@ -2947,7 +2948,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         if (want && done.insert(a.index_count).second) {
             char pname[64]; std::snprintf(pname, sizeof(pname), "pos_count_%u.txt", a.index_count);
             std::error_code ec; std::filesystem::create_directories(app::ExeDir() / diag::CaptureDir(), ec);
-            if (FILE* pf = std::fopen((app::ExeDir() / diag::CaptureDir() / pname).string().c_str(), "w")) {
+            if (FILE* pf = host_path::Open(app::ExeDir() / diag::CaptureDir() / pname, "w")) {
                 for (uint32_t vtx = 0; vtx < a.vertex_count; vtx++) {
                     float in[16][4] = {}, out[16][4] = {};
                     for (int r = 0; r < 16; r++) if ((a.regs >> r) & 1) ReadVertexRegister(a, r, vtx, in[r]);
@@ -3001,7 +3002,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                  SimpleState(s, kMAlphaTestEnable), SimpleState(s, kMAlphaFunc), SimpleState(s, kMAlphaRef));
             if (sh.prog && s.vs) {  // input position and vertex-program output position per vertex
                 char pname[80]; std::snprintf(pname, sizeof(pname), "step_draw_%05u_pos.txt", current);
-                if (FILE* pf = std::fopen((std::filesystem::path(diag::CaptureDir()) / pname).string().c_str(), "w")) {
+                if (FILE* pf = host_path::Open(std::filesystem::path(diag::CaptureDir()) / pname, "w")) {
                     for (uint32_t vtx = 0; vtx < a.vertex_count; vtx++) {
                         float in[16][4] = {}, out[16][4] = {};
                         for (int r = 0; r < 16; r++) if ((a.regs >> r) & 1) ReadVertexRegister(a, r, vtx, in[r]);
@@ -3019,7 +3020,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                 char name[80]; std::snprintf(name, sizeof(name), "step_draw_%05u_%s.hlsl", current, stage);
                 auto file = std::filesystem::path(diag::CaptureDir()) / name;
                 std::ofstream out(file); if (out) out << *source;
-                LOGI("vk-step-detail: draw %u %s HLSL %zu bytes written %u: %s", current, stage, source->size(), unsigned(bool(out)), file.string().c_str());
+                LOGI("vk-step-detail: draw %u %s HLSL %zu bytes written %u: %s", current, stage, source->size(), unsigned(bool(out)), host_path::Utf8(file).c_str());
             }
             for (int i = 0; i < 4; i++) {
                 const auto& t = s.tss[size_t(i)];
@@ -3041,7 +3042,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                 std::ofstream rawOut(rawFile, std::ios::binary);
                 if (rawOut) rawOut.write(static_cast<const char*>(kernel::HostPtr(d.data)), rawSize);
                 LOGI("vk-step-detail: draw %u stage %d texture %08X %ux%u levels %u pitch %u linear %u palette %08X decoded pitch %u bytes %zu raw bytes %u written %u: %s",
-                     current, i, d.data, d.width, d.height, d.levels, d.pitch, unsigned(d.linear), pal.va, pitch, px.size(), rawSize, unsigned(bool(out && rawOut)), rawFile.string().c_str());
+                     current, i, d.data, d.width, d.height, d.levels, d.pitch, unsigned(d.linear), pal.va, pitch, px.size(), rawSize, unsigned(bool(out && rawOut)), host_path::Utf8(rawFile).c_str());
             }
         }
     }
@@ -3074,7 +3075,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                 auto file = std::filesystem::path(diag::CaptureDir()) / "step_draw_00000_tex0.bgra";
                 std::ofstream out(file, std::ios::binary); if (out) out.write(reinterpret_cast<const char*>(px.data()), std::streamsize(px.size()));
                 LOGI("vk-step-state: decoded texture0 %08X %ux%u BGRA pitch %u bytes %zu written %u: %s",
-                     d.data, d.width, d.height, pitch, px.size(), unsigned(bool(out)), file.string().c_str());
+                     d.data, d.width, d.height, pitch, px.size(), unsigned(bool(out)), host_path::Utf8(file).c_str());
             }
         }
     }
@@ -3710,7 +3711,7 @@ bool VulkanBackend::SaveShown(ImageRes& img, const std::filesystem::path& file) 
         for (int k = 0; k < 3; k++) px[i * 4 + 2 - k] = uint8_t(std::lround(std::min(half(c[k]), 1.0f) * 255.0f));  // RGBA to BGRA
         px[i * 4 + 3] = 0xFF;
     }
-    FILE* f = std::fopen(file.string().c_str(), "wb"); if (!f) return false;
+    FILE* f = host_path::Open(file, "wb"); if (!f) return false;
     uint8_t hd[54] = {'B', 'M'}; auto put = [&](int o, uint32_t v) { std::memcpy(hd + o, &v, 4); };
     put(2, 54 + uint32_t(px.size())); put(10, 54); put(14, 40); put(18, img.w); put(22, uint32_t(-int32_t(img.h))); hd[26] = 1; hd[28] = 32; put(34, uint32_t(px.size()));
     const bool written = std::fwrite(hd, 1, 54, f) == 54 && std::fwrite(px.data(), 1, px.size(), f) == px.size();
@@ -4045,7 +4046,7 @@ void VulkanBackend::PeriodicCapture(Target* front) {
         if (ReadBackImage(Resolved(*front), front->w, front->h, px)) {
             for (size_t i = 3; i < px.size(); i += 4) px[i] = 0xFF;
             char hname[64]; std::snprintf(hname, sizeof(hname), "front_%05llu_host.bmp", (unsigned long long)presents_);
-            FILE* f = std::fopen((dir / hname).string().c_str(), "wb");
+            FILE* f = host_path::Open(dir / hname, "wb");
             if (f) {
                 uint8_t hd[54] = {'B', 'M'}; auto put = [&](int o, uint32_t v) { std::memcpy(hd + o, &v, 4); };
                 put(2, 54 + uint32_t(px.size())); put(10, 54); put(14, 40); put(18, front->w); put(22, uint32_t(-int32_t(front->h))); hd[26] = 1; hd[28] = 32; put(34, uint32_t(px.size()));
@@ -4067,7 +4068,7 @@ void VulkanBackend::PeriodicCapture(Target* front) {
                 px[i] = uint8_t(std::clamp(std::sqrt(mx * mx + my * my) * 2, 0.0f, 1.0f) * 255); px[i + 3] = 0xFF;
             }
             char mname[64]; std::snprintf(mname, sizeof(mname), "front_%05llu_motion.bmp", (unsigned long long)presents_);
-            if (FILE* f = std::fopen((dir / mname).string().c_str(), "wb")) {
+            if (FILE* f = host_path::Open(dir / mname, "wb")) {
                 uint8_t hd[54] = {'B', 'M'}; auto put = [&](int o, uint32_t v) { std::memcpy(hd + o, &v, 4); };
                 put(2, 54 + uint32_t(px.size())); put(10, 54); put(14, 40); put(18, front->w); put(22, uint32_t(-int32_t(front->h))); hd[26] = 1; hd[28] = 32; put(34, uint32_t(px.size()));
                 std::fwrite(hd, 1, 54, f); std::fwrite(px.data(), 1, px.size(), f); std::fclose(f);
@@ -4076,7 +4077,7 @@ void VulkanBackend::PeriodicCapture(Target* front) {
     }
     char sname[64]; std::snprintf(sname, sizeof(sname), "front_%05llu_shown.bmp", (unsigned long long)presents_);
     shownCapture_ = dir / sname;  // the upscaled frame, once Upscale has drawn it
-    LOGI("vulkan: periodic front capture %s (present %llu, guest %ux%u host %ux%u drawn=%d)", (dir / name).string().c_str(), (unsigned long long)presents_, front->gw, front->gh, front->w, front->h, int(front->drawn));
+    LOGI("vulkan: periodic front capture %s (present %llu, guest %ux%u host %ux%u drawn=%d)", host_path::Utf8(dir / name).c_str(), (unsigned long long)presents_, front->gw, front->gh, front->w, front->h, int(front->drawn));
 }
 void VulkanBackend::Present(const Surface& front) {
     VkPerfScope perfPresent{g_vkPerf.present};
@@ -4171,13 +4172,13 @@ void VulkanBackend::Present(const Surface& front) {
         if (Target* f = FindTarget(front, false)) CapSaveColor(*f, "final");
         shownCapture_ = capDir_ / "final_shown.bmp";  // the upscaled frame, once Upscale has drawn it
         std::fclose(cap_); cap_ = nullptr;
-        LOGI("vulkan: frame captured to %s", capDir_.string().c_str());
+        LOGI("vulkan: frame captured to %s", host_path::Utf8(capDir_).c_str());
     } else if (g_capture.exchange(false) && !diag::CaptureDir().empty()) {
         std::error_code ec; auto t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
         char stamp[32]; std::strftime(stamp, sizeof(stamp), "%H%M%S", std::localtime(&t));
         capDir_ = std::filesystem::weakly_canonical(app::ExeDir() / diag::CaptureDir() / stamp, ec);
         std::filesystem::create_directories(capDir_, ec);
-        cap_ = std::fopen((capDir_ / "frame.txt").string().c_str(), "w"); capI_ = capRt_ = 0;
+        cap_ = host_path::Open(capDir_ / "frame.txt", "w"); capI_ = capRt_ = 0;
     }
     ResizeSwapIfNeeded();
     Target* t = EnsureTarget(front, false);
@@ -4197,7 +4198,7 @@ void VulkanBackend::Present(const Surface& front) {
             }
         }
         if (CapSaveColorAs(*t, dir / name))
-            LOGI("vk-step: present %llu complete: %s", (unsigned long long)presents_, (dir / name).string().c_str());
+            LOGI("vk-step: present %llu complete: %s", (unsigned long long)presents_, host_path::Utf8(dir / name).c_str());
         else LOGW("vk-step: failed to capture completed present %llu", (unsigned long long)presents_);
         // XBE_VK_SHOT_TARGETS=1: also save every offscreen color target drawn this
         // frame (the 3D field-detail scene lives there, not in the UI front).
@@ -4255,7 +4256,7 @@ void VulkanBackend::Present(const Surface& front) {
     }
     ImageRes* shown = t && taau_ && t->mv.Valid() && !MotionView() ? Upscale(*t) : nullptr;
     if (!shownCapture_.empty()) {  // a capture this present: with temporal upscaling, the frame as shown as well
-        if (shown && SaveShown(*shown, shownCapture_)) LOGI("vulkan: upscaled frame captured to %s", shownCapture_.string().c_str());
+        if (shown && SaveShown(*shown, shownCapture_)) LOGI("vulkan: upscaled frame captured to %s", host_path::Utf8(shownCapture_).c_str());
         shownCapture_.clear();
     }
     if (t) PrepareBlitSource(shown ? *shown : MotionView() && t->mv.Valid() ? t->mv : Resolved(*t), gamma_);
@@ -4348,7 +4349,7 @@ bool VulkanBackend::CapSaveColorAs(Target& t, const std::filesystem::path& file,
     if (src.image != t.res.image) DeferDestroyImage(src);
     if (!ok) return false;
     if (opaque) for (size_t i = 3; i < px.size(); i += 4) px[i] = 0xFF;
-    FILE* f = std::fopen(file.string().c_str(), "wb"); if (!f) return false;
+    FILE* f = host_path::Open(file, "wb"); if (!f) return false;
     uint8_t hd[54] = {'B', 'M'}; auto put = [&](int o, uint32_t v) { std::memcpy(hd + o, &v, 4); };
     put(2, 54 + uint32_t(px.size())); put(10, 54); put(14, 40); put(18, t.gw); put(22, uint32_t(-int32_t(t.gh))); hd[26] = 1; hd[28] = 32; put(34, uint32_t(px.size()));
     bool written = std::fwrite(hd, 1, 54, f) == 54 && std::fwrite(px.data(), 1, px.size(), f) == px.size();

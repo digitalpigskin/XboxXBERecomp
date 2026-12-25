@@ -10,6 +10,7 @@
 
 #include "analysis.h"
 #include "codegen.h"
+#include "core/host_path.h"
 
 namespace fs = std::filesystem;
 
@@ -53,22 +54,27 @@ static bool ParseExit(const toml::node* n, Hook::Exit& e) {
 //     use the convention the host declares: a register, or "stack" for the next stack slot, which the callee pops
 static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_dir) {
     toml::table t;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        std::fprintf(stderr, "cannot open %s\n", host_path::Utf8(path).c_str());
+        return false;
+    }
     try {
-        t = toml::parse_file(path.string());
+        t = toml::parse(f);
     } catch (const toml::parse_error& e) {
-        std::fprintf(stderr, "%s: %s\n", path.string().c_str(), std::string(e.description()).c_str());
+        std::fprintf(stderr, "%s: %s\n", host_path::Utf8(path).c_str(), std::string(e.description()).c_str());
         return false;
     }
     fs::path dir = path.parent_path();
     if (auto v = t["xbe"]["xdk"].value<int64_t>()) {
         if (xdk_dir.empty()) {
-            std::fprintf(stderr, "%s: [xbe] xdk = %lld needs --xdk <the SDK's xdk folder>\n", path.string().c_str(), (long long)*v);
+            std::fprintf(stderr, "%s: [xbe] xdk = %lld needs --xdk <the SDK's xdk folder>\n", host_path::Utf8(path).c_str(), (long long)*v);
             return false;
         }
         fs::path layout = xdk_dir / std::to_string(*v) / "layout.toml";
         if (!fs::exists(layout)) {
-            std::fprintf(stderr, "%s: [xbe] xdk = %lld: %s does not exist\n", path.string().c_str(), (long long)*v,
-                         layout.string().c_str());
+            std::fprintf(stderr, "%s: [xbe] xdk = %lld: %s does not exist\n", host_path::Utf8(path).c_str(), (long long)*v,
+                         host_path::Utf8(layout).c_str());
             return false;
         }
         if (!LoadConfig(layout, cfg, xdk_dir)) return false;
@@ -110,7 +116,7 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
         for (auto& [k, v] : *f) {
             std::string name(k.str());
             auto fail = [&](const std::string& why) {
-                std::fprintf(stderr, "%s: [abi] %s: %s\n", path.string().c_str(), name.c_str(), why.c_str());
+                std::fprintf(stderr, "%s: [abi] %s: %s\n", host_path::Utf8(path).c_str(), name.c_str(), why.c_str());
                 return false;
             };
             auto a = v.as_array();
@@ -127,7 +133,7 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
             cfg.abi[name] = locs;
         }
     auto bad = [&](const char* key) {
-        std::fprintf(stderr, "%s: bad [[%s]] entry\n", path.string().c_str(), key);
+        std::fprintf(stderr, "%s: bad [[%s]] entry\n", host_path::Utf8(path).c_str(), key);
         return false;
     };
     if (auto a = t["hook"].as_array())
@@ -192,16 +198,16 @@ static bool CheckOverrides(const Analysis& an) {
     return ok;
 }
 
-int main(int argc, char** argv) {
-    std::vector<std::string> args;
+static int Run(const std::vector<fs::path>& argv) {
+    std::vector<fs::path> args;
     fs::path xdk_dir, host_funcs_path;
     bool usage = false, symbols_only = false;
-    for (int i = 1; i < argc; i++) {
-        if (!std::strcmp(argv[i], "--symbols-only")) symbols_only = true;
-        else if (!std::strcmp(argv[i], "--xdk") || !std::strcmp(argv[i], "--host-funcs")) {
-            if (i + 1 >= argc) { usage = true; break; }
-            fs::path& dst = std::strcmp(argv[i], "--xdk") ? host_funcs_path : xdk_dir;
-            dst = argv[++i];
+    for (size_t i = 0; i < argv.size(); i++) {
+        if (argv[i] == "--symbols-only") symbols_only = true;
+        else if (argv[i] == "--xdk" || argv[i] == "--host-funcs") {
+            fs::path& dst = argv[i] == "--xdk" ? xdk_dir : host_funcs_path;
+            if (++i >= argv.size()) { usage = true; break; }
+            dst = argv[i];
         } else args.push_back(argv[i]);
     }
     if (args.empty() || usage) {
@@ -218,12 +224,12 @@ int main(int argc, char** argv) {
     if (!LoadConfig(cfg_path, cfg, xdk_dir)) return 1;
     for (auto& [name, locs] : cfg.abi)
         if (!cfg.symbols.count(name)) {
-            std::fprintf(stderr, "%s: [abi] %s is not a [symbols] name\n", args[0].c_str(), name.c_str());
+            std::fprintf(stderr, "%s: [abi] %s is not a [symbols] name\n", host_path::Utf8(cfg_path).c_str(), name.c_str());
             return 1;
         }
     fs::path root = cfg_path.parent_path().parent_path();  // the config sits in <game>/config
-    fs::path xbe_path = args.size() > 1 ? fs::path(args[1]) : root / cfg.xbe_path;
-    fs::path out_dir = args.size() > 2 ? fs::path(args[2]) : root / cfg.out_dir;
+    fs::path xbe_path = args.size() > 1 ? args[1] : root / cfg.xbe_path;
+    fs::path out_dir = args.size() > 2 ? args[2] : root / cfg.out_dir;
     if (symbols_only) {
         fs::create_directories(out_dir);
         WriteImageSymbols(cfg, out_dir);
@@ -233,7 +239,7 @@ int main(int argc, char** argv) {
     if (!host_funcs_path.empty()) {
         std::ifstream hf(host_funcs_path);
         if (!hf) {
-            std::fprintf(stderr, "cannot open %s\n", host_funcs_path.string().c_str());
+            std::fprintf(stderr, "cannot open %s\n", host_path::Utf8(host_funcs_path).c_str());
             return 1;
         }
         for (std::string line; std::getline(hf, line);)
@@ -242,21 +248,21 @@ int main(int argc, char** argv) {
 
     std::ifstream f(xbe_path, std::ios::binary);
     if (!f) {
-        std::fprintf(stderr, "cannot open %s\n", xbe_path.string().c_str());
+        std::fprintf(stderr, "cannot open %s\n", host_path::Utf8(xbe_path).c_str());
         return 1;
     }
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), {});
     xbe::Image img;
     std::string err;
     if (!img.Parse(std::move(data), err)) {
-        std::fprintf(stderr, "%s: %s\n", xbe_path.string().c_str(), err.c_str());
+        std::fprintf(stderr, "%s: %s\n", host_path::Utf8(xbe_path).c_str(), err.c_str());
         return 1;
     }
-    std::fprintf(stderr, "%s: title %08X entry %08X kernel thunk %08X\n", xbe_path.filename().string().c_str(),
+    std::fprintf(stderr, "%s: title %08X entry %08X kernel thunk %08X\n", host_path::Utf8(xbe_path.filename()).c_str(),
                  img.title_id, img.entry, img.kernel_thunk);
     if ((cfg.title && cfg.title != img.title_id) || (cfg.entry && cfg.entry != img.entry)) {
         std::fprintf(stderr, "%s was written for title %08X entry %08X, not this image: delete it so build.bat writes a new one\n",
-                     args[0].c_str(), cfg.title, cfg.entry);
+                     host_path::Utf8(cfg_path).c_str(), cfg.title, cfg.entry);
         return 1;
     }
 
@@ -267,4 +273,13 @@ int main(int argc, char** argv) {
     CodeGen gen(an, out_dir);
     gen.host_funcs = std::move(host_funcs);
     return gen.Run() ? 0 : 1;
+}
+
+// wide on Windows: main() gets the ANSI code page there, which cannot spell every folder
+#if defined(_WIN32)
+int wmain(int argc, wchar_t** argv) {
+#else
+int main(int argc, char** argv) {
+#endif
+    return Run(std::vector<fs::path>(argv + 1, argv + argc));
 }

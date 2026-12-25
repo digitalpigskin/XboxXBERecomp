@@ -37,6 +37,7 @@
 #include "app/platform.h"  // app::HostAspect, for the full-width frame factor
 #include "core/diag.h"
 #include "core/env.h"
+#include "core/host_path.h"
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/ext.h"
@@ -3948,7 +3949,7 @@ void D3D12Backend::FinishCapture(const Surface& front) {
     fclose(cap_);
     cap_ = nullptr;
     cap_tex_.clear();
-    LOGI("d3d12: frame captured to %s", cap_dir_.string().c_str());
+    LOGI("d3d12: frame captured to %s", host_path::Utf8(cap_dir_).c_str());
 }
 
 void D3D12Backend::StartCapture() {
@@ -4994,7 +4995,7 @@ void D3D12Backend::PeriodicCapture(Target& front) {
     const CapImage guest{.res = front.res.Get(), .state = &front.state, .fmt = front.fmt, .w = front.gw, .h = front.gh, .mul = front.range};
     const CapImage host{.res = front.res.Get(), .state = &front.state, .fmt = front.fmt, .w = front.w, .h = front.h, .mul = front.range};
     const bool ok = SaveBmp(guest, dir / name, true) && SaveBmp(host, dir / hname, true);
-    LOGI("d3d12: periodic front capture %s (present %llu, guest %ux%u host %ux%u drawn=%d)%s", (dir / name).string().c_str(),
+    LOGI("d3d12: periodic front capture %s (present %llu, guest %ux%u host %ux%u drawn=%d)%s", host_path::Utf8(dir / name).c_str(),
          (unsigned long long)presents_, front.gw, front.gh, front.w, front.h, int(front.drawn), ok ? "" : " failed");
 }
 

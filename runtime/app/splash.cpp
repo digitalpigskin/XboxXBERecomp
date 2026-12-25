@@ -69,7 +69,7 @@ bool Read(const std::filesystem::path& path, std::vector<uint32_t>& pixels, UINT
         hr = converter->CopyPixels(nullptr, w * 4, UINT(pixels.size() * 4), reinterpret_cast<BYTE*>(pixels.data()));
     }
     if (FAILED(hr) || !w || !h) {
-        LOGW("splash: %s could not be read (%08X)", path.string().c_str(), unsigned(hr));
+        LOGW("splash: %s could not be read (%08X)", Utf8(path).c_str(), unsigned(hr));
         return false;
     }
     return true;
@@ -188,7 +188,7 @@ bool OpenSplash() {
     SetWindowPos(g_splash, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     g_until = std::chrono::steady_clock::now() + kMinimum;
     g_waiting = true;
-    LOGI("splash: %s, %ux%u", path.string().c_str(), w, h);
+    LOGI("splash: %s, %ux%u", Utf8(path).c_str(), w, h);
     return true;
 #else  // !defined(_WIN32)
     if (Relaunched()) return false;
@@ -202,13 +202,13 @@ bool OpenSplash() {
         path = ExeDir() / (base + ext);
         if (!std::filesystem::exists(path, ec)) continue;
         if (ext[1] == 'b') {
-            bmp = SDL_LoadBMP(path.string().c_str());
+            bmp = SDL_LoadBMP(Utf8(path).c_str());
             if (bmp) {
                 w = uint32_t(bmp->w);
                 h = uint32_t(bmp->h);
                 break;
             }
-            LOGW("splash: %s could not be read (%s)", path.string().c_str(), SDL_GetError());
+            LOGW("splash: %s could not be read (%s)", Utf8(path).c_str(), SDL_GetError());
         } else if (DecodePng(path, pixels, w, h)) {
             break;
         }
@@ -261,7 +261,7 @@ bool OpenSplash() {
     SDL_RenderPresent(g_splash_renderer);
     g_until = std::chrono::steady_clock::now() + kMinimum;
     g_waiting = true;
-    LOGI("splash: %s, %ux%u", path.string().c_str(), w, h);
+    LOGI("splash: %s, %ux%u", Utf8(path).c_str(), w, h);
     return true;
 #endif  // defined(_WIN32)
 }

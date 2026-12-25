@@ -18,6 +18,7 @@
 #include <cstring>
 #include <fstream>
 
+#include "core/host_path.h"
 #include "core/log.h"
 
 namespace app {
@@ -48,7 +49,7 @@ uint8_t Paeth(uint8_t a, uint8_t b, uint8_t c) {
 bool DecodePng(const std::filesystem::path& path, std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) {
     rgba.clear();
     width = height = 0;
-    const std::string where = path.string();
+    const std::string where = host_path::Utf8(path);
 
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) {
