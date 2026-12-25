@@ -301,6 +301,7 @@ D3D12_BLEND Blend(uint32_t v, bool alpha) {
         case kBlendDestColor: return alpha ? D3D12_BLEND_DEST_ALPHA : D3D12_BLEND_DEST_COLOR;
         case 0x307: return alpha ? D3D12_BLEND_INV_DEST_ALPHA : D3D12_BLEND_INV_DEST_COLOR;
         case 0x308: return D3D12_BLEND_SRC_ALPHA_SAT;
+        // constant colour, then constant alpha: SetBlendFactorStencilRef puts the alpha in every channel for those
         case 0x8001: case 0x8003: return D3D12_BLEND_BLEND_FACTOR;
         case 0x8002: case 0x8004: return D3D12_BLEND_INV_BLEND_FACTOR;
         default: return D3D12_BLEND_ONE;
@@ -3287,6 +3288,12 @@ D3D12_RECT D3D12Backend::SetViewportScissor(const State& s, GuestExtent size) {
 void D3D12Backend::SetBlendFactorStencilRef(const State& s) {
     float bf[4];
     Color(SimpleState(s, kMBlendColor), bf);
+    // GL's CONSTANT_ALPHA 0x8003 and ONE_MINUS_CONSTANT_ALPHA 0x8004 (a draw that mixes them with the constant
+    // colour factors is not handled)
+    auto constant_alpha = [](uint32_t v) { return v == 0x8003 || v == 0x8004; };
+    if (constant_alpha(SimpleState(s, kMSrcBlend)) || constant_alpha(SimpleState(s, kMDestBlend))) {
+        bf[0] = bf[1] = bf[2] = bf[3];
+    }
     cl_->OMSetBlendFactor(bf);
     cl_->OMSetStencilRef(SimpleState(s, kMStencilRef) & 0xFF);
 }
